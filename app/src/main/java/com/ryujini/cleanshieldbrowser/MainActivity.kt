@@ -502,7 +502,7 @@ class MainActivity : Activity() {
         }
 
         // A redirect the page started by itself (no tap) into another site is the ad pattern.
-        val suspicious = request.isRedirect || !request.hasGesture
+        val suspicious = request.isRedirect || !request.hasGesture()
         if (!suspicious) return false
 
         countBlocked("redirect")
