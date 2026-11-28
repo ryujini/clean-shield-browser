@@ -14,6 +14,7 @@ import android.graphics.Color
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -30,7 +31,9 @@ import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.JavascriptInterface
 import android.webkit.PermissionRequest
+import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
+import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
@@ -71,6 +74,7 @@ class MainActivity : Activity() {
     private lateinit var bottomBar: LinearLayout
     private lateinit var urlBar: EditText
     private lateinit var shieldBtn: TextView
+    private lateinit var lockIcon: TextView
     private lateinit var adBadge: TextView
     private lateinit var downloadBtn: TextView
     private lateinit var translateBtn: TextView
@@ -91,6 +95,15 @@ class MainActivity : Activity() {
 
     private var adBlockOn = true
     private var redirectGuardOn = true
+    private var ytAdBlockOn = true
+    private var backgroundPlayOn = true
+    private var httpsFirstOn = true
+
+    /** Hosts lifted from http:// to https:// this session, so a failure can fall back once. */
+    private val httpsUpgradedHosts = HashSet<String>()
+
+    /** Hosts whose https:// attempt failed: opened as http:// from then on, without looping. */
+    private val httpFallbackHosts = HashSet<String>()
     private var translated = false
     private var translating = false
     private var translatingSearch = false
@@ -103,6 +116,9 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         adBlockOn = prefs.getBoolean("adblock", true)
         redirectGuardOn = prefs.getBoolean("guard", true)
+        ytAdBlockOn = prefs.getBoolean("ytadblock", true)
+        backgroundPlayOn = prefs.getBoolean("bgplay", true)
+        httpsFirstOn = prefs.getBoolean("httpsfirst", true)
         prefs.getStringSet("allowed_hosts", null)?.let { allowedHosts.addAll(it) }
 
         window.statusBarColor = barBg
@@ -126,7 +142,11 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        webView.onPause()
+        // YouTube background play: WebView.onPause() freezes timers and audio, so with the
+        // setting on we leave the YouTube page running while the screen is away.
+        if (!(backgroundPlayOn && isYouTubePage())) {
+            webView.onPause()
+        }
     }
 
     override fun onResume() {
@@ -215,7 +235,18 @@ class MainActivity : Activity() {
         downloadBtn = barButton("⬇", 20f, 44)
         downloadBtn.setOnClickListener { showVideoSheet() }
 
+        lockIcon = TextView(this).apply {
+            text = ""
+            textSize = 12f
+            gravity = Gravity.CENTER
+            setTextColor(0xFF4CAF50.toInt())
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(dp(18), dp(40))
+            setOnClickListener { showConnectionInfo() }
+        }
+
         topBar.addView(shieldBtn)
+        topBar.addView(lockIcon)
         topBar.addView(urlBar)
         topBar.addView(badgeWrap)
         topBar.addView(downloadBtn)
@@ -364,6 +395,10 @@ class MainActivity : Activity() {
                 countBlocked("ad")
                 return blockedResponse()
             }
+            if (ytAdBlockOn && AdBlocker.isYouTubeAd(url)) {
+                countBlocked("ad")
+                return blockedResponse()
+            }
             if (adBlockOn && VideoRegistry.detectNetwork(url)) {
                 handler.post { updateDownloadButton() }
             }
@@ -387,6 +422,7 @@ class MainActivity : Activity() {
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             super.onPageStarted(view, url, favicon)
             pageUrl = url ?: ""
+            updateSecurityIcon(pageUrl)
             VideoRegistry.clear()
             StreamProbe.reset()
             translated = false
@@ -407,7 +443,27 @@ class MainActivity : Activity() {
         override fun onPageFinished(view: WebView?, url: String?) {
             super.onPageFinished(view, url)
             if (!url.isNullOrBlank()) pageUrl = url
+            updateSecurityIcon(pageUrl)
             injectScripts()
+        }
+
+        override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
+            super.onReceivedError(view, request, error)
+            if (request == null || !request.isForMainFrame) return
+            fallBackToHttp(request.url?.toString() ?: "")
+        }
+
+        override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
+            val url = error?.url ?: ""
+            val host = AdBlocker.hostOfUrl(url)
+            // An https:// we only tried because of HTTPS-우선 연결: retry once over http://.
+            if (host.isNotEmpty() && httpsUpgradedHosts.contains(host)) {
+                handler?.cancel()
+                fallBackToHttp(url)
+                return
+            }
+            handler?.cancel()
+            toast("이 사이트의 보안 인증서에 문제가 있어 연결을 막았어요")
         }
     }
 
@@ -501,8 +557,101 @@ class MainActivity : Activity() {
             webView.evaluateJavascript(Scripts.guard(), null)
             webView.evaluateJavascript(Scripts.VIDEO, null)
             webView.evaluateJavascript(Scripts.TRANSLATE, null)
+            if (isYouTubePage()) webView.evaluateJavascript(Scripts.YOUTUBE, null)
         } catch (t: Throwable) {
         }
+    }
+
+    private fun isYouTubePage(): Boolean {
+        val host = AdBlocker.hostOfUrl(pageUrl.ifBlank { webView.url ?: "" })
+        return AdBlocker.isYouTubeHost(host)
+    }
+
+    // ---------------------------------------------------------------- https · downloads
+
+    /** 🔒 / ⚠ beside the address bar, reflecting how the page is actually connected. */
+    private fun updateSecurityIcon(url: String?) {
+        val page = url ?: ""
+        val label = when {
+            page.startsWith("https://") -> "🔒"
+            page.startsWith("http://") -> "⚠"
+            else -> ""
+        }
+        lockIcon.text = label
+        lockIcon.setTextColor(if (label == "⚠") 0xFFFFB300.toInt() else 0xFF4CAF50.toInt())
+    }
+
+    private fun showConnectionInfo() {
+        val url = pageUrl.ifBlank { webView.url ?: "" }
+        val body = when {
+            url.startsWith("https://") ->
+                "🔒 보안 연결(HTTPS)로 열려 있어요. 주고받는 내용이 암호화됩니다.\n\n" + compactUrl(url).take(160)
+            url.startsWith("http://") ->
+                "⚠ 보안 연결이 아니에요(HTTP). 이 페이지에서 입력한 내용은 암호화되지 않습니다.\n\n" + compactUrl(url).take(160)
+            else -> "지금은 클린 브라우저 첫 화면이에요."
+        }
+        AlertDialog.Builder(this)
+            .setTitle("연결 상태")
+            .setMessage(body)
+            .setPositiveButton("확인", null)
+            .show()
+    }
+
+    /**
+     * HTTPS 우선 연결: an http:// address that can be served over TLS is lifted to https://
+     * before it loads. Localhost and bare IPs are skipped (they usually have no certificate),
+     * and a host that already failed over https is left alone so the two schemes cannot
+     * bounce against each other.
+     */
+    private fun httpsUpgradeFor(target: String): String? {
+        if (!httpsFirstOn) return null
+        if (target.isBlank()) return null
+        val uri = try {
+            Uri.parse(target)
+        } catch (t: Throwable) {
+            return null
+        }
+        if (uri.scheme?.lowercase() != "http") return null
+        if (isLocalTarget(uri)) return null
+        if (uri.port != -1 && uri.port != 80) return null
+        val host = uri.host?.lowercase() ?: return null
+        if (httpFallbackHosts.contains(host)) return null
+        httpsUpgradedHosts.add(host)
+        return uri.buildUpon().scheme("https").port(-1).build().toString()
+    }
+
+    private fun isLocalTarget(uri: Uri): Boolean {
+        val host = uri.host?.lowercase() ?: return true
+        if (host.isEmpty()) return true
+        if (host == "localhost" || host.endsWith(".localhost") || host.endsWith(".local")) return true
+        if (host.startsWith("[") || host.contains(':')) return true
+        if (Regex("^\\d{1,3}(\\.\\d{1,3}){3}$").matches(host)) return true
+        if (!host.contains('.')) return true
+        return false
+    }
+
+    /**
+     * Comes back down to http:// once for a host whose upgraded https:// attempt failed, so a
+     * site without TLS still opens instead of showing an error page or reloading in a loop.
+     */
+    private fun fallBackToHttp(url: String) {
+        if (url.isBlank()) return
+        val uri = try {
+            Uri.parse(url)
+        } catch (t: Throwable) {
+            return
+        }
+        if (uri.scheme?.lowercase() != "https") return
+        val host = uri.host?.lowercase() ?: return
+        if (!httpsUpgradedHosts.remove(host)) return
+        if (!httpFallbackHosts.add(host)) return
+        val plain = uri.buildUpon().scheme("http").port(if (uri.port == 443) -1 else uri.port).build().toString()
+        toast("이 사이트는 HTTPS를 지원하지 않아 일반 연결로 열었어요")
+        handler.post { if (!isFinishing && !isDestroyed) webView.loadUrl(plain) }
+    }
+
+    private fun openDownloadsFolder() {
+        DownloadsFolder.open(this)
     }
 
     // ---------------------------------------------------------------- navigation guard
@@ -526,6 +675,14 @@ class MainActivity : Activity() {
             countBlocked("app")
             toast("외부 앱으로 넘어가는 링크를 막았어요")
             return true
+        }
+
+        if (request.isForMainFrame) {
+            val upgraded = httpsUpgradeFor(target)
+            if (upgraded != null) {
+                handler.post { if (!isFinishing && !isDestroyed) webView.loadUrl(upgraded) }
+                return true
+            }
         }
 
         if (adBlockOn && AdBlocker.isAdGateway(target)) {
@@ -632,7 +789,8 @@ class MainActivity : Activity() {
 
     private fun normalizeAddress(input: String): String {
         val text = input.trim()
-        if (text.startsWith("http://") || text.startsWith("https://")) return text
+        if (text.startsWith("https://")) return text
+        if (text.startsWith("http://")) return httpsUpgradeFor(text) ?: text
         if (text.startsWith("about:") || text.startsWith("file:")) return text
         val looksLikeHost = text.contains('.') && !text.contains(' ')
         if (looksLikeHost) return "https://" + text
@@ -651,6 +809,7 @@ class MainActivity : Activity() {
         translating = false
         updateTranslateButton()
         pageUrl = START_ORIGIN
+        updateSecurityIcon(null)
         urlBar.setText("")
         urlBar.clearFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
@@ -699,6 +858,24 @@ class MainActivity : Activity() {
             isChecked = redirectGuardOn
             setTextColor(ink)
         }
+        val ytSwitch = Switch(this).apply {
+            text = "유튜브 광고 차단 · 자동 건너뛰기"
+            textSize = 15f
+            isChecked = ytAdBlockOn
+            setTextColor(ink)
+        }
+        val bgPlaySwitch = Switch(this).apply {
+            text = "유튜브 백그라운드 재생"
+            textSize = 15f
+            isChecked = backgroundPlayOn
+            setTextColor(ink)
+        }
+        val httpsSwitch = Switch(this).apply {
+            text = "HTTPS 우선 연결 (보안 연결)"
+            textSize = 15f
+            isChecked = httpsFirstOn
+            setTextColor(ink)
+        }
         val stats = TextView(this).apply {
             text = "이번 실행에서 막은 광고·팝업·이동: " + blockedTotal.get() + "건"
             textSize = 12.5f
@@ -707,10 +884,20 @@ class MainActivity : Activity() {
         }
         val note = TextView(this).apply {
             text = "외부 이동 차단을 켜면 다른 사이트로 이동할 때마다 어느 주소로 가는지 먼저 보여 줍니다. " +
-                "1fichier·mediafire·mega 같은 파일 저장 사이트는 바로 열리고, 광고 경유 링크(clk.sh 등)는 건너뜁니다."
+                "1fichier·mediafire·mega 같은 파일 저장 사이트는 바로 열리고, 광고 경유 링크(clk.sh 등)는 건너뜁니다.\n\n" +
+                "유튜브 광고 차단은 영상 재생은 건드리지 않고 광고 요청과 광고 화면만 막습니다. " +
+                "HTTPS 우선 연결은 http 주소를 https로 바꿔 열고, 안 되는 사이트는 자동으로 원래대로 엽니다."
             textSize = 12f
             setTextColor(inkSoft)
             setPadding(0, dp(10), 0, 0)
+        }
+        val folderBtn = TextView(this).apply {
+            text = "📁 다운로드 폴더 열기"
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(accent)
+            setPadding(0, dp(14), 0, dp(4))
+            setOnClickListener { openDownloadsFolder() }
         }
         val allowedInfo = TextView(this).apply {
             text = if (allowedHosts.isEmpty()) {
@@ -740,8 +927,12 @@ class MainActivity : Activity() {
         }
         box.addView(adSwitch)
         box.addView(guardSwitch)
+        box.addView(ytSwitch)
+        box.addView(bgPlaySwitch)
+        box.addView(httpsSwitch)
         box.addView(stats)
         box.addView(note)
+        box.addView(folderBtn)
         box.addView(allowedInfo)
         box.addView(version)
 
@@ -751,10 +942,21 @@ class MainActivity : Activity() {
             .setTitle("🛡 클린 실드")
             .setView(scroll)
             .setPositiveButton("저장") { _, _ ->
+                val ytBefore = ytAdBlockOn
                 adBlockOn = adSwitch.isChecked
                 redirectGuardOn = guardSwitch.isChecked
-                prefs.edit().putBoolean("adblock", adBlockOn).putBoolean("guard", redirectGuardOn).apply()
+                ytAdBlockOn = ytSwitch.isChecked
+                backgroundPlayOn = bgPlaySwitch.isChecked
+                httpsFirstOn = httpsSwitch.isChecked
+                prefs.edit()
+                    .putBoolean("adblock", adBlockOn)
+                    .putBoolean("guard", redirectGuardOn)
+                    .putBoolean("ytadblock", ytAdBlockOn)
+                    .putBoolean("bgplay", backgroundPlayOn)
+                    .putBoolean("httpsfirst", httpsFirstOn)
+                    .apply()
                 updateShieldIcon()
+                if (ytBefore != ytAdBlockOn && isYouTubePage()) webView.reload()
                 toast(if (adBlockOn) "광고 차단을 켰어요" else "광고 차단을 껐어요")
             }
             .setNegativeButton("닫기", null)
@@ -780,22 +982,63 @@ class MainActivity : Activity() {
     private fun showVideoSheet() {
         val items = VideoRegistry.snapshot()
         val unsupported = VideoRegistry.unsupported()
-        if (items.isEmpty()) {
-            if (unsupported != null) {
-                showUnsupportedVideo(unsupported)
-            } else {
-                toast("영상을 찾지 못했어요. 영상을 한 번 재생한 뒤 ⬇ 를 다시 눌러 주세요.")
-            }
-            return
-        }
 
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        // One tap from the sheet to the folder the downloads actually land in.
+        val folderRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(18), dp(14), dp(18), dp(8))
+        }
+        val folderBtn = TextView(this).apply {
+            text = "📁 다운로드 폴더 열기"
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = rounded(accent, dp(10))
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener { openDownloadsFolder() }
+        }
+        folderRow.addView(folderBtn)
+        body.addView(folderRow)
+
+        if (items.isEmpty()) {
+            body.addView(TextView(this).apply {
+                text = "영상을 찾지 못했어요. 영상을 한 번 재생한 뒤 ⬇ 를 다시 눌러 주세요."
+                textSize = 13f
+                setTextColor(inkSoft)
+                setPadding(dp(20), dp(10), dp(20), dp(4))
+            })
+            if (unsupported != null) {
+                body.addView(TextView(this).apply {
+                    text = "· " + unsupported.label + ": " + unsupported.reason
+                    textSize = 11.5f
+                    setTextColor(inkSoft)
+                    setPadding(dp(20), dp(4), dp(20), dp(14))
+                })
+            }
+            val builder = AlertDialog.Builder(this)
+                .setTitle("⬇ 다운로드")
+                .setView(ScrollView(this).apply { addView(body) })
+                .setNegativeButton("닫기", null)
+            if (unsupported != null && unsupported.url.isNotBlank()) {
+                builder.setNeutralButton("영상 페이지 열기") { _, _ -> webView.loadUrl(unsupported.url) }
+            }
+            builder.create().show()
+            return
+        }
 
         val header = TextView(this).apply {
             text = "이 페이지에서 재생할 수 있는 영상 " + items.size + "개"
             textSize = 12.5f
             setTextColor(inkSoft)
-            setPadding(dp(20), dp(14), dp(20), dp(6))
+            setPadding(dp(20), dp(10), dp(20), dp(6))
         }
         body.addView(header)
 
@@ -875,25 +1118,7 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * YouTube/Vimeo 임베드, blob(MSE) 플레이어, 사이트가 암호화해 내보내는 스트림은
-     * 웹뷰에서 파일 하나로 저장할 수 없습니다. 아무 일도 안 일어난 것처럼 보이지 않도록
-     * 왜 저장할 수 없는지와 영상 페이지로 가는 길을 알려 줍니다.
-     */
-    private fun showUnsupportedVideo(info: VideoRegistry.Unsupported) {
-        AlertDialog.Builder(this)
-            .setTitle("이 영상은 저장할 수 없어요")
-            .setMessage(
-                info.label + "\n\n" + info.reason + "\n\n" +
-                    "같은 페이지에 MP4 / m3u8 영상이 있으면 저장 목록에 같이 표시됩니다."
-            )
-            .setPositiveButton("영상 페이지 열기") { _, _ ->
-                if (info.url.isNotBlank()) webView.loadUrl(info.url)
-            }
-            .setNegativeButton("닫기", null)
-            .show()
-    }
-
+    /** host/파일명 수준으로 줄인 주소. 다운로드 목록에서 어느 영상인지 알아보기 위한 표시입니다. */
     private fun shortHost(url: String): String {
         val host = AdBlocker.hostOfUrl(url)
         if (host.isBlank()) return url.take(40)
@@ -1240,6 +1465,12 @@ class MainActivity : Activity() {
             countBlocked("popup")
         }
 
+        /** The start page folder card: open Android's Downloads folder. */
+        @JavascriptInterface
+        fun openDownloads() {
+            handler.post { openDownloadsFolder() }
+        }
+
         /** A page anchor pointing at an ad gateway was blocked / unwrapped. */
         @JavascriptInterface
         fun overlayBlocked(count: Int) {
@@ -1316,6 +1547,7 @@ a.card span.t{color:#8b95a1;font-size:12px}
 </style></head><body><div class="wrap">
 <h1>🛡 클린 브라우저</h1>
 <p class="sub">광고·팝업·강제 이동을 막고, 영상은 저장하고, 페이지는 한 번에 한국어로 바꿉니다.</p>
+<a class="card" href="#" onclick="try{window.CS.openDownloads();}catch(e){};return false;"><b>📁 다운로드 폴더 열기</b><span class="t">저장한 영상</span></a>
 <a class="card" href="https://www.google.com"><b>Google</b><span class="t">검색</span></a>
 <a class="card" href="https://search.naver.com"><b>네이버</b><span class="t">검색</span></a>
 <a class="card" href="https://m.youtube.com"><b>YouTube</b><span class="t">영상</span></a>
@@ -1325,7 +1557,8 @@ a.card span.t{color:#8b95a1;font-size:12px}
 <a class="card" href="https://m.twitch.tv"><b>Twitch</b><span class="t">라이브</span></a>
 <div class="tip">위 주소창에 주소나 검색어를 입력하세요.<br>
 영상이 있는 페이지에서 상단 <b>⬇</b> 아이콘이 켜지면 눌러서 저장하고, 아래 <b>🌐한</b> 을 누르면 영어·일본어 페이지가 한국어로 바뀝니다. 다시 누르면 원문으로 돌아갑니다.<br>
-<b>🏠</b> 은 이 첫 화면으로 돌아오는 버튼, <b>EN</b> 은 한글을 영어로 바꾸는 버튼입니다. 주소창에 한글 검색어가 있으면 그것을, 비었거나 주소만 있으면 방금 복사한 글을 영어로 바꿔 주소창에 넣고 클립보드에도 넣어 둡니다.</div>
+<b>🏠</b> 은 이 첫 화면으로 돌아오는 버튼, <b>EN</b> 은 한글을 영어로 바꾸는 버튼입니다. 주소창에 한글 검색어가 있으면 그것을, 비었거나 주소만 있으면 방금 복사한 글을 영어로 바꿔 주소창에 넣고 클립보드에도 넣어 둡니다.<br>
+주소창 앞의 <b>🔒</b> 는 보안 연결(HTTPS), <b>⚠</b> 는 보안 연결이 아니라는 표시입니다. 유튜브에서는 광고가 뜨지 않고, 🛡 설정에서 백그라운드 재생을 켜면 화면을 꺼도 소리가 계속 납니다.</div>
 </div></body></html>
 """.trimIndent()
     }

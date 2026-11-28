@@ -227,6 +227,28 @@ object AdBlocker {
         "filesfly.io"
     )
 
+    /**
+     * YouTube (v1.3.0). The player asks for its ads on the same youtube.com host it serves
+     * the page from, so host blocking alone does nothing there. Only the ad *paths* are
+     * listed: /youtubei/v1/player (the video's own metadata) and googlevideo.com (the video
+     * bytes) are never touched, which is what keeps playback working.
+     */
+    private val YOUTUBE_AD_PATHS = listOf(
+        "/pagead/",
+        "/api/stats/ads",
+        "/api/stats/ad",
+        "/get_midroll_info",
+        "/api/stats/atr",
+        "/ptracking",
+        "/pagead/interactive"
+    )
+
+    private val YOUTUBE_HOSTS = hashSetOf(
+        "youtube.com",
+        "youtube-nocookie.com",
+        "youtu.be"
+    )
+
     /** URL path fragments that only ad frames / popunders use. */
     private val BLOCKED_PATH_HINTS = listOf(
         "/adserver/",
@@ -268,6 +290,37 @@ object AdBlocker {
         // Path heuristics only when there is a suspicious marker in the path itself.
         val path = pathOf(lower)
         if (path.isNotEmpty() && BLOCKED_PATH_HINTS.any { path.contains(it) }) return true
+        return false
+    }
+
+    /** youtube.com and its regional / m. / music. sub-domains, or an embed host. */
+    fun isYouTubeHost(host: String): Boolean {
+        val h = host.lowercase().removePrefix("www.")
+        if (h.isEmpty()) return false
+        if (YOUTUBE_HOSTS.contains(h)) return true
+        for (good in YOUTUBE_HOSTS) {
+            if (h.endsWith("." + good)) return true
+        }
+        return false
+    }
+
+    /**
+     * A YouTube ad / ad-tracking request, kept apart from the normal blocklist so that the
+     * video path can never be caught by it.
+     */
+    fun isYouTubeAd(rawUrl: String): Boolean {
+        if (rawUrl.isEmpty()) return false
+        val lower = rawUrl.lowercase()
+        if (!lower.startsWith("http")) return false
+        val host = hostOf(lower)
+        if (host.isEmpty()) return false
+        // The video itself: never blocked, whatever the path looks like.
+        if (host.endsWith("googlevideo.com")) return false
+        if (host.endsWith("ytimg.com")) return false
+        if (!isYouTubeHost(host)) return false
+        val path = pathOf(lower)
+        if (path.contains("/youtubei/v1/player")) return false
+        if (path.isNotEmpty() && YOUTUBE_AD_PATHS.any { path.contains(it) }) return true
         return false
     }
 

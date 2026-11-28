@@ -311,6 +311,150 @@ object Scripts {
 """.trimIndent()
 
     /**
+     * YouTube (v1.3.0): hide the ad slots, skip video ads automatically, and keep the player
+     * running when the screen goes away.
+     *
+     * The request side lives in [AdBlocker.isYouTubeAd]; this script only handles what the
+     * player draws and does on the page. Neither touches /youtubei/v1/player or
+     * googlevideo.com, so the video itself still loads and plays.
+     */
+    val YOUTUBE = """
+(function(){
+  try{
+    if(window.__csYtReady) return;
+    window.__csYtReady = true;
+
+    var HIDE = [
+      'ytd-ad-slot-renderer',
+      'ytd-display-ad-renderer',
+      'ytd-promoted-sparkles-web-renderer',
+      'ytd-promoted-video-renderer',
+      'ytd-banner-promo-renderer',
+      'ytd-statement-banner-renderer',
+      'ytd-in-feed-ad-layout-renderer',
+      'ytd-companion-slot-renderer',
+      'ytd-search-pyv-renderer',
+      'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"]',
+      'ytm-promoted-sparkles-web-renderer',
+      'ytm-promoted-video-renderer',
+      'ytm-companion-slot-renderer',
+      'ytm-companion-ad-renderer',
+      '#masthead-ad',
+      '#player-ads',
+      '#panels ytd-ad-slot-renderer',
+      '.ytp-ad-overlay-container',
+      '.ytp-ad-overlay-slot',
+      '.ytp-ad-image-overlay',
+      '.ytp-ad-text-overlay',
+      '.ytp-ad-progress-list',
+      '.ytp-ad-module'
+    ];
+
+    function addCss(){
+      try{
+        if(document.getElementById('__cs_yt_css')) return;
+        var css = '';
+        for(var i = 0; i < HIDE.length; i++){ css += HIDE[i] + '{display:none !important;}\n'; }
+        var st = document.createElement('style');
+        st.id = '__cs_yt_css';
+        st.type = 'text/css';
+        st.appendChild(document.createTextNode(css));
+        var root = document.head || document.documentElement;
+        if(root) root.appendChild(st);
+      }catch(e){}
+    }
+
+    function q(sel){
+      try{ return document.querySelector(sel); }catch(e){ return null; }
+    }
+
+    function clickAll(sel){
+      try{
+        var list = document.querySelectorAll(sel);
+        for(var i = 0; i < list.length && i < 20; i++){
+          var el = list[i];
+          if(!el) continue;
+          try{
+            if(el.click) el.click();
+            else if(el.dispatchEvent) el.dispatchEvent(new MouseEvent('click', {bubbles: true, cancelable: true}));
+          }catch(e){}
+        }
+      }catch(e){}
+    }
+
+    function adShowing(){
+      var p = q('.html5-video-player');
+      if(!p || !p.classList) return false;
+      return p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting');
+    }
+
+    var mutedByUs = false;
+
+    function unmute(){
+      if(!mutedByUs) return;
+      mutedByUs = false;
+      var v = q('video');
+      if(v){ try{ v.muted = false; }catch(e){} }
+    }
+
+    function tick(){
+      try{
+        if(!adShowing()){ unmute(); return; }
+        var v = q('video');
+        if(v){
+          if(!v.muted){ try{ v.muted = true; mutedByUs = true; }catch(e){} }
+          try{
+            var d = v.duration;
+            // A served ad has a finite length; live segments report Infinity.
+            if(isFinite(d) && d > 0 && v.currentTime < d - 0.5){ v.currentTime = d; }
+          }catch(e){}
+          try{ if(v.paused){ v.play(); } }catch(e){}
+        }
+        clickAll('.ytp-ad-skip-button');
+        clickAll('.ytp-ad-skip-button-modern');
+        clickAll('.ytp-skip-ad-button');
+        clickAll('.ytp-ad-skip-button-container button');
+        clickAll('.ytp-ad-skip-button-slot button');
+        clickAll('.ytp-ad-overlay-close-button');
+        clickAll('button[class*="skip"]');
+      }catch(e){}
+    }
+
+    function boot(){
+      addCss();
+      try{
+        if(document.body && !window.__csYtObserver){
+          window.__csYtObserver = new MutationObserver(function(){ addCss(); });
+          window.__csYtObserver.observe(document.body, {childList: true, subtree: true});
+        }
+      }catch(e){}
+    }
+
+    // --- background play: the player only pauses itself when the page looks hidden ---
+    try{
+      Object.defineProperty(document, 'hidden', {configurable: true, get: function(){ return false; }});
+      Object.defineProperty(document, 'visibilityState', {configurable: true, get: function(){ return 'visible'; }});
+      Object.defineProperty(document, 'webkitHidden', {configurable: true, get: function(){ return false; }});
+      Object.defineProperty(document, 'webkitVisibilityState', {configurable: true, get: function(){ return 'visible'; }});
+    }catch(e){}
+    try{
+      document.addEventListener('visibilitychange', function(e){
+        try{ e.stopImmediatePropagation(); }catch(t){}
+      }, true);
+      window.addEventListener('blur', function(e){
+        try{ e.stopImmediatePropagation(); }catch(t){}
+      }, true);
+    }catch(e){}
+
+    boot();
+    tick();
+    setInterval(function(){ try{ boot(); }catch(e){} }, 1000);
+    setInterval(function(){ try{ tick(); }catch(e){} }, 350);
+  }catch(e){}
+})();
+""".trimIndent()
+
+    /**
      * In-place Korean translation of visible text nodes.
      * __csTranslate() returns 'PENDING' | 'RESTORED' | 'EMPTY' so the native side can
      * translate the returned string without unwrapping nested JSON.
