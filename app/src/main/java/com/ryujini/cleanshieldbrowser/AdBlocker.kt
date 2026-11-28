@@ -324,6 +324,27 @@ object AdBlocker {
         return false
     }
 
+    /**
+     * yadongkorea21.com 계열 사이트의 자체 광고 (v1.5.0).
+     *
+     * 이 사이트는 같은 출처의 /live/ads.json 을 받아 배너·팝업을 그리고, 배너 그림은
+     * /live-ads/ 아래에서 가져옵니다. 목록을 빈 배열로 돌려주면 페이지는 정상적으로 그려지면서
+     * 광고만 사라집니다. 영상 재생(/embed/frame, api.ydydapi1.com)은 건드리지 않습니다.
+     */
+    fun isYadongHost(url: String): Boolean {
+        return hostOf(url.lowercase()).contains("yadongkorea")
+    }
+
+    fun isYadongAdsJson(url: String): Boolean {
+        if (!isYadongHost(url)) return false
+        return pathOf(url.lowercase()).endsWith("/live/ads.json")
+    }
+
+    fun isYadongAdAsset(url: String): Boolean {
+        if (!isYadongHost(url)) return false
+        return pathOf(url.lowercase()).contains("/live-ads/")
+    }
+
     /** True for a link-shortener / ad-gateway hop (clk.sh/full?api=...&url=...). */
     fun isAdGateway(rawUrl: String): Boolean {
         if (rawUrl.isEmpty()) return false

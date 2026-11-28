@@ -1,4 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="launcher_bg">#0E1116</color>
+    <!-- 지니브라우저 런처 배경(민트-그린). 예전 아이콘 색을 참조하는 곳이 있어 이름은 그대로 둡니다. -->
+    <color name="launcher_bg">#35C878</color>
 </resources>

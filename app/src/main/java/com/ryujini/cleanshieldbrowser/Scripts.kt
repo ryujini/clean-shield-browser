@@ -597,6 +597,110 @@ window.__csTtsExtract = function(){
 """.trimIndent()
 
     /**
+     * EN 버튼용: 웹페이지 안에서 마지막으로 입력하던 칸 기억하기 (v1.5.0).
+     *
+     * 툴바의 EN 을 누르면 WebView 가 포커스를 잃어 document.activeElement 가 body 로 바뀝니다.
+     * 그래서 focusin 을 듣고 [input / textarea / contenteditable] 칸을 window.__csLastInput 에
+     * 남겨 두었다가, 그 칸의 글자를 읽고(__csEnGet) 영어로 바꿔 넣습니다(__csEnSet).
+     *
+     * 값을 넣을 때 el.value = ... 만 하면 React·Vue·SPA 검색창(구글·유튜브 등)이 바뀐 것을
+     * 모르므로, 네이티브 setter 를 부르고 input·change 이벤트를 직접 던집니다.
+     */
+    val EN_FIELD = """
+(function(){
+  try{
+    if(window.__csEnReady) return;
+    window.__csEnReady = true;
+
+    function isEditable(el){
+      if(!el || !el.tagName) return false;
+      var tag = el.tagName.toUpperCase();
+      if(tag === 'TEXTAREA') return true;
+      if(tag === 'INPUT'){
+        var t = 'text';
+        try{ if(el.getAttribute) t = (el.getAttribute('type') || 'text').toLowerCase(); }catch(e){}
+        return t === '' || t === 'text' || t === 'search' || t === 'email' || t === 'url' || t === 'tel';
+      }
+      try{ if(el.isContentEditable) return true; }catch(e){}
+      return false;
+    }
+
+    document.addEventListener('focusin', function(e){
+      try{ if(isEditable(e.target)) window.__csLastInput = e.target; }catch(t){}
+    }, true);
+
+    window.__csEnEditable = isEditable;
+
+    window.__csEnTarget = function(){
+      try{
+        var a = document.activeElement;
+        if(isEditable(a)) return a;
+      }catch(e){}
+      var last = window.__csLastInput;
+      try{ if(last && last.isConnected !== false && last.tagName) return last; }catch(e){}
+      return null;
+    };
+
+    window.__csEnGet = function(){
+      var el = window.__csEnTarget();
+      if(!el) return JSON.stringify({found:false, text:''});
+      var text = '';
+      try{
+        if(el.isContentEditable) text = el.innerText || el.textContent || '';
+        else text = (el.value === null || el.value === undefined) ? '' : String(el.value);
+      }catch(e){}
+      return JSON.stringify({found:true, text:text.slice(0, 2000)});
+    };
+
+    function fire(el, value){
+      var ev = null;
+      try{
+        ev = new InputEvent('input', {bubbles:true, cancelable:true, data:value, inputType:'insertText'});
+      }catch(e){ ev = null; }
+      if(!ev){
+        try{ ev = new Event('input', {bubbles:true, cancelable:true}); }catch(e){ ev = null; }
+      }
+      if(ev) el.dispatchEvent(ev);
+      try{ el.dispatchEvent(new Event('change', {bubbles:true})); }catch(e){}
+    }
+
+    window.__csEnSet = function(english){
+      if(typeof english !== 'string') return false;
+      var el = window.__csEnTarget();
+      if(!el) return false;
+      try{
+        if(el.isContentEditable){
+          el.textContent = english;
+          fire(el, english);
+          try{ el.focus(); }catch(e){}
+          return true;
+        }
+        var tag = el.tagName.toUpperCase();
+        var proto = (tag === 'TEXTAREA') ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+        var desc = null;
+        try{ desc = Object.getOwnPropertyDescriptor(proto, 'value'); }catch(e){}
+        if(desc && desc.set) desc.set.call(el, english);
+        else el.value = english;
+        fire(el, english);
+        try{ el.focus(); }catch(e){}
+        try{ el.setSelectionRange(english.length, english.length); }catch(e){}
+        return true;
+      }catch(e){ return false; }
+    };
+  }catch(e){}
+})();
+""".trimIndent()
+
+    /** 웹페이지 칸의 글자를 읽어 오는 호출. 결과는 {found, text} JSON 문자열입니다. */
+    val EN_GET = "(function(){try{return (window.__csEnGet ? window.__csEnGet() : '');}catch(e){return '';}})();"
+
+    /** 웹페이지 칸에 영어를 넣는 호출. payload 는 JSON 으로 감싼 문자열입니다. */
+    fun enSet(payload: String): String {
+        return "(function(){try{return (window.__csEnSet ? window.__csEnSet(" + payload +
+            ") : false);}catch(e){return false;}})();"
+    }
+
+    /**
      * In-place Korean translation of visible text nodes.
      * __csTranslate() returns 'PENDING' | 'RESTORED' | 'EMPTY' so the native side can
      * translate the returned string without unwrapping nested JSON.

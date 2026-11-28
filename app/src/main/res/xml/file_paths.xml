@@ -1,0 +1,8 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  앱 안 다운로드 목록(v1.5.0)에서 받아 둔 파일을 열거나 공유할 때 쓰는 경로.
+  Download 폴더와 그 아래 CleanShield · JiniBrowser 폴더를 그대로 덮습니다.
+-->
+<paths>
+    <external-path name="downloads" path="Download/" />
+</paths>

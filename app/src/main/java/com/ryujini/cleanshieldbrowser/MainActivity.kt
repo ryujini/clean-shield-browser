@@ -128,6 +128,12 @@ class MainActivity : Activity() {
     private var pageUrl: String = ""
     private var userAgentString: String = ""
 
+    /** 주소창이 마지막으로 포커스를 잃은 시각. EN 버튼이 "방금 주소창에 입력했는지" 판단합니다. */
+    private var urlBarFocusLostAt = 0L
+
+    /** 첫 화면 "자주 가는 사이트 TOP 5" 재료. */
+    private val visitStats by lazy { VisitStats(this) }
+
     // ---------------------------------------------------------------- lifecycle
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -152,7 +158,7 @@ class MainActivity : Activity() {
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
-            webView.loadDataWithBaseURL(START_ORIGIN, HOME_HTML, "text/html", "UTF-8", null)
+            webView.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
         }
     }
 
@@ -257,6 +263,10 @@ class MainActivity : Activity() {
             } else {
                 false
             }
+        }
+        // EN 버튼을 누르면 주소창 포커스가 풀리므로, 언제 빠졌는지 적어 둡니다.
+        urlBar.setOnFocusChangeListener { _, hasFocus ->
+            if (!hasFocus) urlBarFocusLostAt = System.currentTimeMillis()
         }
 
         adBadge = TextView(this).apply {
@@ -440,6 +450,15 @@ class MainActivity : Activity() {
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             if (request == null) return null
             val url = request.url?.toString() ?: return null
+            // yadongkorea21 계열의 자체 광고: 목록을 빈 배열로 돌려주고 배너 그림을 막습니다.
+            if (adBlockOn && AdBlocker.isYadongAdsJson(url)) {
+                countBlocked("ad")
+                return emptyAdsResponse()
+            }
+            if (adBlockOn && AdBlocker.isYadongAdAsset(url)) {
+                countBlocked("ad")
+                return blockedResponse()
+            }
             if (AdBlocker.isBlocked(url, adBlockOn)) {
                 countBlocked("ad")
                 return blockedResponse()
@@ -472,6 +491,8 @@ class MainActivity : Activity() {
             super.onPageStarted(view, url, favicon)
             pageUrl = url ?: ""
             updateSecurityIcon(pageUrl)
+            // 광고 문(gate) 스크립트보다 먼저 "광고 봤음" 표시를 심어 둡니다.
+            applyYadongGateCookie(pageUrl)
             stopReadingQuietly()
             VideoRegistry.clear()
             StreamProbe.reset()
@@ -495,6 +516,8 @@ class MainActivity : Activity() {
             if (!url.isNullOrBlank()) pageUrl = url
             updateSecurityIcon(pageUrl)
             injectScripts()
+            rememberVisit(view?.title)
+            applyYadongGateCookie(pageUrl)
         }
 
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
@@ -518,6 +541,11 @@ class MainActivity : Activity() {
     }
 
     private inner class ChromeClient : WebChromeClient() {
+
+        override fun onReceivedTitle(view: WebView?, title: String?) {
+            super.onReceivedTitle(view, title)
+            retitleVisit(title)
+        }
 
         override fun onCreateWindow(view: WebView?, isDialog: Boolean, isUserGesture: Boolean, resultMsg: android.os.Message?): Boolean {
             countBlocked("popup")
@@ -601,6 +629,39 @@ class MainActivity : Activity() {
         return WebResourceResponse("text/plain", "utf-8", ByteArrayInputStream(ByteArray(0)))
     }
 
+    /**
+     * 광고 목록 요청(ads.json)에 돌려주는 빈 목록 (v1.5.0).
+     *
+     * 빈 파일을 돌려주면 페이지 스크립트가 JSON 을 읽다가 멈춰 화면이 비어 버립니다. 그래서
+     * 형식은 그대로 두고 배열만 비운 JSON 을 정상 응답으로 보냅니다.
+     */
+    private fun emptyAdsResponse(): WebResourceResponse {
+        val body = "{\"ok\":true,\"banners\":[]}".toByteArray(Charsets.UTF_8)
+        return WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(body))
+    }
+
+    /**
+     * yd-vad-gate.js 가 영상 앞에 광고를 끼워 넣지 않도록, 이 사이트에서는 "광고를 이미 봤다"
+     * 표시(yd-vad12-seen=1)를 미리 심어 둡니다. 영상 재생 주소는 건드리지 않습니다.
+     */
+    private fun applyYadongGateCookie(url: String) {
+        if (url.isBlank() || !url.startsWith("http")) return
+        if (!AdBlocker.isYadongHost(url)) return
+        try {
+            val cookies = CookieManager.getInstance()
+            cookies.setCookie(url, "yd-vad12-seen=1; path=/")
+            cookies.flush()
+        } catch (t: Throwable) {
+        }
+        try {
+            webView.evaluateJavascript(
+                "try{document.cookie='yd-vad12-seen=1; path=/';}catch(e){}",
+                null
+            )
+        } catch (t: Throwable) {
+        }
+    }
+
     private fun injectScripts() {
         try {
             webView.evaluateJavascript(Scripts.POPUP, null)
@@ -608,6 +669,7 @@ class MainActivity : Activity() {
             webView.evaluateJavascript(Scripts.VIDEO, null)
             webView.evaluateJavascript(Scripts.TRANSLATE, null)
             webView.evaluateJavascript(Scripts.TTS_EXTRACT, null)
+            webView.evaluateJavascript(Scripts.EN_FIELD, null)
             if (isYouTubePage()) webView.evaluateJavascript(Scripts.youtube(backgroundPlayOn), null)
         } catch (t: Throwable) {
         }
@@ -639,7 +701,7 @@ class MainActivity : Activity() {
                 "🔒 보안 연결(HTTPS)로 열려 있어요. 주고받는 내용이 암호화됩니다.\n\n" + compactUrl(url).take(160)
             url.startsWith("http://") ->
                 "⚠ 보안 연결이 아니에요(HTTP). 이 페이지에서 입력한 내용은 암호화되지 않습니다.\n\n" + compactUrl(url).take(160)
-            else -> "지금은 클린 브라우저 첫 화면이에요."
+            else -> "지금은 지니브라우저 첫 화면이에요."
         }
         AlertDialog.Builder(this)
             .setTitle("연결 상태")
@@ -715,6 +777,43 @@ class MainActivity : Activity() {
 
     private fun openDownloadsFolder() {
         DownloadsFolder.open(this)
+    }
+
+    /**
+     * ⬇ 시트·첫 화면·🛡 설정에서 여는 앱 안 다운로드 목록 (v1.5.0).
+     * Android 12 이하에서는 Download 폴더를 읽는 권한이 필요할 수 있어, 없으면 먼저 묻습니다.
+     */
+    private fun showDownloadsList() {
+        if (isFinishing || isDestroyed) return
+        if (DownloadsStore.needsLegacyPermission(this)) {
+            try {
+                requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), REQ_STORAGE)
+                toast("저장한 파일을 보려면 파일 접근을 허용해 주세요")
+            } catch (t: Throwable) {
+                toast("다운로드 목록을 열지 못했어요")
+            }
+            return
+        }
+        try {
+            DownloadsSheet(this).show()
+        } catch (t: Throwable) {
+            toast("다운로드 목록을 열지 못했어요")
+        }
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != REQ_STORAGE) return
+        val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            showDownloadsList()
+        } else {
+            toast("권한을 허용하지 않으면 목록이 비어 보일 수 있어요")
+        }
     }
 
     // ---------------------------------------------------------------- navigation guard
@@ -877,7 +976,40 @@ class MainActivity : Activity() {
         urlBar.clearFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(urlBar.windowToken, 0)
-        webView.loadDataWithBaseURL(START_ORIGIN, HOME_HTML, "text/html", "UTF-8", null)
+        webView.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
+    }
+
+    /** 첫 화면 HTML. 홈으로 올 때마다 자주 가는 사이트 순위를 새로 그립니다. */
+    private fun homeHtml(): String {
+        return try {
+            HomePage.html(visitStats.top(5))
+        } catch (t: Throwable) {
+            HomePage.html(emptyList())
+        }
+    }
+
+    // ---------------------------------------------------------------- visit stats
+
+    /** 실제 웹페이지가 다 열렸을 때 사이트 방문 횟수를 한 번 셉니다. */
+    private fun rememberVisit(title: String?) {
+        val url = pageUrl
+        if (url.isBlank()) return
+        if (url.startsWith(START_ORIGIN) || url.startsWith("data:") || url.startsWith("about:")) return
+        try {
+            visitStats.record(url, title)
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 제목이 늦게 도착했을 때 횟수는 그대로 두고 제목만 채웁니다. */
+    private fun retitleVisit(title: String?) {
+        val url = pageUrl
+        if (url.isBlank() || title.isNullOrBlank()) return
+        if (url.startsWith(START_ORIGIN) || url.startsWith("data:") || url.startsWith("about:")) return
+        try {
+            visitStats.retitle(url, title)
+        } catch (t: Throwable) {
+        }
     }
 
     // ---------------------------------------------------------------- blocking counters
@@ -970,11 +1102,11 @@ class MainActivity : Activity() {
                 toast("백그라운드 재생을 껐어요")
             }
         }
-        addSwitch("HTTPS 우선 연결 (보안 연결)", httpsFirstOn, null) { on ->
+        addSwitch("HTTPS 보안연결", httpsFirstOn, "http 주소를 https 로 바꿔 엽니다") { on ->
             httpsFirstOn = on
             save("httpsfirst", on)
         }
-        addSwitch("HTTPS(SNI) 우회 연결", sniBypassOn, "통신사에서 막은 사이트를 우회 연결로 엽니다") { on ->
+        addSwitch("HTTPS 우회연결", sniBypassOn, "통신사에서 막은 사이트를 우회 연결로 엽니다") { on ->
             sniBypassOn = on
             save("snibypass", on)
             applySniBypass(on, true)
@@ -992,20 +1124,20 @@ class MainActivity : Activity() {
                 "1fichier·mediafire·mega 같은 파일 저장 사이트는 바로 열리고, 광고 경유 링크(clk.sh 등)는 건너뜁니다.\n\n" +
                 "유튜브 광고 차단은 영상 재생은 건드리지 않고 광고 요청과 광고 화면만 막습니다. " +
                 "백그라운드 재생을 켜면 다른 앱으로 넘어가거나 화면을 꺼도 영상 소리가 이어집니다.\n\n" +
-                "HTTPS 우선 연결은 http 주소를 https로 바꿔 열고, 안 되는 사이트는 자동으로 원래대로 엽니다. " +
-                "HTTPS(SNI) 우회 연결은 통신사가 사이트 이름(SNI)을 보고 막는 연결을 기기 안에서 한 번 갈라 보내 " +
+                "HTTPS 보안연결은 http 주소를 https로 바꿔 열고, 안 되는 사이트는 자동으로 원래대로 엽니다. " +
+                "HTTPS 우회연결은 통신사가 사이트 이름(SNI)을 보고 막는 연결을 기기 안에서 한 번 갈라 보내 " +
                 "뚫는 기능입니다. 유튜브나 은행처럼 정상적으로 열리는 사이트에서 문제가 생기면 이 스위치를 꺼 주세요."
             textSize = 12f
             setTextColor(inkSoft)
             setPadding(0, dp(10), 0, 0)
         }
         val folderBtn = TextView(this).apply {
-            text = "📁 다운로드 폴더 열기"
+            text = "📁 다운로드 목록 열기"
             textSize = 14f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(accent)
             setPadding(0, dp(14), 0, dp(4))
-            setOnClickListener { openDownloadsFolder() }
+            setOnClickListener { showDownloadsList() }
         }
         val allowedInfo = TextView(this).apply {
             text = if (allowedHosts.isEmpty()) {
@@ -1028,7 +1160,7 @@ class MainActivity : Activity() {
             }
         }
         val version = TextView(this).apply {
-            text = "클린 브라우저 v" + BuildConfig.VERSION_NAME + " (v" + BuildConfig.VERSION_CODE + ")" +
+            text = "지니브라우저 v" + BuildConfig.VERSION_NAME + " (v" + BuildConfig.VERSION_CODE + ")" +
                 (if (proxyActive) " · 우회 연결 켜짐" else "")
             textSize = 11.5f
             setTextColor(inkSoft)
@@ -1044,7 +1176,7 @@ class MainActivity : Activity() {
 
         // 저장/닫기 두 버튼을 두지 않습니다. 스위치는 누르는 순간 저장되므로 닫기만 있으면 됩니다.
         AlertDialog.Builder(this)
-            .setTitle("🛡 클린 실드")
+            .setTitle("🛡 지니브라우저 설정")
             .setView(scroll)
             .setPositiveButton("닫기", null)
             .show()
@@ -1152,7 +1284,7 @@ class MainActivity : Activity() {
             setPadding(dp(18), dp(14), dp(18), dp(8))
         }
         val folderBtn = TextView(this).apply {
-            text = "📁 다운로드 폴더 열기"
+            text = "📁 다운로드 목록 열기"
             textSize = 13.5f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Color.WHITE)
@@ -1163,7 +1295,7 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             )
-            setOnClickListener { openDownloadsFolder() }
+            setOnClickListener { showDownloadsList() }
         }
         folderRow.addView(folderBtn)
         body.addView(folderRow)
@@ -1488,6 +1620,9 @@ class MainActivity : Activity() {
     /** What the EN button should translate, plus how to put the English words back. */
     private class SearchTarget(val text: String, val rebuild: (String) -> String)
 
+    /** 영어로 바꾼 결과를 어디에 넣을지. */
+    private enum class EnDestination { WEB_FIELD, ADDRESS_BAR, CLIPBOARD }
+
     private fun plainTarget(text: String): SearchTarget = SearchTarget(text) { english -> english }
 
     private fun looksLikeUrl(text: String): Boolean {
@@ -1496,13 +1631,14 @@ class MainActivity : Activity() {
     }
 
     /**
-     * EN 버튼 (v1.2.0): 한글을 영어로 바꿉니다.
+     * EN 버튼 (v1.5.0): 한글을 영어로 바꿉니다.
      *
-     * 1) 주소·검색창에 한글 검색어가 있으면 그것을 바꿔 같은 칸에 넣고 클립보드에도 복사합니다.
+     * 1) 주소·검색창에 방금 한글을 입력했으면 그것을 바꿔 같은 칸에 넣고 클립보드에도 복사합니다.
      *    검색 결과 주소(…?q=한글)라면 그 물음표 부분만 바꿔 주소는 그대로 둡니다.
-     * 2) 주소창이 비었거나 주소만 있으면 클립보드를 읽어, 복사해 둔 한글(기사 제목, 메뉴 이름 등)을
-     *    영어로 바꿔 주소창과 클립보드 양쪽에 넣습니다.
-     * 3) 둘 다 한글이 없으면 무엇이 없는지 알려 줍니다.
+     * 2) 아니면 웹페이지에서 지금(또는 마지막으로) 입력하던 칸을 봅니다. 툴바의 EN 을 누르면
+     *    WebView 포커스가 풀리므로, 페이지 쪽에서 focusin 을 듣고 기억해 둔 칸을 씁니다. 그 칸에
+     *    한글이 있으면 영어로 바꿔 **그 칸에 그대로** 넣습니다(구글·유튜브 같은 SPA 검색창도 인식).
+     * 3) 둘 다 한글이 없으면 예전처럼 주소창 → 클립보드 순서로 찾습니다.
      */
     private fun onEnTap() {
         if (translatingSearch) {
@@ -1510,17 +1646,68 @@ class MainActivity : Activity() {
             return
         }
         val barText = urlBar.text?.toString()?.trim() ?: ""
-        val fromBar = koreanTarget(barText)
-        if (fromBar != null) {
-            translateSearch(fromBar, fromClipboard = false)
-            return
+        val barFresh = urlBar.hasFocus() || System.currentTimeMillis() - urlBarFocusLostAt < 1500
+        if (barFresh) {
+            val fromBar = koreanTarget(barText)
+            if (fromBar != null) {
+                translateSearch(fromBar, EnDestination.ADDRESS_BAR)
+                return
+            }
         }
-        val fromClip = koreanTarget(readClipboard() ?: "")
-        if (fromClip != null) {
-            translateSearch(fromClip, fromClipboard = true)
-            return
+        webFieldText { webText ->
+            val trimmed = webText.trim()
+            if (trimmed.isNotEmpty() && hangul.containsMatchIn(trimmed)) {
+                translateSearch(plainTarget(trimmed.take(300)), EnDestination.WEB_FIELD)
+                return@webFieldText
+            }
+            val fromBar = koreanTarget(barText)
+            if (fromBar != null) {
+                translateSearch(fromBar, EnDestination.ADDRESS_BAR)
+                return@webFieldText
+            }
+            val fromClip = koreanTarget(readClipboard() ?: "")
+            if (fromClip != null) {
+                translateSearch(fromClip, EnDestination.CLIPBOARD)
+                return@webFieldText
+            }
+            toast("검색창이나 클립보드에 한글이 없어요")
         }
-        toast("검색창이나 클립보드에 한글이 없어요")
+    }
+
+    /** 웹페이지에서 지금(또는 마지막으로) 입력하던 칸의 글자를 읽어 옵니다. */
+    private fun webFieldText(callback: (String) -> Unit) {
+        try {
+            webView.evaluateJavascript(Scripts.EN_GET) { raw ->
+                val inner = decodeJsString(raw)
+                val text = try {
+                    if (inner.isBlank()) "" else JSONObject(inner).optString("text")
+                } catch (t: Throwable) {
+                    ""
+                }
+                callback(text)
+            }
+        } catch (t: Throwable) {
+            callback("")
+        }
+    }
+
+    /** 영어 결과를 웹페이지의 그 칸에 직접 넣습니다. SPA 검색창도 알아채도록 이벤트까지 던집니다. */
+    private fun putIntoWebField(english: String) {
+        val payload = JSONObject.quote(english)
+        try {
+            webView.evaluateJavascript(Scripts.enSet(payload)) { raw ->
+                val ok = (raw ?: "").trim() == "true"
+                if (ok) {
+                    toast("웹페이지 검색창의 한글을 영어로 바꿨어요")
+                } else {
+                    copyToClipboard(english)
+                    toast("검색창에 넣지 못했어요. 영어 결과는 클립보드에 복사했어요")
+                }
+            }
+        } catch (t: Throwable) {
+            copyToClipboard(english)
+            toast("검색창에 넣지 못했어요. 영어 결과는 클립보드에 복사했어요")
+        }
     }
 
     /**
@@ -1546,7 +1733,7 @@ class MainActivity : Activity() {
         return SearchTarget(decoded.take(300)) { english -> head + key + "=" + Uri.encode(english) + tail }
     }
 
-    private fun translateSearch(target: SearchTarget, fromClipboard: Boolean) {
+    private fun translateSearch(target: SearchTarget, destination: EnDestination) {
         translatingSearch = true
         enBtn.text = "…"
         SearchTranslator.koToEn(target.text) { result, error ->
@@ -1557,14 +1744,22 @@ class MainActivity : Activity() {
                 toast(error ?: "영어로 바꾸지 못했어요")
                 return@koToEn
             }
-            val value = target.rebuild(result)
-            urlBar.setText(value)
-            urlBar.setSelection(value.length)
-            copyToClipboard(result)
-            if (fromClipboard) {
-                toast("클립보드 변환: " + result)
-            } else {
-                toast("영어로 바꿨어요. 클립보드에도 복사했어요")
+            when (destination) {
+                EnDestination.WEB_FIELD -> putIntoWebField(result)
+                EnDestination.ADDRESS_BAR -> {
+                    val value = target.rebuild(result)
+                    urlBar.setText(value)
+                    urlBar.setSelection(value.length)
+                    copyToClipboard(result)
+                    toast("영어로 바꿨어요. 클립보드에도 복사했어요")
+                }
+                EnDestination.CLIPBOARD -> {
+                    val value = target.rebuild(result)
+                    urlBar.setText(value)
+                    urlBar.setSelection(value.length)
+                    copyToClipboard(result)
+                    toast("클립보드 변환: " + result)
+                }
             }
         }
     }
@@ -1741,10 +1936,10 @@ class MainActivity : Activity() {
             countBlocked("popup")
         }
 
-        /** The start page folder card: open Android's Downloads folder. */
+        /** The start page downloads card: open the in-app download list. */
         @JavascriptInterface
         fun openDownloads() {
-            handler.post { openDownloadsFolder() }
+            handler.post { showDownloadsList() }
         }
 
         /** A page anchor pointing at an ad gateway was blocked / unwrapped. */
@@ -1807,35 +2002,7 @@ class MainActivity : Activity() {
     companion object {
         private const val START_ORIGIN = "https://start.clean.shield/"
 
-        private val HOME_HTML = """
-<!DOCTYPE html>
-<html lang="ko"><head><meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<style>
-body{margin:0;font-family:-apple-system,Roboto,sans-serif;background:#0f1218;color:#e9edf3}
-.wrap{padding:26px 18px 30px}
-h1{font-size:21px;margin:0 0 6px;letter-spacing:-0.3px}
-p.sub{color:#8b95a1;font-size:13px;margin:0 0 20px;line-height:1.5}
-a.card{display:flex;justify-content:space-between;align-items:center;background:#1a2029;border-radius:14px;padding:15px 16px;margin-bottom:9px;color:#e9edf3;text-decoration:none;font-size:15px}
-a.card span.t{color:#8b95a1;font-size:12px}
-.tip{background:#141a22;border:1px solid #232c38;border-radius:14px;padding:14px;font-size:12.5px;color:#9aa4b2;line-height:1.7;margin-top:16px}
-.tip b{color:#cfd8e3}
-</style></head><body><div class="wrap">
-<h1>🛡 클린 브라우저</h1>
-<p class="sub">광고·팝업·강제 이동을 막고, 영상은 저장하고, 페이지는 한 번에 한국어로 바꿉니다.</p>
-<a class="card" href="#" onclick="try{window.CS.openDownloads();}catch(e){};return false;"><b>📁 다운로드 폴더 열기</b><span class="t">저장한 영상</span></a>
-<a class="card" href="https://www.google.com"><b>Google</b><span class="t">검색</span></a>
-<a class="card" href="https://search.naver.com"><b>네이버</b><span class="t">검색</span></a>
-<a class="card" href="https://m.youtube.com"><b>YouTube</b><span class="t">영상</span></a>
-<a class="card" href="https://tvmon1.com/drama/12713/406794086"><b>TVMON 드라마</b><span class="t">굿파트너 2 3화</span></a>
-<a class="card" href="https://www.daum.net"><b>다음</b><span class="t">뉴스</span></a>
-<a class="card" href="https://www.netflix.com"><b>Netflix</b><span class="t">OTT</span></a>
-<a class="card" href="https://m.twitch.tv"><b>Twitch</b><span class="t">라이브</span></a>
-<div class="tip">위 주소창에 주소나 검색어를 입력하세요.<br>
-영상이 있는 페이지에서 상단 <b>⬇</b> 아이콘이 켜지면 눌러서 저장하고, 아래 <b>🌐한</b> 을 누르면 영어·일본어 페이지가 한국어로 바뀝니다. 다시 누르면 원문으로 돌아갑니다.<br>
-<b>🏠</b> 은 이 첫 화면으로 돌아오는 버튼, <b>EN</b> 은 한글을 영어로 바꾸는 버튼입니다. 주소창에 한글 검색어가 있으면 그것을, 비었거나 주소만 있으면 방금 복사한 글을 영어로 바꿔 주소창에 넣고 클립보드에도 넣어 둡니다.<br>
-주소창 앞의 <b>🔒</b> 는 보안 연결(HTTPS), <b>⚠</b> 는 보안 연결이 아니라는 표시입니다. 유튜브에서는 광고가 뜨지 않고, 🛡 설정에서 백그라운드 재생을 켜면 화면을 꺼도 소리가 계속 납니다. 아래 <b>🔊</b> 을 누르면 본문만 4~6문장으로 요약해 여성 음성으로 읽어 주고, 다시 누르면 멈춥니다.</div>
-</div></body></html>
-""".trimIndent()
+        /** 저장소를 읽는 권한 요청 번호 (Android 12 이하). */
+        private const val REQ_STORAGE = 1010
     }
 }

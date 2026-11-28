@@ -48,7 +48,7 @@ object DownloadHelper {
             val name = fileNameFor(url)
             val request = DownloadManager.Request(Uri.parse(url))
             request.setTitle(name)
-            request.setDescription("클린 브라우저에서 내려받는 중")
+            request.setDescription("지니브라우저에서 내려받는 중")
             request.setMimeType(mimeFor(url))
             request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
             request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)

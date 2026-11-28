@@ -422,7 +422,7 @@ class DownloadService : Service() {
     private fun createChannel() {
         val manager = getSystemService(NotificationManager::class.java)
         val channel = NotificationChannel(CHANNEL_ID, "영상 다운로드", NotificationManager.IMPORTANCE_LOW)
-        channel.description = "클린 브라우저의 영상 다운로드 진행 상황"
+        channel.description = "지니브라우저의 영상 다운로드 진행 상황"
         channel.setShowBadge(false)
         manager.createNotificationChannel(channel)
     }

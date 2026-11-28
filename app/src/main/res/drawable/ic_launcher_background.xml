@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  지니브라우저 런처 아이콘 배경 (v1.5.0).
+  상큼한 민트-그린 그라데이션 + 왼쪽 위의 부드러운 빛. 적응형 아이콘의 108x108 캔버스를
+  꽉 채우므로 어떤 런처 마스크(원·스퀘어클)로 잘려도 색이 끊기지 않습니다.
+-->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="linear"
+                android:startX="0"
+                android:startY="0"
+                android:endX="108"
+                android:endY="108">
+                <item android:offset="0" android:color="#FF63E39A" />
+                <item android:offset="0.55" android:color="#FF35C878" />
+                <item android:offset="1" android:color="#FF12A05D" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 왼쪽 위에서 번지는 부드러운 빛 -->
+    <path android:pathData="M0,0 L108,0 L108,108 L0,108 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:type="radial"
+                android:centerX="32"
+                android:centerY="24"
+                android:gradientRadius="86">
+                <item android:offset="0" android:color="#4DFFFFFF" />
+                <item android:offset="0.55" android:color="#14FFFFFF" />
+                <item android:offset="1" android:color="#00FFFFFF" />
+            </gradient>
+        </aapt:attr>
+    </path>
+</vector>

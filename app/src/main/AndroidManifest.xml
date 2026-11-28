@@ -9,6 +9,10 @@
     <!-- 유튜브 백그라운드 재생: 화면이 꺼져도 앱이 얼지 않도록 전경 서비스 + WakeLock -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- 앱 안 다운로드 목록: Android 12 이하에서 Download 폴더를 읽기 위해 필요한 권한만 받습니다. -->
+    <uses-permission
+        android:name="android.permission.READ_EXTERNAL_STORAGE"
+        android:maxSdkVersion="32" />
 
     <!-- 읽어 주기(TTS) 엔진을 찾을 수 있도록 패키지 가시성을 열어 둡니다 (Android 11+). -->
     <queries>
@@ -21,6 +25,7 @@
         android:allowBackup="true"
         android:hardwareAccelerated="true"
         android:icon="@mipmap/ic_launcher"
+        android:roundIcon="@mipmap/ic_launcher_round"
         android:label="@string/app_name"
         android:supportsRtl="true"
         android:theme="@android:style/Theme.Material.Light.NoActionBar"
@@ -47,6 +52,17 @@
             android:name=".MediaPlayService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!-- 다운로드 목록에서 받아 둔 파일을 열기·공유할 때 쓰는 content:// 통로 -->
+        <provider
+            android:name="androidx.core.content.FileProvider"
+            android:authorities="${applicationId}.files"
+            android:exported="false"
+            android:grantUriPermissions="true">
+            <meta-data
+                android:name="android.support.FILE_PROVIDER_PATHS"
+                android:resource="@xml/file_paths" />
+        </provider>
     </application>
 
 </manifest>

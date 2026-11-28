@@ -1,6 +1,17 @@
-# 클린 브라우저 (Clean Shield Browser)
+# 지니브라우저 (구 클린 브라우저)
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
+
+## v1.5.0 새 기능
+
+- **🚫 `yadongkorea21.com` 내부 광고 제거** — 이 사이트는 같은 출처의 `/live/ads.json` 을 받아 배너·팝업을 그리고 배너 그림을 `/live-ads/` 에서 가져옵니다. 광고 차단이 켜져 있으면 `shouldInterceptRequest` 가 그 요청에 `{"ok":true,"banners":[]}` 를 `application/json` 으로 돌려주고(페이지 스크립트가 JSON 을 읽다 멈추지 않도록 빈 파일이 아니라 정상 JSON), `/live-ads/` 그림은 빈 응답으로 막습니다. `/yd-vad-gate.js` 가 영상 앞에 광고를 끼워 넣지 않도록 이 사이트에서만 쿠키 `yd-vad12-seen=1` 을 심고, 영상 재생(`api.ydydapi1.com` / `/embed/frame`)은 건드리지 않습니다 (`AdBlocker.isYadongAdsJson`, `isYadongAdAsset`, `MainActivity.emptyAdsResponse`).
+- **📁 앱 안 다운로드 목록** — `📁 다운로드 폴더 열기` 가 시스템 파일 앱을 띄우던 것을, 앱 안 목록 화면으로 바꿨습니다. `MediaStore.Downloads` 와 `Download/`·`Download/CleanShield`·`Download/JiniBrowser` 를 함께 읽어 이름·크기(KB/MB)·수정 시각을 보여 주고, 줄을 누르면 열기(`FileProvider` content URI, `ACTION_VIEW`), `공유`(`ACTION_SEND`), `✕` 삭제(확인 창)가 됩니다. 아래쪽 `🗂 시스템 파일 앱으로 열기` 는 예전 방식 그대로 남겨 둡니다. ⬇ 시트·첫 화면·🛡 설정 어디서든 같은 목록이 열립니다 (`DownloadsStore.kt`, `DownloadsSheet.kt`).
+- **🏠 홈 화면 개편** — 고정 바로가기를 **구글·유튜브·네이버·네이버웹툰** 네 개만 남기고(TVMON·다음·Netflix·Twitch 제거), 그 아래에 **자주 가는 사이트 TOP 5** 를 1~5위로 보여 줍니다. 페이지가 열릴 때마다 루트 도메인 단위로 방문 횟수와 페이지 제목을 `visit_stats` 에 쌓고(구글·유튜브·네이버, `about:blank`, `data:`, 첫 화면, 오류 페이지 제외), 홈으로 올 때마다 다시 그립니다 (`VisitStats.kt`, `HomePage.kt`).
+- **🎯 EN 버튼: 웹페이지 검색창 직접 번역** — 툴바의 EN 을 누르면 WebView 포커스가 풀려 `document.activeElement` 가 사라지는 문제를, 페이지에 넣는 `focusin` 리스너(`window.__csLastInput`)로 해결했습니다. 마지막으로 입력하던 `input`/`textarea`/`contenteditable` 칸에 한글이 있으면 ML Kit 으로 영어로 바꿔 **그 칸에 그대로** 넣고, `HTMLInputElement.prototype` 의 value setter + `input`·`change` 이벤트로 구글·유튜브 같은 SPA 검색창도 바뀐 값을 알아채게 합니다. 주소창에 방금 입력한 한글이 있으면 예전처럼 주소창을 먼저 바꾸고, 둘 다 아니면 주소창 → 클립보드 순서로 넘어갑니다 (`Scripts.EN_FIELD`).
+- **🛡 설정 이름 정리** — `HTTPS 우선 연결 (보안 연결)` → **`HTTPS 보안연결`**, `HTTPS(SNI) 우회 연결` → **`HTTPS 우회연결`**. 설명 문장도 같은 이름으로 맞췄습니다.
+- **🔊 읽어 주기 음성 업그레이드** — 이제 **Microsoft Edge 신경망 음성**(`ko-KR-SunHiNeural`)으로 읽습니다. 앱이 Edge 읽어 주기 서비스에 직접 붙어 MP3 를 받아 `MediaPlayer` 로 재생하며, 서버·API 키는 쓰지 않습니다. 지금 서비스가 요구하는 **v2 `Sec-MS-GEC` 토큰**(윈도우 파일타임 5분 내림 + 신뢰 토큰을 변형 SHA-256·CS64 로 섞은 `<16hex>-<64hex>`)을 매 요청마다 계산해 붙입니다. 네트워크가 없거나 8초 안에 오디오를 못 받으면 **기기 TTS** 로 조용히 넘어가되, `ko-KR` 음성 중 품질이 높은(`QUALITY_HIGH` 이상)·네트워크·여성 음성을 먼저 고르고 말 속도는 1.03 배로 읽습니다. 멈춤(🔊 다시 누름)은 MediaPlayer·WebSocket·기기 TTS 를 함께 끄고 임시 MP3 를 지웁니다 (`EdgeTts.kt`, `TtsReader.kt`).
+- **🐰 새 아이콘** — 민트-그린 그라데이션 위에 웃는 흰 토끼 얼굴(분홍 귀·볼, 반짝이)을 그린 적응형 벡터 아이콘. 가운데 66x66 안전 영역 안에만 그려 원형·스퀘어클 어떤 마스크에서도 잘리지 않습니다 (`ic_launcher_foreground.xml`, `ic_launcher_background.xml`, `ic_launcher_round.xml`).
+- **이름 변경** — 앱 이름이 `클린 브라우저` → **`지니브라우저`** 로 바뀌었습니다(첫 화면·설정 하단·다운로드 알림 문구 포함). 받아 둔 파일이 사라지지 않도록 저장 폴더 `CleanShield` 는 그대로 두고, 목록에서는 `CleanShield` 와 `JiniBrowser` 를 모두 읽습니다.
 
 ## v1.4.0 새 기능
 
