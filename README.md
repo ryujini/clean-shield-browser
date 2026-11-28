@@ -2,6 +2,12 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v1.4.0 새 기능
+
+- **🕵️ HTTPS(SNI) 우회 연결 내장** — 통신사가 TLS ClientHello 의 SNI(사이트 이름)를 보고 막는 HTTPS 사이트(예: `jusocon29.com`)를 기기 안에서 뚫습니다. `SniBypassProxy.kt` 가 `127.0.0.1` 에 로컬 HTTP/CONNECT 프록시를 열고, `androidx.webkit` 의 `ProxyController.setProxyOverride()` 로 WebView 트래픽을 그쪽으로 보냅니다. 이름 풀이는 DoH(`dns.google` → `cloudflare-dns.com`, 결과 10분 캐시)로 하고 실패하면 시스템 조회로 넘어가며, `CONNECT` 에서 첫 TLS 기록을 ClientHello 안 SNI 한가운데에서 두 조각(1바이트 + SNI 중간까지 + 나머지)으로 나눠 보내 검사 장비가 이름을 한 패킷에서 못 찾게 합니다. 암호화는 그대로 통과하므로 인증서 검사는 브라우저가 계속 합니다. 🛡 설정의 `HTTPS(SNI) 우회 연결`(기본 켜짐, `snibypass`)로 켜고 끕니다.
+- **🛡 설정 스위치 즉시 저장** — 예전에는 아래 `저장` 을 눌러야만 반영돼, 스위치를 끄고 `닫기`/뒤로가기로 나가면 다시 켜져 있었습니다. 이제 모든 스위치가 `setOnCheckedChangeListener` 에서 바로 `prefs` 에 저장하고 그 자리에서 적용합니다(광고차단 아이콘, 유튜브 새로고침, 프록시 on/off 등). 버튼은 `닫기` 하나이고, 스위치 줄은 위아래 여백을 넓혀 누르기 쉽게 했습니다.
+- **🎧 유튜브 백그라운드 재생 수정** — `onPause` 에서 `WebView.onPause()` 를 안 부르는 것만으로는 부족했습니다. `ShieldWebView` 가 백그라운드·화면 꺼짐에서도 `onWindowVisibilityChanged(View.VISIBLE)` 로 Chromium 미디어 파이프라인을 유지하고, `Scripts.YOUTUBE` 가 `document.hidden`/`visibilityState`(`webkit*` 포함)를 "보이는 중"으로 고정한 뒤 `visibilitychange`·`webkitvisibilitychange`·`pagehide`·`freeze`·`blur` 를 막습니다. 그래도 플레이어가 스스로 멈추면 진짜로 숨겨진 동안에만 다시 재생하며, 사용자가 직접 누른 멈춤은 8초 동안 건드리지 않습니다. 화면이 꺼져 앱이 얼지 않도록 `MediaPlayService`(전경 서비스, `foregroundServiceType="mediaPlayback"` + `FOREGROUND_SERVICE_MEDIA_PLAYBACK`·`WAKE_LOCK` 권한)가 함께 뜹니다.
+
 ## v1.3.0 새 기능
 
 - **📁 다운로드 폴더 바로가기** — ⬇ 다운로드 창 맨 위, 🏠 첫 화면 카드, 🛡 설정 세 곳에 `📁 다운로드 폴더 열기` 를 넣었습니다. `DownloadManager.ACTION_VIEW_DOWNLOADS` → DocumentsURI(`primary:Download`) → `resource/folder` 순서로 시도하고, 어느 파일 앱도 응답하지 않으면 무엇을 하면 되는지 알려 줍니다 (`DownloadsFolder.kt`).
