@@ -206,7 +206,9 @@ class DownloadService : Service() {
 
     private fun ensureExtension(name: String, extension: String): String {
         val lower = name.lowercase()
-        if (lower.endsWith(".mp4") || lower.endsWith(".ts") || lower.endsWith(".mkv") || lower.endsWith(".webm")) return name
+        val known = listOf(".mp4", ".ts", ".mkv", ".webm")
+        if (known.any { lower.endsWith(it) }) return name
+        if (lower.endsWith(".m3u8")) return name.dropLast(5) + extension
         return name + extension
     }
 

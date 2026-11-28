@@ -738,7 +738,7 @@ class MainActivity : Activity() {
                     pageUrl,
                     ua,
                     cookie,
-                    DownloadHelper.fileNameFor(item.url).substringBeforeLast('.') + ".mp4"
+                    DownloadHelper.fileNameFor(item.url)
                 )
                 toast("HLS 영상을 저장하기 시작했어요. 알림에서 진행 상황을 확인하세요.")
             }
