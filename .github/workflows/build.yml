@@ -9,7 +9,7 @@ permissions:
   contents: write
 
 env:
-  APP_VERSION: "1.4.0"
+  APP_VERSION: "1.5.0"
 
 jobs:
   build:
@@ -40,22 +40,22 @@ jobs:
       - name: Collect APK
         run: |
           mkdir -p out
-          cp app/build/outputs/apk/debug/app-debug.apk "out/clean-shield-browser-v${APP_VERSION}.apk"
+          cp app/build/outputs/apk/debug/app-debug.apk "out/jini-browser-v${APP_VERSION}.apk"
           ls -l out
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
-          name: clean-shield-browser-apk
-          path: out/clean-shield-browser-v${{ env.APP_VERSION }}.apk
+          name: jini-browser-apk
+          path: out/jini-browser-v${{ env.APP_VERSION }}.apk
 
       - name: Publish release
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ env.APP_VERSION }}
-          name: 클린 브라우저 v${{ env.APP_VERSION }}
+          name: 지니브라우저 v${{ env.APP_VERSION }}
           body: |
-            광고·팝업·강제 이동을 막는 안드로이드 브라우저입니다.
+            광고·팝업·강제 이동을 막는 안드로이드 브라우저입니다. (구 클린 브라우저)
 
             - 🛡 광고/팝업/트래커 차단 + 차단 건수 배지
             - 🚫 리다이렉트 방어: 페이지가 저절로 다른 사이트로 튕기면 막고 '한 번만 허용' 선택
@@ -64,5 +64,5 @@ jobs:
             - ⛶ HTML5 영상 전체 화면 재생
 
             설치: APK 를 내려받아 '출처를 알 수 없는 앱 설치'를 허용한 뒤 설치하세요.
-          files: out/clean-shield-browser-v${{ env.APP_VERSION }}.apk
+          files: out/jini-browser-v${{ env.APP_VERSION }}.apk
           fail_on_unmatched_files: true
