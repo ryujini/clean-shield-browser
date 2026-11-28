@@ -638,7 +638,8 @@ class MainActivity : Activity() {
         val host = uri.host?.lowercase() ?: return null
         if (httpFallbackHosts.contains(host)) return null
         httpsUpgradedHosts.add(host)
-        return uri.buildUpon().scheme("https").port(-1).build().toString()
+        // Uri.Builder 에는 port() 가 없어서 authority 로 다시 세웁니다(포트 80 은 사라집니다).
+        return uri.buildUpon().scheme("https").authority(host).build().toString()
     }
 
     /** Uri 에는 port 를 읽는 속성이 없어 authority 에서 직접 꺼냅니다. 없으면 -1. */
@@ -675,7 +676,8 @@ class MainActivity : Activity() {
         if (!httpsUpgradedHosts.remove(host)) return
         if (!httpFallbackHosts.add(host)) return
         val port = explicitPort(uri)
-        val plain = uri.buildUpon().scheme("http").port(if (port == 443) -1 else port).build().toString()
+        val authority = if (port <= 0 || port == 443) host else host + ":" + port
+        val plain = uri.buildUpon().scheme("http").authority(authority).build().toString()
         toast("이 사이트는 HTTPS를 지원하지 않아 일반 연결로 열었어요")
         handler.post { if (!isFinishing && !isDestroyed) webView.loadUrl(plain) }
     }
