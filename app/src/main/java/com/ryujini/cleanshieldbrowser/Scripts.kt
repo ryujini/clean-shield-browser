@@ -455,6 +455,68 @@ object Scripts {
 """.trimIndent()
 
     /**
+     * 🔊 읽어 주기용 본문만 뽑기 (v1.3.0).
+     *
+     * article / main / [role=main] 처럼 본문인 영역을 먼저 보고, 그것도 없으면 진행되는
+     * 문단(<p>)을 모읍니다. nav·header·footer·aside·광고 블록은 지우고 돌려줍니다.
+     * 결과는 문자열 하나이고, 본문이 없으면 빈 문자열입니다.
+     */
+    val TTS_EXTRACT = """
+(function(){
+  function textOf(el){
+    if(!el) return '';
+    try{
+      var clone = el.cloneNode(true);
+      var junk = clone.querySelectorAll('script,style,noscript,iframe,nav,header,footer,aside,form,button,input,select,textarea,template,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[aria-hidden="true"],.ad,.ads,.advert,.advertisement,[class*="advert"],[id*="advert"],[class*="banner"],[class*="share"],[class*="related"],[class*="comment"]');
+      for(var i = 0; i < junk.length; i++){
+        try{ junk[i].parentNode.removeChild(junk[i]); }catch(e){}
+      }
+      var t = clone.innerText || clone.textContent || '';
+      return t.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+    }catch(e){ return ''; }
+  }
+
+  var sels = ['article','main','[role="main"]','[itemprop="articleBody"]','#articleBody','.article-body','.articleBody','.post-content','.entry-content','.article-content','#content','.content','.post-body'];
+  var best = '';
+  for(var s = 0; s < sels.length; s++){
+    var list = document.querySelectorAll(sels[s]);
+    for(var i = 0; i < list.length && i < 8; i++){
+      var t = textOf(list[i]);
+      if(t.length > best.length) best = t;
+    }
+  }
+
+  if(best.length < 400){
+    var ps = document.querySelectorAll('p');
+    var parts = [], total = 0;
+    for(var p = 0; p < ps.length && p < 900 && total < 12000; p++){
+      var pt = textOf(ps[p]);
+      if(pt.length < 40) continue;
+      var up = ps[p].parentElement, depth = 0, skip = false;
+      while(up && depth < 8){
+        var tag = (up.tagName || '').toUpperCase();
+        var role = up.getAttribute ? (up.getAttribute('role') || '') : '';
+        if(tag === 'NAV' || tag === 'FOOTER' || tag === 'ASIDE' || tag === 'HEADER' || role === 'navigation' || role === 'complementary'){
+          skip = true;
+          break;
+        }
+        up = up.parentElement;
+        depth++;
+      }
+      if(skip) continue;
+      parts.push(pt);
+      total += pt.length;
+    }
+    var joined = parts.join('\n');
+    if(joined.length > best.length) best = joined;
+  }
+
+  if(!best || best.length < 60) return '';
+  return best.slice(0, 12000);
+})();
+""".trimIndent()
+
+    /**
      * In-place Korean translation of visible text nodes.
      * __csTranslate() returns 'PENDING' | 'RESTORED' | 'EMPTY' so the native side can
      * translate the returned string without unwrapping nested JSON.

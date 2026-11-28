@@ -50,6 +50,7 @@ import android.widget.TextView
 import android.widget.Toast
 import org.json.JSONArray
 import org.json.JSONObject
+import org.json.JSONTokener
 import java.io.ByteArrayInputStream
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -79,6 +80,7 @@ class MainActivity : Activity() {
     private lateinit var downloadBtn: TextView
     private lateinit var translateBtn: TextView
     private lateinit var enBtn: TextView
+    private lateinit var ttsBtn: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var webView: WebView
 
@@ -107,6 +109,12 @@ class MainActivity : Activity() {
     private var translated = false
     private var translating = false
     private var translatingSearch = false
+    private var ttsBusy = false
+
+    /** 읽어 주기 요청을 무효화하는 번호. 페이지를 옮기거나 멈출 때 증가합니다. */
+    private var ttsToken = 0
+
+    private val ttsReader by lazy { TtsReader(this) { handler.post { updateTtsButton() } } }
     private var pageUrl: String = ""
     private var userAgentString: String = ""
 
@@ -127,6 +135,7 @@ class MainActivity : Activity() {
         buildUi()
         configureWebView()
         askNotificationPermission()
+        ttsReader.init()
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
@@ -155,6 +164,10 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        try {
+            ttsReader.shutdown()
+        } catch (t: Throwable) {
+        }
         try {
             webView.destroy()
         } catch (t: Throwable) {
@@ -295,6 +308,10 @@ class MainActivity : Activity() {
         enBtn.setTextColor(accent)
         bottomBar.addView(enBtn)
 
+        ttsBtn = bottomButton("🔊", 14f) { onTtsTap() }
+        ttsBtn.setTextColor(accent)
+        bottomBar.addView(ttsBtn)
+
         root.addView(topBar)
         root.addView(progressBar)
         root.addView(contentHolder)
@@ -303,6 +320,7 @@ class MainActivity : Activity() {
         setContentView(root)
         updateShieldIcon()
         updateDownloadButton()
+        updateTtsButton()
     }
 
     private fun barButton(label: String, sizeSp: Float, widthDp: Int): TextView {
@@ -423,6 +441,7 @@ class MainActivity : Activity() {
             super.onPageStarted(view, url, favicon)
             pageUrl = url ?: ""
             updateSecurityIcon(pageUrl)
+            stopReadingQuietly()
             VideoRegistry.clear()
             StreamProbe.reset()
             translated = false
@@ -557,6 +576,7 @@ class MainActivity : Activity() {
             webView.evaluateJavascript(Scripts.guard(), null)
             webView.evaluateJavascript(Scripts.VIDEO, null)
             webView.evaluateJavascript(Scripts.TRANSLATE, null)
+            webView.evaluateJavascript(Scripts.TTS_EXTRACT, null)
             if (isYouTubePage()) webView.evaluateJavascript(Scripts.YOUTUBE, null)
         } catch (t: Throwable) {
         }
@@ -1205,6 +1225,122 @@ class MainActivity : Activity() {
         translateBtn.setTextColor(if (translated) accent else barText)
     }
 
+    // ---------------------------------------------------------------- 읽어 주기 (TTS)
+
+    private fun updateTtsButton() {
+        if (!::ttsBtn.isInitialized) return
+        ttsBtn.text = when {
+            ttsReader.speaking -> "⏹"
+            ttsBusy -> "…"
+            else -> "🔊"
+        }
+        ttsBtn.setTextColor(if (ttsReader.speaking) 0xFFFF6B6B.toInt() else accent)
+    }
+
+    private fun stopReadingQuietly() {
+        if (!ttsBusy && !ttsReader.speaking) return
+        ttsToken++
+        ttsBusy = false
+        ttsReader.stop()
+        updateTtsButton()
+    }
+
+    /**
+     * 🔊 버튼 (v1.3.0): 본문만 뽑아 4~6문장으로 요약한 뒤 한국어 여성 음성으로 읽습니다.
+     * 영어·일본어 본문은 ML Kit 으로 한국어로 바꿔서 읽습니다. 읽는 중에 다시 누르면
+     * 곧 멈춥니다.
+     */
+    private fun onTtsTap() {
+        val wasSpeaking = ttsReader.speaking
+        if (wasSpeaking || ttsBusy) {
+            ttsToken++
+            ttsBusy = false
+            ttsReader.stop()
+            updateTtsButton()
+            toast(if (wasSpeaking) "읽기를 멈췄어요" else "읽기를 취소했어요")
+            return
+        }
+        val url = pageUrl.ifBlank { webView.url ?: "" }
+        if (url.isBlank() || url.startsWith("data:") || url.startsWith(START_ORIGIN)) {
+            toast("읽을 본문이 없어요. 기사나 글 페이지에서 눌러 주세요.")
+            return
+        }
+        ttsBusy = true
+        val token = ++ttsToken
+        updateTtsButton()
+        webView.evaluateJavascript(
+            "(function(){ try{ return window.__csTtsExtract ? window.__csTtsExtract() : ''; }catch(e){ return ''; } })()"
+        ) { raw ->
+            if (token != ttsToken) return@evaluateJavascript
+            val body = decodeJsString(raw).replace(Regex("[ \\t]+"), " ").trim()
+            if (body.length < 60) {
+                ttsBusy = false
+                updateTtsButton()
+                toast("읽을 만한 본문을 찾지 못했어요.")
+                return@evaluateJavascript
+            }
+            if (isMostlyKorean(body)) {
+                speakSummary(body, token)
+            } else {
+                toast("본문을 한국어로 번역하는 중…")
+                PageTranslator.translateBlock(body) { translated, error ->
+                    if (token != ttsToken) return@translateBlock
+                    if (error != null || translated.isNullOrBlank()) {
+                        ttsBusy = false
+                        updateTtsButton()
+                        toast(error ?: "번역에 실패했어요.")
+                        return@translateBlock
+                    }
+                    speakSummary(translated, token)
+                }
+            }
+        }
+    }
+
+    private fun speakSummary(body: String, token: Int) {
+        if (token != ttsToken) return
+        val summary = Reader.summarize(body, 5)
+        if (summary.isBlank()) {
+            ttsBusy = false
+            updateTtsButton()
+            toast("요약할 문장을 찾지 못했어요.")
+            return
+        }
+        ttsBusy = false
+        val started = ttsReader.speak(summary)
+        updateTtsButton()
+        if (!started) {
+            toast(ttsReader.lastError ?: "읽어 주기 엔진을 준비하는 중이에요. 잠시 뒤 다시 눌러 주세요.")
+            return
+        }
+        toast("본문 " + Reader.sentenceCount(summary) + "문장으로 요약해 읽어 드려요")
+    }
+
+    private fun decodeJsString(raw: String?): String {
+        val value = (raw ?: "").trim()
+        if (value.isEmpty() || value == "null" || value == "undefined") return ""
+        return try {
+            (JSONTokener(value).nextValue() as? String) ?: ""
+        } catch (t: Throwable) {
+            value.trim('"')
+        }
+    }
+
+    /** 한글 비율로 본문 언어를 가늠합니다. 낮으면 번역을 거쳤다가 읽습니다. */
+    private fun isMostlyKorean(text: String): Boolean {
+        var hangul = 0
+        var latin = 0
+        for (ch in text) {
+            when {
+                ch in '\uAC00'..'\uD7A3' -> hangul++
+                ch in '\u3131'..'\u318F' -> hangul++
+                ch in 'a'..'z' || ch in 'A'..'Z' -> latin++
+            }
+        }
+        if (hangul == 0) return false
+        return hangul * 1.0 / (hangul + latin).coerceAtLeast(1) > 0.35
+    }
+
     // ---------------------------------------------------------------- 한 → EN (검색어)
 
     private val hangul = Regex("[\\uAC00-\\uD7A3]")
@@ -1558,7 +1694,7 @@ a.card span.t{color:#8b95a1;font-size:12px}
 <div class="tip">위 주소창에 주소나 검색어를 입력하세요.<br>
 영상이 있는 페이지에서 상단 <b>⬇</b> 아이콘이 켜지면 눌러서 저장하고, 아래 <b>🌐한</b> 을 누르면 영어·일본어 페이지가 한국어로 바뀝니다. 다시 누르면 원문으로 돌아갑니다.<br>
 <b>🏠</b> 은 이 첫 화면으로 돌아오는 버튼, <b>EN</b> 은 한글을 영어로 바꾸는 버튼입니다. 주소창에 한글 검색어가 있으면 그것을, 비었거나 주소만 있으면 방금 복사한 글을 영어로 바꿔 주소창에 넣고 클립보드에도 넣어 둡니다.<br>
-주소창 앞의 <b>🔒</b> 는 보안 연결(HTTPS), <b>⚠</b> 는 보안 연결이 아니라는 표시입니다. 유튜브에서는 광고가 뜨지 않고, 🛡 설정에서 백그라운드 재생을 켜면 화면을 꺼도 소리가 계속 납니다.</div>
+주소창 앞의 <b>🔒</b> 는 보안 연결(HTTPS), <b>⚠</b> 는 보안 연결이 아니라는 표시입니다. 유튜브에서는 광고가 뜨지 않고, 🛡 설정에서 백그라운드 재생을 켜면 화면을 꺼도 소리가 계속 납니다. 아래 <b>🔊</b> 을 누르면 본문만 4~6문장으로 요약해 여성 음성으로 읽어 주고, 다시 누르면 멈춥니다.</div>
 </div></body></html>
 """.trimIndent()
     }

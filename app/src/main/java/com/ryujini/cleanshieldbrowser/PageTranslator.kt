@@ -121,6 +121,54 @@ object PageTranslator {
         }
     }
 
+    /**
+     * 🔊 읽어 주기용: 본문 한 덩어리를 한국어로 바꿉니다. 이미 한국어면 그대로 돌려줍니다.
+     * 번역 모델은 기기에 내려받아 쓰므로 키가 필요 없습니다.
+     */
+    fun translateBlock(text: String, onResult: (String?, String?) -> Unit) {
+        executor.execute {
+            val trimmed = text.trim().take(3000)
+            if (trimmed.isBlank()) {
+                post { onResult(null, "번역할 본문이 없어요.") }
+                return@execute
+            }
+            try {
+                var detected = "en"
+                try {
+                    val identifier = LanguageIdentification.getClient()
+                    val code = Tasks.await(identifier.identifyLanguage(trimmed.take(400)))
+                    identifier.close()
+                    if (code.isNotBlank() && code != "und") detected = code
+                } catch (t: Throwable) {
+                    // keep the English default
+                }
+                if (detected == TranslateLanguage.KOREAN) {
+                    post { onResult(trimmed, null) }
+                    return@execute
+                }
+                val source = if (supportedSources.contains(detected)) detected else TranslateLanguage.ENGLISH
+                val client = ensureTranslator(source)
+                try {
+                    Tasks.await(client.downloadModelIfNeeded(DownloadConditions.Builder().build()))
+                } catch (t: Throwable) {
+                    // translate() below reports the failure if the model is unusable
+                }
+                try {
+                    val translated = Tasks.await(client.translate(trimmed))
+                    if (translated.isBlank()) {
+                        post { onResult(null, "번역 결과가 비어 있어요.") }
+                    } else {
+                        post { onResult(translated, null) }
+                    }
+                } catch (t: Throwable) {
+                    post { onResult(null, "영어·일본어 본문을 한국어로 바꾸지 못했어요. 인터넷 연결을 확인해 주세요.") }
+                }
+            } catch (t: Throwable) {
+                post { onResult(null, "번역 중 문제가 생겼어요.") }
+            }
+        }
+    }
+
     private fun ensureTranslator(source: String): Translator {
         val current = translator
         if (current != null && translatorSource == source) return current
