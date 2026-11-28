@@ -61,7 +61,7 @@ object StreamProbe {
         request: WebResourceRequest?,
         pageUrl: String,
         userAgent: String,
-        cookie: String?,
+        cookieFor: (String) -> String?,
         onFound: () -> Unit
     ) {
         val url = request?.url?.toString() ?: return
@@ -77,7 +77,7 @@ object StreamProbe {
 
         Thread {
             try {
-                probe(url, pageUrl, userAgent, cookie, onFound)
+                probe(url, pageUrl, userAgent, cookieFor(url), onFound)
             } catch (t: Throwable) {
                 // A probe that fails changes nothing: the request itself went through normally.
             }

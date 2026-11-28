@@ -368,7 +368,12 @@ class MainActivity : Activity() {
                 handler.post { updateDownloadButton() }
             }
             // Playlists that carry no ".m3u8" in their address are checked by content.
-            StreamProbe.maybeProbe(request, pageUrl, userAgentString, null) {
+            StreamProbe.maybeProbe(
+                request,
+                pageUrl,
+                userAgentString,
+                { target -> CookieManager.getInstance().getCookie(target) }
+            ) {
                 handler.post { updateDownloadButton() }
             }
             return null
