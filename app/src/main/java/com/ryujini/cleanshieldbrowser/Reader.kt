@@ -49,7 +49,7 @@ object Reader {
      */
     fun summarize(text: String, maxSentences: Int = 5): String {
         val sents = sentences(text)
-        if (sentences.isEmpty()) return ""
+        if (sents.isEmpty()) return ""
         if (sents.size <= 2) return sents.joinToString(" ")
 
         val freq = HashMap<String, Int>()

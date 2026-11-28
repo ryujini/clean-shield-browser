@@ -633,11 +633,20 @@ class MainActivity : Activity() {
         }
         if (uri.scheme?.lowercase() != "http") return null
         if (isLocalTarget(uri)) return null
-        if (uri.port != -1 && uri.port != 80) return null
+        val port = explicitPort(uri)
+        if (port != -1 && port != 80) return null
         val host = uri.host?.lowercase() ?: return null
         if (httpFallbackHosts.contains(host)) return null
         httpsUpgradedHosts.add(host)
         return uri.buildUpon().scheme("https").port(-1).build().toString()
+    }
+
+    /** Uri 에는 port 를 읽는 속성이 없어 authority 에서 직접 꺼냅니다. 없으면 -1. */
+    private fun explicitPort(uri: Uri): Int {
+        val authority = uri.authority ?: return -1
+        val idx = authority.lastIndexOf(':')
+        if (idx < 0) return -1
+        return authority.substring(idx + 1).toIntOrNull() ?: -1
     }
 
     private fun isLocalTarget(uri: Uri): Boolean {
@@ -665,7 +674,8 @@ class MainActivity : Activity() {
         val host = uri.host?.lowercase() ?: return
         if (!httpsUpgradedHosts.remove(host)) return
         if (!httpFallbackHosts.add(host)) return
-        val plain = uri.buildUpon().scheme("http").port(if (uri.port == 443) -1 else uri.port).build().toString()
+        val port = explicitPort(uri)
+        val plain = uri.buildUpon().scheme("http").port(if (port == 443) -1 else port).build().toString()
         toast("이 사이트는 HTTPS를 지원하지 않아 일반 연결로 열었어요")
         handler.post { if (!isFinishing && !isDestroyed) webView.loadUrl(plain) }
     }

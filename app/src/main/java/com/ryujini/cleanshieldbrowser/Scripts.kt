@@ -462,7 +462,7 @@ object Scripts {
      * 결과는 문자열 하나이고, 본문이 없으면 빈 문자열입니다.
      */
     val TTS_EXTRACT = """
-(function(){
+window.__csTtsExtract = function(){
   function textOf(el){
     if(!el) return '';
     try{
@@ -513,7 +513,7 @@ object Scripts {
 
   if(!best || best.length < 60) return '';
   return best.slice(0, 12000);
-})();
+};
 """.trimIndent()
 
     /**
