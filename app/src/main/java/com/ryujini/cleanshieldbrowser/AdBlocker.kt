@@ -323,16 +323,21 @@ object AdBlocker {
         // A base64 '+' arrives as a space when the site did not percent-encode it.
         val value = rawValue.replace(' ', '+').trim()
         if (value.isEmpty()) return null
-        val attempts = ArrayList<String>()
-        attempts.add(percentDecode(value))
-        val base64 = decodeBase64(value)
-        if (base64 != null) {
-            attempts.add(base64)
-            attempts.add(percentDecode(base64))
-        }
-        for (candidate in attempts) {
-            val trimmed = candidate.trim()
-            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
+        // Gateways nest these differently (plain, %-encoded, base64 of either), so peel the
+        // layers one at a time and stop as soon as a real address comes out.
+        val queue = ArrayDeque<String>()
+        val seen = HashSet<String>()
+        queue.add(value)
+        var hops = 0
+        while (queue.isNotEmpty() && hops < 8) {
+            val current = queue.removeFirst().trim()
+            hops++
+            if (current.isEmpty() || !seen.add(current)) continue
+            if (current.startsWith("http://") || current.startsWith("https://")) return current
+            val percent = percentDecode(current)
+            if (percent != current) queue.add(percent)
+            val base64 = decodeBase64(current)
+            if (base64 != null && base64.isNotBlank()) queue.add(base64)
         }
         return null
     }

@@ -71,17 +71,19 @@ object Scripts {
         if(p <= 0) continue;
         var k = q[i].substring(0, p).toLowerCase();
         if(keys.indexOf(k) < 0) continue;
-        var v = q[i].substring(p + 1).replace(/ /g, '+');
-        var cands = [];
-        try{ cands.push(decodeURIComponent(v)); }catch(e){ cands.push(v); }
-        var d = b64(v);
-        if(d){
-          cands.push(d);
-          try{ cands.push(decodeURIComponent(d)); }catch(e){}
-        }
-        for(var j = 0; j < cands.length; j++){
-          var c = (cands[j] || '').trim();
-          if(c.indexOf('http://') === 0 || c.indexOf('https://') === 0) return c;
+        var v = q[i].substring(p + 1).replace(/ /g, '+').trim();
+        var queue = [v], seen = {}, hops = 0;
+        while(queue.length && hops < 8){
+          hops++;
+          var cur = (queue.shift() || '').trim();
+          if(!cur || seen['k' + cur]) continue;
+          seen['k' + cur] = 1;
+          if(cur.indexOf('http://') === 0 || cur.indexOf('https://') === 0) return cur;
+          var pd;
+          try{ pd = decodeURIComponent(cur); }catch(e){ pd = cur; }
+          if(pd !== cur) queue.push(pd);
+          var bd = b64(cur);
+          if(bd && bd.trim()) queue.push(bd);
         }
       }
       return null;
@@ -146,10 +148,17 @@ object Scripts {
     function fixOverlays(){
       var n = 0;
       if(!document.body) return 0;
-      var all;
-      try{ all = document.body.querySelectorAll('div,a,ins,span,section'); }catch(e){ return 0; }
-      for(var i = 0; i < all.length && i < 3000; i++){
-        var el = all[i];
+      var all = [];
+      try{
+        var kids = document.body.children;
+        for(var i = 0; i < kids.length && i < 400; i++){
+          all.push(kids[i]);
+          var sub = kids[i].children;
+          for(var j = 0; j < sub.length && j < 40; j++) all.push(sub[j]);
+        }
+      }catch(e){ return 0; }
+      for(var k = 0; k < all.length; k++){
+        var el = all[k];
         if(!isOverlay(el)) continue;
         el.setAttribute('data-cs-overlay', '1');
         try{ el.style.setProperty('pointer-events', 'none', 'important'); }catch(e){}
@@ -163,18 +172,21 @@ object Scripts {
     }
 
     var pending = false;
+    var passes = 0;
     function schedule(){
       if(pending) return;
+      if(passes > 20) return;
       pending = true;
       setTimeout(function(){
         pending = false;
+        passes++;
         try{ scanAnchors(); }catch(e){}
         var n = 0;
         try{ n = fixOverlays(); }catch(e){}
         if(n > 0){
           try{ if(window.CS && window.CS.overlayBlocked) window.CS.overlayBlocked(n); }catch(e){}
         }
-      }, 250);
+      }, 700);
     }
 
     try{
