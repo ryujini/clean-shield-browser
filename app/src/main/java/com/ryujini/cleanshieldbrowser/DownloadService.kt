@@ -166,6 +166,9 @@ class DownloadService : Service() {
 
         val parsed = parseMediaPlaylist(text, playlistUrl)
         if (parsed.segments.isEmpty()) throw RuntimeException("재생목록에 조각이 없어요")
+        if (isSealed(text)) {
+            throw RuntimeException("이 영상은 사이트에서 암호화해 보내는 스트림이라 저장할 수 없어요")
+        }
 
         val tmp = File(cacheDir, "cs_hls_" + System.currentTimeMillis() + ".part")
         val keyCache = HashMap<String, ByteArray>()
@@ -181,9 +184,10 @@ class DownloadService : Service() {
                 if (segment.keyUri != null) {
                     val resolvedKey = resolve(playlistUrl, segment.keyUri)
                     val key = keyCache.getOrPut(resolvedKey) { getBytes(resolvedKey) }
-                    if (key.size == 16) {
-                        data = decrypt(data, key, deriveIv(segment.iv, segment.sequence))
+                    if (key.size != 16) {
+                        throw RuntimeException("이 영상은 암호화되어 저장할 수 없어요 (열쇠 형식이 달라요)")
                     }
+                    data = decrypt(data, key, deriveIv(segment.iv, segment.sequence))
                 }
                 out.write(data)
                 written = index + 1
@@ -210,6 +214,22 @@ class DownloadService : Service() {
         if (known.any { lower.endsWith(it) }) return name
         if (lower.endsWith(".m3u8")) return name.dropLast(5) + extension
         return name + extension
+    }
+
+    /**
+     * Playlists whose pieces the app cannot turn back into video: SAMPLE-AES (needs a DRM
+     * session) or a key endpoint the site obfuscates for its own player only. Handing back
+     * the still-encrypted pieces would just save a file nobody can watch.
+     */
+    private fun isSealed(playlist: String): Boolean {
+        return playlist.lineSequence()
+            .map { it.trim() }
+            .filter { it.startsWith("#EXT-X-KEY") }
+            .any {
+                it.contains("SAMPLE-AES", ignoreCase = true) ||
+                    it.contains("obfuscated", ignoreCase = true) ||
+                    it.contains("skd://", ignoreCase = true)
+            }
     }
 
     private data class Segment(val uri: String, val keyUri: String?, val iv: String?, val sequence: Long)

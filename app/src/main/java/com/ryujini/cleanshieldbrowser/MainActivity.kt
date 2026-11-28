@@ -4,6 +4,8 @@ import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -93,6 +95,7 @@ class MainActivity : Activity() {
     private var translating = false
     private var translatingSearch = false
     private var pageUrl: String = ""
+    private var userAgentString: String = ""
 
     // ---------------------------------------------------------------- lifecycle
 
@@ -330,6 +333,7 @@ class MainActivity : Activity() {
         val cookies = CookieManager.getInstance()
         cookies.setAcceptCookie(true)
         cookies.setAcceptThirdPartyCookies(webView, true)
+        userAgentString = settings.userAgentString ?: ""
 
         webView.addJavascriptInterface(Bridge(), "CS")
         webView.webViewClient = BrowserClient()
@@ -363,6 +367,10 @@ class MainActivity : Activity() {
             if (adBlockOn && VideoRegistry.detectNetwork(url)) {
                 handler.post { updateDownloadButton() }
             }
+            // Playlists that carry no ".m3u8" in their address are checked by content.
+            StreamProbe.maybeProbe(request, pageUrl, userAgentString, null) {
+                handler.post { updateDownloadButton() }
+            }
             return null
         }
 
@@ -375,6 +383,7 @@ class MainActivity : Activity() {
             super.onPageStarted(view, url, favicon)
             pageUrl = url ?: ""
             VideoRegistry.clear()
+            StreamProbe.reset()
             translated = false
             translating = false
             updateTranslateButton()
@@ -787,7 +796,7 @@ class MainActivity : Activity() {
 
         if (unsupported != null) {
             body.addView(TextView(this).apply {
-                text = "· " + unsupported.first + "은(는) 저장할 수 없어 조각 스트림으로 받아 보여드리지 않아요."
+                text = "· " + unsupported.label + "은(는) 저장할 수 없어 목록에 넣지 않았어요."
                 textSize = 11.5f
                 setTextColor(inkSoft)
                 setPadding(dp(20), 0, dp(20), dp(8))
@@ -862,22 +871,19 @@ class MainActivity : Activity() {
     }
 
     /**
-     * dlpsgame.com 페이지의 영상처럼 YouTube / Vimeo 로 임베드된 영상은 조각으로 나뉘고
-     * 암호화되어 전송되기 때문에 웹뷰에서 파일 하나로 저장할 수 없습니다.
-     * 아무 일도 안 일어난 것처럼 보이지 않도록 이유를 알려줍니다.
+     * YouTube/Vimeo 임베드, blob(MSE) 플레이어, 사이트가 암호화해 내보내는 스트림은
+     * 웹뷰에서 파일 하나로 저장할 수 없습니다. 아무 일도 안 일어난 것처럼 보이지 않도록
+     * 왜 저장할 수 없는지와 영상 페이지로 가는 길을 알려 줍니다.
      */
-    private fun showUnsupportedVideo(info: Pair<String, String>) {
-        val label = info.first
-        val url = info.second
+    private fun showUnsupportedVideo(info: VideoRegistry.Unsupported) {
         AlertDialog.Builder(this)
             .setTitle("이 영상은 저장할 수 없어요")
             .setMessage(
-                label + "은(는) 조각으로 나뉘고 암호화되어 전송되는 스트림이라 " +
-                    "휴대폰에 파일 하나로 저장할 수 없어요.\n\n" +
+                info.label + "\n\n" + info.reason + "\n\n" +
                     "같은 페이지에 MP4 / m3u8 영상이 있으면 저장 목록에 같이 표시됩니다."
             )
             .setPositiveButton("영상 페이지 열기") { _, _ ->
-                if (url.isNotBlank()) webView.loadUrl(url)
+                if (info.url.isNotBlank()) webView.loadUrl(info.url)
             }
             .setNegativeButton("닫기", null)
             .show()
@@ -973,28 +979,71 @@ class MainActivity : Activity() {
 
     private val hangul = Regex("[\\uAC00-\\uD7A3]")
 
+    /** What the EN button should translate, plus how to put the English words back. */
+    private class SearchTarget(val text: String, val rebuild: (String) -> String)
+
+    private fun plainTarget(text: String): SearchTarget = SearchTarget(text) { english -> english }
+
+    private fun looksLikeUrl(text: String): Boolean {
+        val lower = text.lowercase()
+        return lower.startsWith("http://") || lower.startsWith("https://")
+    }
+
     /**
-     * EN 버튼: 주소·검색창의 한글을 영어로 바꿔 같은 곳에 넣습니다.
-     * 사용자는 그대로 Go 를 누르면 되고, 바뀐 영어 단어를 바로 고칠 수도 있습니다.
+     * EN 버튼 (v1.2.0): 한글을 영어로 바꿉니다.
+     *
+     * 1) 주소·검색창에 한글 검색어가 있으면 그것을 바꿔 같은 칸에 넣고 클립보드에도 복사합니다.
+     *    검색 결과 주소(…?q=한글)라면 그 물음표 부분만 바꿔 주소는 그대로 둡니다.
+     * 2) 주소창이 비었거나 주소만 있으면 클립보드를 읽어, 복사해 둔 한글(기사 제목, 메뉴 이름 등)을
+     *    영어로 바꿔 주소창과 클립보드 양쪽에 넣습니다.
+     * 3) 둘 다 한글이 없으면 무엇이 없는지 알려 줍니다.
      */
     private fun onEnTap() {
         if (translatingSearch) {
             toast("지금 영어로 바꾸는 중이에요. 잠시만 기다려 주세요.")
             return
         }
-        val text = urlBar.text?.toString()?.trim() ?: ""
-        if (text.isEmpty()) {
-            toast("주소창에 한글 검색어를 입력한 뒤 EN 을 눌러 주세요")
-            urlBar.requestFocus()
+        val barText = urlBar.text?.toString()?.trim() ?: ""
+        val fromBar = koreanTarget(barText)
+        if (fromBar != null) {
+            translateSearch(fromBar, fromClipboard = false)
             return
         }
-        if (!hangul.containsMatchIn(text)) {
-            toast("한글이 없어요. 한글 검색어를 영어로 바꿔 드립니다")
+        val fromClip = koreanTarget(readClipboard() ?: "")
+        if (fromClip != null) {
+            translateSearch(fromClip, fromClipboard = true)
             return
         }
+        toast("검색창이나 클립보드에 한글이 없어요")
+    }
+
+    /**
+     * 번역할 한글 부분. 검색 주소(…?q=고질라)처럼 주소 안에 한글이 있으면 그 값만,
+     * 그밖의 주소(URL)에는 번역할 한글이 없는 것으로 봅니다.
+     */
+    private fun koreanTarget(raw: String): SearchTarget? {
+        val text = raw.trim()
+        if (text.isEmpty()) return null
+        if (!hangul.containsMatchIn(text)) return null
+        if (!looksLikeUrl(text)) return plainTarget(text.take(300))
+
+        val match = Regex("[?&](q|query|keyword|search_query)=([^&#]+)").find(text) ?: return null
+        val key = match.groupValues[1]
+        val decoded = try {
+            Uri.decode(match.groupValues[2].replace("+", " "))
+        } catch (t: Throwable) {
+            match.groupValues[2]
+        }
+        if (!hangul.containsMatchIn(decoded)) return null
+        val head = text.substring(0, match.range.first + 1)
+        val tail = text.substring(match.range.last + 1)
+        return SearchTarget(decoded.take(300)) { english -> head + key + "=" + Uri.encode(english) + tail }
+    }
+
+    private fun translateSearch(target: SearchTarget, fromClipboard: Boolean) {
         translatingSearch = true
         enBtn.text = "…"
-        SearchTranslator.koToEn(text) { result, error ->
+        SearchTranslator.koToEn(target.text) { result, error ->
             translatingSearch = false
             enBtn.text = "EN"
             enBtn.setTextColor(accent)
@@ -1002,9 +1051,35 @@ class MainActivity : Activity() {
                 toast(error ?: "영어로 바꾸지 못했어요")
                 return@koToEn
             }
-            urlBar.setText(result)
-            urlBar.setSelection(result.length)
-            toast("영어로 바꿨어요. Go 를 누르면 검색합니다.")
+            val value = target.rebuild(result)
+            urlBar.setText(value)
+            urlBar.setSelection(value.length)
+            copyToClipboard(result)
+            if (fromClipboard) {
+                toast("클립보드 변환: " + result)
+            } else {
+                toast("영어로 바꿨어요. 클립보드에도 복사했어요")
+            }
+        }
+    }
+
+    private fun readClipboard(): String? {
+        return try {
+            val manager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            val clip = manager.primaryClip ?: return null
+            if (clip.itemCount == 0) return null
+            val text = clip.getItemAt(0).coerceToText(this)?.toString()
+            if (text.isNullOrBlank()) null else text.trim().take(2000)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun copyToClipboard(text: String) {
+        try {
+            val manager = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            manager.setPrimaryClip(ClipData.newPlainText("영어 검색어", text))
+        } catch (t: Throwable) {
         }
     }
 
@@ -1167,6 +1242,13 @@ class MainActivity : Activity() {
             countBlocked("overlay")
         }
 
+        /** The page's video plays from a blob: address (MSE); nothing to download by URL. */
+        @JavascriptInterface
+        fun onMse() {
+            VideoRegistry.noteMse(pageUrl)
+            handler.post { updateDownloadButton() }
+        }
+
         /** The page's video is an embed (YouTube, Vimeo) that cannot be saved as one file. */
         @JavascriptInterface
         fun onUnsupported(json: String) {
@@ -1232,12 +1314,13 @@ a.card span.t{color:#8b95a1;font-size:12px}
 <a class="card" href="https://www.google.com"><b>Google</b><span class="t">검색</span></a>
 <a class="card" href="https://search.naver.com"><b>네이버</b><span class="t">검색</span></a>
 <a class="card" href="https://m.youtube.com"><b>YouTube</b><span class="t">영상</span></a>
+<a class="card" href="https://tvmon1.com/drama/12713/406794086"><b>TVMON 드라마</b><span class="t">굿파트너 2 3화</span></a>
 <a class="card" href="https://www.daum.net"><b>다음</b><span class="t">뉴스</span></a>
 <a class="card" href="https://www.netflix.com"><b>Netflix</b><span class="t">OTT</span></a>
 <a class="card" href="https://m.twitch.tv"><b>Twitch</b><span class="t">라이브</span></a>
 <div class="tip">위 주소창에 주소나 검색어를 입력하세요.<br>
 영상이 있는 페이지에서 상단 <b>⬇</b> 아이콘이 켜지면 눌러서 저장하고, 아래 <b>🌐한</b> 을 누르면 영어·일본어 페이지가 한국어로 바뀝니다. 다시 누르면 원문으로 돌아갑니다.<br>
-<b>🏠</b> 은 이 첫 화면으로 돌아오는 버튼, <b>EN</b> 은 주소창의 한글 검색어를 영어로 바꿔 주는 버튼입니다.</div>
+<b>🏠</b> 은 이 첫 화면으로 돌아오는 버튼, <b>EN</b> 은 한글을 영어로 바꾸는 버튼입니다. 주소창에 한글 검색어가 있으면 그것을, 비었거나 주소만 있으면 방금 복사한 글을 영어로 바꿔 주소창에 넣고 클립보드에도 넣어 둡니다.</div>
 </div></body></html>
 """.trimIndent()
     }

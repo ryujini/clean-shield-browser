@@ -6,9 +6,9 @@ import org.json.JSONArray
  * Videos found on the page currently open: sniffed from WebView network requests and
  * reported by the injected JS scanner. Cleared on every new page load.
  *
- * Streams that simply cannot be saved as one file (a YouTube/Vimeo embed, googlevideo
- * segments) are not listed as downloads; they are remembered in [unsupported] so the
- * sheet can say why instead of showing nothing.
+ * Streams that simply cannot be saved as one file (a YouTube/Vimeo embed, a blob: / MSE
+ * player, or a site-encrypted playlist) are not listed as downloads; they are remembered in
+ * [unsupported] so the sheet can say why instead of showing nothing.
  */
 object VideoRegistry {
 
@@ -20,17 +20,22 @@ object VideoRegistry {
         val note: String
     )
 
+    /** label: short title for the sheet, url: where "영상 페이지 열기" goes, reason: one line why. */
+    data class Unsupported(
+        val label: String,
+        val url: String,
+        val reason: String
+    )
+
     private const val MAX_ITEMS = 40
     private val items = LinkedHashMap<String, Item>()
 
-    private var unsupportedLabel: String? = null
-    private var unsupportedUrl: String = ""
+    private var unsupported: Unsupported? = null
 
     @Synchronized
     fun clear() {
         items.clear()
-        unsupportedLabel = null
-        unsupportedUrl = ""
+        unsupported = null
     }
 
     @Synchronized
@@ -49,17 +54,25 @@ object VideoRegistry {
     }
 
     @Synchronized
-    fun setUnsupported(label: String, url: String) {
-        if (unsupportedLabel != null) return
-        unsupportedLabel = label
-        unsupportedUrl = url
+    fun setUnsupported(label: String, url: String, reason: String = reasonFor(label)) {
+        if (unsupported != null) return
+        unsupported = Unsupported(label, url, reason)
     }
 
-    /** (label, page to open) when the page's video is an embed that cannot be saved. */
     @Synchronized
-    fun unsupported(): Pair<String, String>? {
-        val label = unsupportedLabel ?: return null
-        return label to unsupportedUrl
+    fun unsupported(): Unsupported? = unsupported
+
+    internal fun reasonFor(label: String): String {
+        return when {
+            label.contains("암호화") ->
+                "이 사이트는 영상을 암호화해서 보내고, 푸는 열쇠도 사이트 전용 방식으로만 내줍니다. " +
+                    "받은 조각을 그대로 이어 붙여도 재생되지 않아요."
+            label.contains("blob") ->
+                "영상이 브라우저 내부 주소(blob:)로 재생되고 있어서 내려받을 파일 주소가 없어요. " +
+                "플레이어가 조각을 받아 화면에 직접 그리는 방식입니다."
+            else ->
+                "조각으로 나뉘고 암호화되어 전송되는 스트림이라 휴대폰에 파일 하나로 저장할 수 없어요."
+        }
     }
 
     /** Called from shouldInterceptRequest (background thread). */
@@ -70,9 +83,15 @@ object VideoRegistry {
             setUnsupported("YouTube 영상", watchUrlFor(rawUrl, host))
             return false
         }
+        if (isFragment(rawUrl)) return false
         val kind = kindOf(rawUrl) ?: return false
         if (AdBlocker.isAdUrl(rawUrl)) return false
         return add(Item(rawUrl, kind, "네트워크"))
+    }
+
+    /** A player reported a blob: address, i.e. MSE feeding pieces to the video element. */
+    fun noteMse(pageUrl: String) {
+        setUnsupported("blob(MSE) 스트림", pageUrl)
     }
 
     private fun isProtectedStream(host: String): Boolean {
@@ -90,21 +109,30 @@ object VideoRegistry {
         }
     }
 
+    /** The pieces of an HLS/DASH stream, not a whole video: never worth listing on its own. */
+    private fun isFragment(rawUrl: String): Boolean {
+        val path = rawUrl.substringBefore('#').substringBefore('?').lowercase()
+        return path.endsWith(".ts") || path.endsWith(".m4s") ||
+            path.endsWith(".aac") || path.endsWith(".vtt")
+    }
+
     /**
      * MP4/WEBM/HLS/DASH by extension, and the same formats when the address hides the
-     * file name in a query string (master.m3u8?..., mime=video%2Fmp4&...).
+     * file name in a query string (master.m3u8?..., mime=video%2Fmp4&..., playlist in ?url=).
+     * Playlists that carry no extension at all are found by [StreamProbe] instead.
      */
     fun kindOf(rawUrl: String): Kind? {
         val lower = rawUrl.lowercase()
         val path = lower.substringBefore('#').substringBefore('?')
         when {
             path.endsWith(".m3u8") -> return Kind.HLS
+            path.endsWith(".m3u") -> return Kind.HLS
             path.endsWith(".mp4") || path.endsWith(".m4v") -> return Kind.MP4
             path.endsWith(".webm") -> return Kind.WEBM
             path.endsWith(".mpd") -> return Kind.DASH
         }
         when {
-            lower.contains("master.m3u8") || lower.contains("playlist.m3u8") || lower.contains(".m3u8?") -> return Kind.HLS
+            lower.contains("m3u8") -> return Kind.HLS
             lower.contains("format=m3u8") || lower.contains("type=m3u8") -> return Kind.HLS
             lower.contains("mime=video") && lower.contains("webm") -> return Kind.WEBM
             lower.contains("mime=video") && lower.contains("mp4") -> return Kind.MP4
@@ -121,6 +149,7 @@ object VideoRegistry {
             if (url.isEmpty()) continue
             if (AdBlocker.isAdUrl(url)) continue
             if (isProtectedStream(AdBlocker.hostOfUrl(url))) continue
+            if (isFragment(url)) continue
             val declared = o.optString("type").lowercase()
             val kind = when {
                 declared.contains("mpegurl") || declared.contains("m3u8") -> Kind.HLS

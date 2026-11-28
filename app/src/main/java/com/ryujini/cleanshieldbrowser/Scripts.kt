@@ -260,11 +260,30 @@ object Scripts {
       try{ if(window.CS && window.CS.onUnsupported) window.CS.onUnsupported(JSON.stringify(found)); }catch(e){}
     }
   }
+  // A blob: currentSrc means the player hands pieces to MSE itself (hls.js / video.js):
+  // there is no file URL at all, so say that instead of leaving the icon dim.
+  function reportMse(){
+    try{
+      var vs = document.querySelectorAll('video');
+      for(var i = 0; i < vs.length; i++){
+        var v = vs[i];
+        var src = v.currentSrc || v.src || '';
+        if(src.indexOf('blob:') !== 0) continue;
+        var dur = (v.duration && isFinite(v.duration)) ? v.duration : 0;
+        if(dur > 0 && dur < 4) continue;
+        try{ if(window.CS && window.CS.onMse) window.CS.onMse(); }catch(e){}
+        return;
+      }
+    }catch(e){}
+  }
   window.__csVideoScan = scan;
   window.__csReportEmbeds = reportEmbeds;
+  window.__csReportMse = reportMse;
   scan();
-  setTimeout(scan, 1200);
-  setTimeout(scan, 3500);
+  reportMse();
+  setTimeout(function(){ scan(); reportMse(); }, 1200);
+  setTimeout(function(){ scan(); reportMse(); }, 3500);
+  setTimeout(reportMse, 8000);
   try{
     if(!window.__csFetchHooked){
       window.__csFetchHooked = true;
