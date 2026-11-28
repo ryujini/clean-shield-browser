@@ -11,8 +11,8 @@ android {
         applicationId = "com.ryujini.cleanshieldbrowser"
         minSdk = 29
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 2
+        versionName = "1.1.0"
 
         // Phones only: drop the x86 emulator copies of the ML Kit native libraries.
         ndk {
@@ -28,6 +28,10 @@ android {
                 "proguard-rules.pro"
             )
         }
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     compileOptions {

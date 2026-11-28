@@ -72,6 +72,7 @@ class MainActivity : Activity() {
     private lateinit var adBadge: TextView
     private lateinit var downloadBtn: TextView
     private lateinit var translateBtn: TextView
+    private lateinit var enBtn: TextView
     private lateinit var progressBar: ProgressBar
     private lateinit var webView: WebView
 
@@ -84,11 +85,13 @@ class MainActivity : Activity() {
     private val prefs by lazy { getSharedPreferences("clean_shield", Context.MODE_PRIVATE) }
     private val blockedTotal = AtomicInteger(0)
     private val allowedOnce = HashSet<String>()
+    private val allowedHosts = HashSet<String>()
 
     private var adBlockOn = true
     private var redirectGuardOn = true
     private var translated = false
     private var translating = false
+    private var translatingSearch = false
     private var pageUrl: String = ""
 
     // ---------------------------------------------------------------- lifecycle
@@ -97,6 +100,7 @@ class MainActivity : Activity() {
         super.onCreate(savedInstanceState)
         adBlockOn = prefs.getBoolean("adblock", true)
         redirectGuardOn = prefs.getBoolean("guard", true)
+        prefs.getStringSet("allowed_hosts", null)?.let { allowedHosts.addAll(it) }
 
         window.statusBarColor = barBg
         window.navigationBarColor = barBgSoft
@@ -239,18 +243,23 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54))
         }
 
-        bottomBar.addView(bottomButton("◀", 17f) {
+        bottomBar.addView(bottomButton("◀", 16f) {
             if (webView.canGoBack()) webView.goBack() else toast("뒤로 갈 페이지가 없어요")
         })
-        bottomBar.addView(bottomButton("▶", 17f) {
+        bottomBar.addView(bottomButton("▶", 16f) {
             if (webView.canGoForward()) webView.goForward() else toast("앞으로 갈 페이지가 없어요")
         })
-        bottomBar.addView(bottomButton("↻", 18f) { webView.reload() })
-        bottomBar.addView(bottomButton("★", 18f) { showBookmarks() })
+        bottomBar.addView(bottomButton("↻", 17f) { webView.reload() })
+        bottomBar.addView(bottomButton("🏠", 16f) { goHome() })
+        bottomBar.addView(bottomButton("★", 16f) { showBookmarks() })
 
-        translateBtn = bottomButton("🌐 한", 13f) { onTranslateTap() }
+        translateBtn = bottomButton("🌐한", 11.5f) { onTranslateTap() }
         translateBtn.setTextColor(accent)
         bottomBar.addView(translateBtn)
+
+        enBtn = bottomButton("EN", 13f) { onEnTap() }
+        enBtn.setTextColor(accent)
+        bottomBar.addView(enBtn)
 
         root.addView(topBar)
         root.addView(progressBar)
@@ -370,8 +379,14 @@ class MainActivity : Activity() {
             translating = false
             updateTranslateButton()
             updateDownloadButton()
-            if (!urlBar.hasFocus() && !pageUrl.startsWith("data:")) {
-                urlBar.setText(compactUrl(pageUrl))
+            if (!urlBar.hasFocus()) {
+                urlBar.setText(
+                    when {
+                        pageUrl.startsWith("data:") -> ""
+                        pageUrl.startsWith(START_ORIGIN) -> ""
+                        else -> compactUrl(pageUrl)
+                    }
+                )
             }
         }
 
@@ -469,6 +484,7 @@ class MainActivity : Activity() {
     private fun injectScripts() {
         try {
             webView.evaluateJavascript(Scripts.POPUP, null)
+            webView.evaluateJavascript(Scripts.guard(), null)
             webView.evaluateJavascript(Scripts.VIDEO, null)
             webView.evaluateJavascript(Scripts.TRANSLATE, null)
         } catch (t: Throwable) {
@@ -477,6 +493,16 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- navigation guard
 
+    /**
+     * Every top-level navigation passes here.
+     *
+     * 1. Non-web schemes (intent://, market://...) are stopped: they hand the phone to an app.
+     * 2. Link-shortener gateways (clk.sh and friends) are never opened; the real address is
+     *    decoded out of the wrapper and offered instead.
+     * 3. With "외부 이동 차단" on, any cross-site move - tapped or not - asks first and shows
+     *    the host, so the user can see whether it is a real file host or an ad site. Real file
+     *    hosts and sites the user chose to always allow go straight through.
+     */
     private fun handleNavigation(request: WebResourceRequest): Boolean {
         val uri = request.url ?: return false
         val target = uri.toString()
@@ -488,36 +514,92 @@ class MainActivity : Activity() {
             return true
         }
 
+        if (adBlockOn && AdBlocker.isAdGateway(target)) {
+            val real = AdBlocker.unwrapGateway(target)
+            countBlocked("ad")
+            handler.post { showGatewayBlocked(target, real) }
+            return true
+        }
+
         if (!redirectGuardOn) return false
+        if (!request.isForMainFrame) return false
 
         val current = pageUrl.ifBlank { webView.url ?: "" }
         if (current.isBlank()) return false
+        // Our own start page: its cards are bookmarks the user picked on purpose.
+        if (current.startsWith(START_ORIGIN)) return false
+
         val currentHost = AdBlocker.hostOfUrl(current)
         val targetHost = uri.host ?: ""
         if (currentHost.isBlank() || targetHost.isBlank()) return false
         if (AdBlocker.rootDomain(currentHost) == AdBlocker.rootDomain(targetHost)) return false
-        if (allowedOnce.contains(target)) {
-            allowedOnce.remove(target)
-            return false
-        }
-
-        // A redirect the page started by itself (no tap) into another site is the ad pattern.
-        val suspicious = request.isRedirect || !request.hasGesture()
-        if (!suspicious) return false
+        if (allowedOnce.remove(target)) return false
+        if (AdBlocker.isCleanFileHost(targetHost)) return false
+        if (isHostAllowed(targetHost)) return false
 
         countBlocked("redirect")
-        handler.post { showRedirectBlocked(target, targetHost) }
+        handler.post { showExternalPrompt(target, targetHost) }
         return true
     }
 
-    private fun showRedirectBlocked(target: String, host: String) {
-        if (isFinishing) return
+    private fun isHostAllowed(host: String): Boolean {
+        val h = host.lowercase().removePrefix("www.")
+        if (h.isEmpty()) return false
+        if (allowedHosts.contains(h)) return true
+        for (allowed in allowedHosts) {
+            if (h.endsWith("." + allowed)) return true
+        }
+        return false
+    }
+
+    private fun allowHost(host: String) {
+        val h = AdBlocker.rootDomain(host.lowercase())
+        if (h.isBlank()) return
+        allowedHosts.add(h)
+        prefs.edit().putStringSet("allowed_hosts", HashSet(allowedHosts)).apply()
+    }
+
+    private fun showExternalPrompt(target: String, host: String) {
+        if (isFinishing || isDestroyed) return
+        val adSuspect = AdBlocker.isAdUrl(target)
+        val kind = when {
+            AdBlocker.isCleanFileHost(host) -> "파일 저장 사이트"
+            adSuspect -> "⚠ 광고 사이트로 보입니다"
+            else -> "다른 사이트"
+        }
         AlertDialog.Builder(this)
-            .setTitle("광고 · 외부 이동 차단됨")
-            .setMessage("누르지 않았는데 " + host + " 사이트로 넘어가려 했어요.\n광고로 튕기는 페이지라서 막았습니다.")
-            .setPositiveButton("한 번만 허용") { _, _ ->
+            .setTitle("외부 사이트로 이동")
+            .setMessage(host + "\n\n" + kind + "\n\n이 사이트로 이동할까요?")
+            .setPositiveButton("이동") { _, _ ->
                 allowedOnce.add(target)
                 webView.loadUrl(target)
+            }
+            .setNeutralButton("항상 허용") { _, _ ->
+                allowHost(host)
+                allowedOnce.add(target)
+                webView.loadUrl(target)
+            }
+            .setNegativeButton("취소", null)
+            .show()
+    }
+
+    private fun showGatewayBlocked(target: String, real: String?) {
+        if (isFinishing || isDestroyed) return
+        val gateway = AdBlocker.hostOfUrl(target)
+        if (real == null) {
+            toast("광고 경유 링크를 막았어요 (" + gateway + ")")
+            return
+        }
+        val realHost = AdBlocker.hostOfUrl(real)
+        AlertDialog.Builder(this)
+            .setTitle("광고를 건너뜁니다")
+            .setMessage(
+                "" + gateway + " 광고 페이지 대신 실제 주소로 바로 갈 수 있어요.\n\n" +
+                    realHost + "\n" + real.take(140)
+            )
+            .setPositiveButton("실제 주소로 이동") { _, _ ->
+                allowedOnce.add(real)
+                webView.loadUrl(real)
             }
             .setNegativeButton("취소", null)
             .show()
@@ -545,6 +627,21 @@ class MainActivity : Activity() {
 
     private fun compactUrl(url: String): String {
         return url.removePrefix("https://").removePrefix("http://").removeSuffix("/")
+    }
+
+    /** 🏠: back to the browser's own start page (the one shown when the app opens). */
+    private fun goHome() {
+        VideoRegistry.clear()
+        updateDownloadButton()
+        translated = false
+        translating = false
+        updateTranslateButton()
+        pageUrl = START_ORIGIN
+        urlBar.setText("")
+        urlBar.clearFocus()
+        val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+        imm.hideSoftInputFromWindow(urlBar.windowToken, 0)
+        webView.loadDataWithBaseURL(START_ORIGIN, HOME_HTML, "text/html", "UTF-8", null)
     }
 
     // ---------------------------------------------------------------- blocking counters
@@ -595,15 +692,44 @@ class MainActivity : Activity() {
             setPadding(0, dp(12), 0, 0)
         }
         val note = TextView(this).apply {
-            text = "외부 이동 차단을 켜면 페이지가 저절로 다른 사이트로 튕기는 것을 막습니다. 정말 이동하려는 링크는 ‘한 번만 허용’으로 열 수 있어요."
+            text = "외부 이동 차단을 켜면 다른 사이트로 이동할 때마다 어느 주소로 가는지 먼저 보여 줍니다. " +
+                "1fichier·mediafire·mega 같은 파일 저장 사이트는 바로 열리고, 광고 경유 링크(clk.sh 등)는 건너뜁니다."
             textSize = 12f
             setTextColor(inkSoft)
             setPadding(0, dp(10), 0, 0)
+        }
+        val allowedInfo = TextView(this).apply {
+            text = if (allowedHosts.isEmpty()) {
+                "항상 허용한 사이트: 없음"
+            } else {
+                "항상 허용한 사이트 " + allowedHosts.size + "곳 · 눌러서 모두 지우기"
+            }
+            textSize = 12f
+            setTextColor(if (allowedHosts.isEmpty()) inkSoft else accent)
+            setPadding(0, dp(10), 0, 0)
+            isClickable = allowedHosts.isNotEmpty()
+            setOnClickListener {
+                if (allowedHosts.isEmpty()) return@setOnClickListener
+                allowedHosts.clear()
+                prefs.edit().remove("allowed_hosts").apply()
+                toast("항상 허용 목록을 비웠어요")
+                text = "항상 허용한 사이트: 없음"
+                setTextColor(inkSoft)
+                isClickable = false
+            }
+        }
+        val version = TextView(this).apply {
+            text = "클린 브라우저 v" + BuildConfig.VERSION_NAME + " (v" + BuildConfig.VERSION_CODE + ")"
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setPadding(0, dp(14), 0, 0)
         }
         box.addView(adSwitch)
         box.addView(guardSwitch)
         box.addView(stats)
         box.addView(note)
+        box.addView(allowedInfo)
+        box.addView(version)
 
         val scroll = ScrollView(this).apply { addView(box) }
 
@@ -628,6 +754,9 @@ class MainActivity : Activity() {
         if (count > 0) {
             downloadBtn.text = "⬇ " + count
             downloadBtn.setTextColor(accent)
+        } else if (VideoRegistry.unsupported() != null) {
+            downloadBtn.text = "⬇ !"
+            downloadBtn.setTextColor(0xFFE0A030.toInt())
         } else {
             downloadBtn.text = "⬇"
             downloadBtn.setTextColor(muted)
@@ -636,8 +765,13 @@ class MainActivity : Activity() {
 
     private fun showVideoSheet() {
         val items = VideoRegistry.snapshot()
+        val unsupported = VideoRegistry.unsupported()
         if (items.isEmpty()) {
-            toast("영상을 찾지 못했어요. 영상을 한 번 재생한 뒤 ⬇ 를 다시 눌러 주세요.")
+            if (unsupported != null) {
+                showUnsupportedVideo(unsupported)
+            } else {
+                toast("영상을 찾지 못했어요. 영상을 한 번 재생한 뒤 ⬇ 를 다시 눌러 주세요.")
+            }
             return
         }
 
@@ -650,6 +784,15 @@ class MainActivity : Activity() {
             setPadding(dp(20), dp(14), dp(20), dp(6))
         }
         body.addView(header)
+
+        if (unsupported != null) {
+            body.addView(TextView(this).apply {
+                text = "· " + unsupported.first + "은(는) 저장할 수 없어 조각 스트림으로 받아 보여드리지 않아요."
+                textSize = 11.5f
+                setTextColor(inkSoft)
+                setPadding(dp(20), 0, dp(20), dp(8))
+            })
+        }
 
         lateinit var dialog: AlertDialog
 
@@ -716,6 +859,28 @@ class MainActivity : Activity() {
             VideoRegistry.Kind.WEBM -> "WEBM"
             VideoRegistry.Kind.DASH -> "DASH"
         }
+    }
+
+    /**
+     * dlpsgame.com 페이지의 영상처럼 YouTube / Vimeo 로 임베드된 영상은 조각으로 나뉘고
+     * 암호화되어 전송되기 때문에 웹뷰에서 파일 하나로 저장할 수 없습니다.
+     * 아무 일도 안 일어난 것처럼 보이지 않도록 이유를 알려줍니다.
+     */
+    private fun showUnsupportedVideo(info: Pair<String, String>) {
+        val label = info.first
+        val url = info.second
+        AlertDialog.Builder(this)
+            .setTitle("이 영상은 저장할 수 없어요")
+            .setMessage(
+                label + "은(는) 조각으로 나뉘고 암호화되어 전송되는 스트림이라 " +
+                    "휴대폰에 파일 하나로 저장할 수 없어요.\n\n" +
+                    "같은 페이지에 MP4 / m3u8 영상이 있으면 저장 목록에 같이 표시됩니다."
+            )
+            .setPositiveButton("영상 페이지 열기") { _, _ ->
+                if (url.isNotBlank()) webView.loadUrl(url)
+            }
+            .setNegativeButton("닫기", null)
+            .show()
     }
 
     private fun shortHost(url: String): String {
@@ -800,8 +965,47 @@ class MainActivity : Activity() {
     }
 
     private fun updateTranslateButton() {
-        translateBtn.text = if (translated) "↺ 원문" else "🌐 한"
+        translateBtn.text = if (translated) "↺ 원문" else "🌐한"
         translateBtn.setTextColor(if (translated) accent else barText)
+    }
+
+    // ---------------------------------------------------------------- 한 → EN (검색어)
+
+    private val hangul = Regex("[\\uAC00-\\uD7A3]")
+
+    /**
+     * EN 버튼: 주소·검색창의 한글을 영어로 바꿔 같은 곳에 넣습니다.
+     * 사용자는 그대로 Go 를 누르면 되고, 바뀐 영어 단어를 바로 고칠 수도 있습니다.
+     */
+    private fun onEnTap() {
+        if (translatingSearch) {
+            toast("지금 영어로 바꾸는 중이에요. 잠시만 기다려 주세요.")
+            return
+        }
+        val text = urlBar.text?.toString()?.trim() ?: ""
+        if (text.isEmpty()) {
+            toast("주소창에 한글 검색어를 입력한 뒤 EN 을 눌러 주세요")
+            urlBar.requestFocus()
+            return
+        }
+        if (!hangul.containsMatchIn(text)) {
+            toast("한글이 없어요. 한글 검색어를 영어로 바꿔 드립니다")
+            return
+        }
+        translatingSearch = true
+        enBtn.text = "…"
+        SearchTranslator.koToEn(text) { result, error ->
+            translatingSearch = false
+            enBtn.text = "EN"
+            enBtn.setTextColor(accent)
+            if (error != null || result.isNullOrBlank()) {
+                toast(error ?: "영어로 바꾸지 못했어요")
+                return@koToEn
+            }
+            urlBar.setText(result)
+            urlBar.setSelection(result.length)
+            toast("영어로 바꿨어요. Go 를 누르면 검색합니다.")
+        }
     }
 
     // ---------------------------------------------------------------- bookmarks
@@ -955,6 +1159,38 @@ class MainActivity : Activity() {
         fun popupBlocked() {
             countBlocked("popup")
         }
+
+        /** A page anchor pointing at an ad gateway was blocked / unwrapped. */
+        @JavascriptInterface
+        fun overlayBlocked(count: Int) {
+            if (count <= 0) return
+            countBlocked("overlay")
+        }
+
+        /** The page's video is an embed (YouTube, Vimeo) that cannot be saved as one file. */
+        @JavascriptInterface
+        fun onUnsupported(json: String) {
+            if (json.length > 20000) return
+            try {
+                val arr = JSONArray(json)
+                if (arr.length() == 0) return
+                val src = arr.optJSONObject(0)?.optString("url") ?: ""
+                val lower = src.lowercase()
+                if (!lower.contains("youtu")) {
+                    VideoRegistry.setUnsupported("임베드 영상", src)
+                    return
+                }
+                val id = Regex("embed/([A-Za-z0-9_-]{6,20})").find(src)?.groupValues?.get(1)
+                val watch = if (id != null && id.isNotEmpty()) {
+                    "https://m.youtube.com/watch?v=" + id
+                } else {
+                    "https://m.youtube.com"
+                }
+                VideoRegistry.setUnsupported("YouTube 영상", watch)
+            } catch (t: Throwable) {
+            }
+            handler.post { updateDownloadButton() }
+        }
     }
 
     // ---------------------------------------------------------------- misc
@@ -1000,7 +1236,8 @@ a.card span.t{color:#8b95a1;font-size:12px}
 <a class="card" href="https://www.netflix.com"><b>Netflix</b><span class="t">OTT</span></a>
 <a class="card" href="https://m.twitch.tv"><b>Twitch</b><span class="t">라이브</span></a>
 <div class="tip">위 주소창에 주소나 검색어를 입력하세요.<br>
-영상이 있는 페이지에서 상단 <b>⬇</b> 아이콘이 켜지면 눌러서 저장하고, 아래 <b>🌐 한</b> 을 누르면 영어·일본어 페이지가 한국어로 바뀝니다. 다시 누르면 원문으로 돌아갑니다.</div>
+영상이 있는 페이지에서 상단 <b>⬇</b> 아이콘이 켜지면 눌러서 저장하고, 아래 <b>🌐한</b> 을 누르면 영어·일본어 페이지가 한국어로 바뀝니다. 다시 누르면 원문으로 돌아갑니다.<br>
+<b>🏠</b> 은 이 첫 화면으로 돌아오는 버튼, <b>EN</b> 은 주소창의 한글 검색어를 영어로 바꿔 주는 버튼입니다.</div>
 </div></body></html>
 """.trimIndent()
     }

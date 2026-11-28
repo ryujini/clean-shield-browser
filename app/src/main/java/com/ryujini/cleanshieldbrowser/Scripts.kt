@@ -27,6 +27,171 @@ object Scripts {
 })();
 """.trimIndent()
 
+    /**
+     * Ad-gateway unwrapping + full-screen transparent overlay guard (v1.1.0).
+     *
+     * File-hosting sites wrap every download link in clk.sh / adlinkfly style gateways
+     * ("1File 누르면 광고"). Those wrappers carry the real URL in a query parameter, so we
+     * decode it and navigate straight to the real address. Overlay anchors that cover the
+     * screen and exist only to open an ad get their pointer events (and usually their
+     * display) removed so a tap reaches the page underneath instead.
+     */
+    private val GUARD = """
+(function(){
+  try{
+    if(window.__csGuardReady) return;
+    window.__csGuardReady = true;
+
+    var GATEWAYS = '__CS_GWHOSTS__'.split('|');
+
+    function isGatewayHost(h){
+      if(!h) return false;
+      h = h.toLowerCase();
+      for(var i = 0; i < GATEWAYS.length; i++){
+        var g = GATEWAYS[i];
+        if(h === g || h.slice(-(g.length + 1)) === '.' + g) return true;
+      }
+      return false;
+    }
+    function hostOf(u){
+      try{ return new URL(u, location.href).hostname; }catch(e){ return ''; }
+    }
+    function b64(s){
+      try{ return decodeURIComponent(atob(s)); }catch(e){}
+      try{ return atob(s); }catch(e){}
+      return null;
+    }
+    function unwrap(u){
+      var parsed;
+      try{ parsed = new URL(u, location.href); }catch(e){ return null; }
+      var q = parsed.search ? parsed.search.substring(1).split('&') : [];
+      var keys = ['url', 'u', 'target', 'dest', 'to', 'link'];
+      for(var i = 0; i < q.length; i++){
+        var p = q[i].indexOf('=');
+        if(p <= 0) continue;
+        var k = q[i].substring(0, p).toLowerCase();
+        if(keys.indexOf(k) < 0) continue;
+        var v = q[i].substring(p + 1).replace(/ /g, '+');
+        var cands = [];
+        try{ cands.push(decodeURIComponent(v)); }catch(e){ cands.push(v); }
+        var d = b64(v);
+        if(d){
+          cands.push(d);
+          try{ cands.push(decodeURIComponent(d)); }catch(e){}
+        }
+        for(var j = 0; j < cands.length; j++){
+          var c = (cands[j] || '').trim();
+          if(c.indexOf('http://') === 0 || c.indexOf('https://') === 0) return c;
+        }
+      }
+      return null;
+    }
+    function isGateway(u){
+      if(!u) return false;
+      if(isGatewayHost(hostOf(u))) return true;
+      var s = u.toLowerCase();
+      return s.indexOf('/full?') > -1 && s.indexOf('url=') > -1 && s.indexOf('api=') > -1;
+    }
+    function fixAnchor(a){
+      if(!a || !a.getAttribute) return;
+      if(a.getAttribute('data-cs-fixed')) return;
+      var href = a.href || '';
+      if(!isGateway(href)) return;
+      var real = unwrap(href);
+      a.setAttribute('data-cs-fixed', '1');
+      if(real) a.href = real;
+    }
+    function scanAnchors(){
+      try{
+        var list = document.getElementsByTagName('a');
+        for(var i = 0; i < list.length && i < 1200; i++) fixAnchor(list[i]);
+      }catch(e){}
+    }
+
+    // Taps on a gateway link go straight to the real address; the native redirect guard
+    // then shows the real host so the user can see it is a file host, not an ad page.
+    document.addEventListener('click', function(e){
+      var n = e.target;
+      while(n && n.tagName && n.tagName !== 'A'){ n = n.parentElement; }
+      if(!n || n.tagName !== 'A') return;
+      var href = n.href || '';
+      if(!isGateway(href)) return;
+      var real = unwrap(href);
+      if(!real) return;
+      e.preventDefault();
+      e.stopPropagation();
+      location.href = real;
+    }, true);
+
+    function isOverlay(el){
+      try{
+        var tag = el.tagName;
+        if(tag === 'IFRAME' || tag === 'VIDEO') return false;
+        if(el.getAttribute('data-cs-overlay')) return false;
+        var st = window.getComputedStyle(el);
+        if(!st || st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+        if(st.position !== 'fixed' && st.position !== 'absolute') return false;
+        var z = parseInt(st.zIndex, 10);
+        if(!(z >= 900)) return false;
+        var vw = window.innerWidth, vh = window.innerHeight;
+        var r = el.getBoundingClientRect();
+        if(r.width < vw * 0.85 || r.height < vh * 0.5) return false;
+        if(el.querySelector('video,iframe,input,textarea,select,button')) return false;
+        var txt = (el.textContent || '').trim();
+        if(txt.length > 30) return false;
+        return true;
+      }catch(e){ return false; }
+    }
+
+    function fixOverlays(){
+      var n = 0;
+      if(!document.body) return 0;
+      var all;
+      try{ all = document.body.querySelectorAll('div,a,ins,span,section'); }catch(e){ return 0; }
+      for(var i = 0; i < all.length && i < 3000; i++){
+        var el = all[i];
+        if(!isOverlay(el)) continue;
+        el.setAttribute('data-cs-overlay', '1');
+        try{ el.style.setProperty('pointer-events', 'none', 'important'); }catch(e){}
+        var txt = (el.textContent || '').trim();
+        if(el.tagName === 'A' || txt.length === 0){
+          try{ el.style.setProperty('display', 'none', 'important'); }catch(e){}
+        }
+        n++;
+      }
+      return n;
+    }
+
+    var pending = false;
+    function schedule(){
+      if(pending) return;
+      pending = true;
+      setTimeout(function(){
+        pending = false;
+        try{ scanAnchors(); }catch(e){}
+        var n = 0;
+        try{ n = fixOverlays(); }catch(e){}
+        if(n > 0){
+          try{ if(window.CS && window.CS.overlayBlocked) window.CS.overlayBlocked(n); }catch(e){}
+        }
+      }, 250);
+    }
+
+    try{
+      if(document.body){
+        var mo = new MutationObserver(schedule);
+        mo.observe(document.body, { childList: true, subtree: true });
+      }
+    }catch(e){}
+    schedule();
+    setTimeout(schedule, 1500);
+    setTimeout(schedule, 4000);
+  }catch(e){}
+})();
+""".trimIndent()
+
+    fun guard(): String = GUARD.replace("__CS_GWHOSTS__", AdBlocker.gatewayHostList())
+
     /** Finds playable videos from the DOM and from resource timing, and hooks fetch/XHR. */
     val VIDEO = """
 (function(){
@@ -36,7 +201,8 @@ object Scripts {
   function isMedia(u){
     if(!u) return false;
     if(u.indexOf('blob:') === 0 || u.indexOf('data:') === 0) return false;
-    return /\.(m3u8|mp4|webm|m4v)(\?|#|${'$'})/i.test(u);
+    var lower = u.toLowerCase();
+    return /\.(m3u8|mp4|webm|m4v|mpd)(\?|#|${'$'})/i.test(lower);
   }
   function scan(){
     var out = [], seen = {};
@@ -64,8 +230,26 @@ object Scripts {
       for(var k = 0; k < es.length && k < 500; k++){ add(es[k].name, '', '페이지 요청'); }
     }catch(e){}
     if(out.length) report(out);
+    reportEmbeds();
+  }
+  function reportEmbeds(){
+    var found = [];
+    try{
+      var fs = document.querySelectorAll('iframe');
+      for(var i = 0; i < fs.length; i++){
+        var s = (fs[i].src || '').toLowerCase();
+        if(s.indexOf('youtube.com/embed') > -1 || s.indexOf('youtube-nocookie.com/embed') > -1 ||
+           s.indexOf('youtu.be/') > -1 || s.indexOf('player.vimeo.com') > -1){
+          found.push({kind: 'embed', url: fs[i].src || ''});
+        }
+      }
+    }catch(e){}
+    if(found.length){
+      try{ if(window.CS && window.CS.onUnsupported) window.CS.onUnsupported(JSON.stringify(found)); }catch(e){}
+    }
   }
   window.__csVideoScan = scan;
+  window.__csReportEmbeds = reportEmbeds;
   scan();
   setTimeout(scan, 1200);
   setTimeout(scan, 3500);

@@ -1,13 +1,17 @@
 package com.ryujini.cleanshieldbrowser
 
+import android.util.Base64
 import java.net.URI
+import java.net.URLDecoder
 
 /**
  * Curated ad / tracker / popunder blocklist plus light URL path heuristics.
  *
  * The point is to keep ordinary news, blog and OTT pages working while cutting the
- * malvertising redirect chain the user complained about ("링크를 누르면 광고 페이지로
- * 너무 많이 넘어가거든").
+ * malvertising redirect chain the user complained about ("해당주소 들어가서 1File 누르니 광고나와").
+ * File sites (dlpsgame.com and friends) wrap every download link in an "adlinkfly" style
+ * gateway (clk.sh ...) that shows a full-page ad before forwarding. Those gateways are
+ * blocked here and [unwrapGateway] digs the real address back out of the wrapper.
  */
 object AdBlocker {
 
@@ -84,11 +88,50 @@ object AdBlocker {
         "ad-maven.com",
         "onclckds.com",
         "onclickads.net",
+        "onclickalgo.com",
         "clickaine.com",
         "adcash.com",
         "bidvertiser.com",
         "adspyglass.com",
         "clickberry.tv",
+        "a-ads.com",
+        "monetag.com",
+        "tsyndicate.com",
+        "revenuehits.com",
+        "popmyads.com",
+        "clickadilla.com",
+        "trafficstars.com",
+
+        // Link shortener ad gateways (full-page ad before the real link)
+        "clk.sh",
+        "ouo.io",
+        "ouo.press",
+        "oii.io",
+        "exe.io",
+        "exey.io",
+        "cuty.io",
+        "shrinkme.io",
+        "shrinke.me",
+        "shrinkearn.com",
+        "fc.lc",
+        "fc.lv",
+        "gplinks.co",
+        "gplinks.in",
+        "adf.ly",
+        "ay.gy",
+        "adfoc.us",
+        "sh.st",
+        "bc.vc",
+        "za.gl",
+        "linkvertise.com",
+        "linkvertise.net",
+        "up-to-down.net",
+        "megaurl.in",
+        "cpmlink.net",
+        "srt.am",
+        "clicksfly.com",
+        "adlinkfly.com",
+        "adpaylink.com",
 
         // Mobile app-install / video ad SDK networks
         "mopub.com",
@@ -112,6 +155,76 @@ object AdBlocker {
         "mouseflow.com",
         "fullstory.com",
         "crazyegg.com"
+    )
+
+    /**
+     * Link shorteners / "adlinkfly" gateways. Their pages are pure ads: the real address
+     * is inside the query string, so instead of loading them we decode it and offer it.
+     */
+    private val AD_GATEWAY_HOSTS = arrayListOf(
+        "clk.sh",
+        "ouo.io",
+        "ouo.press",
+        "oii.io",
+        "exe.io",
+        "exey.io",
+        "cuty.io",
+        "shrinkme.io",
+        "shrinke.me",
+        "shrinkearn.com",
+        "shrinkforearn.in",
+        "fc.lc",
+        "fc.lv",
+        "gplinks.co",
+        "gplinks.in",
+        "adf.ly",
+        "ay.gy",
+        "adfoc.us",
+        "sh.st",
+        "bc.vc",
+        "za.gl",
+        "za.uy",
+        "linkvertise.com",
+        "linkvertise.net",
+        "up-to-down.net",
+        "megaurl.in",
+        "cpmlink.net",
+        "srt.am",
+        "clicksfly.com",
+        "adlinkfly.com",
+        "adpaylink.com",
+        "adshort.co",
+        "shrinkurl.in",
+        "tiny-url.io"
+    )
+
+    /**
+     * Real file hosts. When the redirect guard would prompt, these pass straight through:
+     * the user tapped a download link and this is where the file actually lives.
+     */
+    private val CLEAN_FILE_HOSTS = hashSetOf(
+        "1fichier.com",
+        "mediafire.com",
+        "mega.nz",
+        "mega.co.nz",
+        "drive.google.com",
+        "docs.google.com",
+        "gofile.io",
+        "pixeldrain.com",
+        "akirabox.com",
+        "akirabox.to",
+        "rootz.so",
+        "vikingfile.com",
+        "1cloudfile.com",
+        "ranoz.gg",
+        "filecrypt.cc",
+        "filecrypt.co",
+        "buzzheavier.com",
+        "krakenfiles.com",
+        "mixdrop.co",
+        "mixdrop.to",
+        "doodrive.com",
+        "filesfly.io"
     )
 
     /** URL path fragments that only ad frames / popunders use. */
@@ -158,9 +271,96 @@ object AdBlocker {
         return false
     }
 
-    private fun hostMatch(host: String): Boolean {
-        if (BLOCKED_HOSTS.contains(host)) return true
-        for (bad in BLOCKED_HOSTS) {
+    /** True for a link-shortener / ad-gateway hop (clk.sh/full?api=...&url=...). */
+    fun isAdGateway(rawUrl: String): Boolean {
+        if (rawUrl.isEmpty()) return false
+        val lower = rawUrl.lowercase()
+        if (!lower.startsWith("http")) return false
+        val host = hostOf(lower)
+        if (host.isNotEmpty() && hostMatch(host, AD_GATEWAY_HOSTS)) return true
+        // Any adlinkfly "full page" wrapper, whatever host it sits on.
+        return lower.contains("/full?") && lower.contains("url=") && lower.contains("api=")
+    }
+
+    /** Raw gateway host names joined with '|' for the injected page script. */
+    fun gatewayHostList(): String = AD_GATEWAY_HOSTS.joinToString("|")
+
+    fun isCleanFileHost(host: String): Boolean {
+        val h = host.lowercase().removePrefix("www.")
+        if (h.isEmpty()) return false
+        if (CLEAN_FILE_HOSTS.contains(h)) return true
+        for (good in CLEAN_FILE_HOSTS) {
+            if (h.endsWith("." + good)) return true
+        }
+        return false
+    }
+
+    /**
+     * Digs the real address out of a gateway link. clk.sh stores it as
+     * btoa(encodeURIComponent(url)) in a `url` parameter, so try plain, percent-decoded
+     * and base64 (then percent-decoded) readings of it.
+     */
+    fun unwrapGateway(rawUrl: String): String? {
+        val uri = try {
+            URI(rawUrl)
+        } catch (t: Throwable) {
+            return null
+        }
+        val query = uri.rawQuery ?: return null
+        val keys = arrayOf("url", "u", "target", "dest", "to", "link")
+        for (pair in query.split('&')) {
+            val split = pair.indexOf('=')
+            if (split <= 0) continue
+            val key = pair.substring(0, split).lowercase()
+            if (!keys.contains(key)) continue
+            val decoded = decodeTarget(pair.substring(split + 1)) ?: continue
+            return decoded
+        }
+        return null
+    }
+
+    private fun decodeTarget(rawValue: String): String? {
+        // A base64 '+' arrives as a space when the site did not percent-encode it.
+        val value = rawValue.replace(' ', '+').trim()
+        if (value.isEmpty()) return null
+        val attempts = ArrayList<String>()
+        attempts.add(percentDecode(value))
+        val base64 = decodeBase64(value)
+        if (base64 != null) {
+            attempts.add(base64)
+            attempts.add(percentDecode(base64))
+        }
+        for (candidate in attempts) {
+            val trimmed = candidate.trim()
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
+        }
+        return null
+    }
+
+    private fun percentDecode(value: String): String {
+        return try {
+            URLDecoder.decode(value, "UTF-8")
+        } catch (t: Throwable) {
+            value
+        }
+    }
+
+    private fun decodeBase64(value: String): String? {
+        val cleaned = value.trim()
+        if (cleaned.length < 8) return null
+        return try {
+            val bytes = Base64.decode(cleaned, Base64.DEFAULT)
+            if (bytes.isEmpty()) null else String(bytes, Charsets.UTF_8)
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    private fun hostMatch(host: String): Boolean = hostMatch(host, BLOCKED_HOSTS)
+
+    private fun hostMatch(host: String, list: Collection<String>): Boolean {
+        if (list.contains(host)) return true
+        for (bad in list) {
             if (host.endsWith("." + bad)) return true
         }
         return false
