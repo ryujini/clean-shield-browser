@@ -2,6 +2,14 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v1.3.0 새 기능
+
+- **📁 다운로드 폴더 바로가기** — ⬇ 다운로드 창 맨 위, 🏠 첫 화면 카드, 🛡 설정 세 곳에 `📁 다운로드 폴더 열기` 를 넣었습니다. `DownloadManager.ACTION_VIEW_DOWNLOADS` → DocumentsURI(`primary:Download`) → `resource/folder` 순서로 시도하고, 어느 파일 앱도 응답하지 않으면 무엇을 하면 되는지 알려 줍니다 (`DownloadsFolder.kt`).
+- **유튜브 광고 차단** — youtube.com 안에서 오는 광고 요청(`/pagead/`, `/api/stats/ads`, `/get_midroll_info`, `/api/stats/atr`, `/ptracking`)만 골라 막습니다. `/youtubei/v1/player` 와 `googlevideo.com`(영상 데이터)은 절대 건드리지 않아 재생은 그대로입니다 (`AdBlocker.isYouTubeAd`). 페이지에는 광고 슬롯을 숨기는 CSS, 350ms 마다 광고 영상을 음소거하고 끝으로 넘기며 `.ytp-ad-skip-button` 계열을 누르는 스크립트를 넣습니다 (`Scripts.YOUTUBE`).
+- **유튜브 백그라운드 재생** — `document.hidden`/`visibilityState` 를 `false`/`visible` 로 고정하고 `visibilitychange` 를 막으며, 🛡 설정의 `유튜브 백그라운드 재생` 이 켜져 있으면 `onPause` 에서 `WebView.onPause()` 를 부르지 않습니다. 화면을 꺼도 소리가 이어집니다.
+- **🔊 본문 요약 읽어 주기** — 하단 바 `🔊` 을 누르면 본문만 뽑아(`article`·`main`·`[role=main]` 우선, 없으면 문단 수집, nav/header/footer/aside/광고 제외) 4~6문장으로 요약한 뒤 한국어 여성 음성으로 읽습니다. 영어·일본어 본문은 ML Kit 온디바이스 번역으로 한국어로 바꿔서 읽고, 읽는 중에 다시 누르면 즉시 멈춥니다. 요약은 위치·키워드 빈도·길이로 점수를 매기는 추출 요약이라 없는 내용을 지어내지 않으며, 서버도 API 키도 쓰지 않습니다 (`Reader.kt`, `TtsReader.kt`, `Scripts.TTS_EXTRACT`). TTS 는 `ko-KR` 음성 중 `ism`·`kod`·`yuna`·`sora`·`female` 같은 여성 음성을 먼저 고르고 `koc`·`koe` 는 피하며, 없으면 기본 한국어 음성으로 넘어갑니다. 긴 요약은 300자 단위로 잘라 `QUEUE_ADD` 로 이어 읽고 `onDestroy` 에서 `shutdown()` 합니다.
+- **🔒 HTTPS 우선 연결** — 주소창 앞에 현재 연결 상태를 `🔒`(HTTPS) / `⚠`(HTTP) 로 표시하고(누르면 설명), 🛡 설정의 `HTTPS 우선 연결`(기본 켜짐)이 켜져 있으면 `http://` 주소를 `https://` 로 바꿔 엽니다. localhost·IP·포트가 붙은 주소는 건너뛰고, https 가 실패하면(`onReceivedError`/`onReceivedSslError`) 그 호스트만 기억해 두었다가 `http://` 로 한 번만 되돌아가 무한 반복을 막습니다.
+
 ## v1.2.0 새 기능
 
 - **홈 화면 즐겨찾기 카드** — 시작 페이지에 `TVMON 드라마`(굿파트너 2 3화 · tvmon1.com) 카드를 추가했습니다. 눌러서 바로 이어 봅니다.
