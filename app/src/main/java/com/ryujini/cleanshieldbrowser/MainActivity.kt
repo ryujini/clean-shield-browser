@@ -48,10 +48,14 @@ import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import androidx.webkit.ProxyConfig
+import androidx.webkit.ProxyController
+import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
+import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
@@ -82,7 +86,7 @@ class MainActivity : Activity() {
     private lateinit var enBtn: TextView
     private lateinit var ttsBtn: TextView
     private lateinit var progressBar: ProgressBar
-    private lateinit var webView: WebView
+    private lateinit var webView: ShieldWebView
 
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
@@ -100,6 +104,12 @@ class MainActivity : Activity() {
     private var ytAdBlockOn = true
     private var backgroundPlayOn = true
     private var httpsFirstOn = true
+    /** 통신사 SNI 차단을 피해 로컬 프록시로 연결할지 (기본 켜짐). */
+    private var sniBypassOn = true
+
+    /** 127.0.0.1 에서 도는 SNI 우회 프록시. 꺼져 있으면 null. */
+    private var sniProxy: SniBypassProxy? = null
+    private var proxyActive = false
 
     /** Hosts lifted from http:// to https:// this session, so a failure can fall back once. */
     private val httpsUpgradedHosts = HashSet<String>()
@@ -127,6 +137,7 @@ class MainActivity : Activity() {
         ytAdBlockOn = prefs.getBoolean("ytadblock", true)
         backgroundPlayOn = prefs.getBoolean("bgplay", true)
         httpsFirstOn = prefs.getBoolean("httpsfirst", true)
+        sniBypassOn = prefs.getBoolean("snibypass", true)
         prefs.getStringSet("allowed_hosts", null)?.let { allowedHosts.addAll(it) }
 
         window.statusBarColor = barBg
@@ -136,6 +147,7 @@ class MainActivity : Activity() {
         configureWebView()
         askNotificationPermission()
         ttsReader.init()
+        if (sniBypassOn) applySniBypass(true, false)
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
@@ -151,16 +163,25 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        // YouTube background play: WebView.onPause() freezes timers and audio, so with the
-        // setting on we leave the YouTube page running while the screen is away.
-        if (!(backgroundPlayOn && isYouTubePage())) {
+        // YouTube background play: WebView.onPause() freezes timers and audio. 화면만
+        // 내려가도 소리가 이어지도록 WebView 는 계속 활성 상태로 두고, 앱이 얼지 않도록
+        // 전경 서비스를 띄웁니다.
+        if (backgroundPlayOn && isYouTubePage()) {
+            try {
+                webView.onResume()
+            } catch (t: Throwable) {
+            }
+            startBackgroundPlayService()
+        } else {
             webView.onPause()
+            stopBackgroundPlayService()
         }
     }
 
     override fun onResume() {
         super.onResume()
         webView.onResume()
+        stopBackgroundPlayService()
     }
 
     override fun onDestroy() {
@@ -168,6 +189,15 @@ class MainActivity : Activity() {
             ttsReader.shutdown()
         } catch (t: Throwable) {
         }
+        try {
+            stopBackgroundPlayService()
+        } catch (t: Throwable) {
+        }
+        try {
+            sniProxy?.stop()
+        } catch (t: Throwable) {
+        }
+        sniProxy = null
         try {
             webView.destroy()
         } catch (t: Throwable) {
@@ -274,12 +304,13 @@ class MainActivity : Activity() {
         contentHolder = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        webView = WebView(this).apply {
+        webView = ShieldWebView(this).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(Color.WHITE)
+            keepPlayingInBackground = { backgroundPlayOn && isYouTubePage() }
         }
         contentHolder.addView(webView)
 
@@ -577,7 +608,7 @@ class MainActivity : Activity() {
             webView.evaluateJavascript(Scripts.VIDEO, null)
             webView.evaluateJavascript(Scripts.TRANSLATE, null)
             webView.evaluateJavascript(Scripts.TTS_EXTRACT, null)
-            if (isYouTubePage()) webView.evaluateJavascript(Scripts.YOUTUBE, null)
+            if (isYouTubePage()) webView.evaluateJavascript(Scripts.youtube(backgroundPlayOn), null)
         } catch (t: Throwable) {
         }
     }
@@ -876,49 +907,94 @@ class MainActivity : Activity() {
     private fun showShieldSettings() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(20), dp(16), dp(20), dp(4))
+            setPadding(dp(18), dp(8), dp(18), dp(4))
         }
-        val adSwitch = Switch(this).apply {
-            text = "광고 · 팝업 차단"
-            textSize = 15f
-            isChecked = adBlockOn
-            setTextColor(ink)
+
+        /**
+         * 스위치 한 줄. 누르는 즉시 저장하고 그 자리에서 바로 적용합니다.
+         * 예전에는 아래 "저장"을 눌러야만 반영돼서, 끄고 창을 닫으면 다시 켜진 것처럼 보였습니다.
+         */
+        fun addSwitch(title: String, checked: Boolean, subtitle: String?, onChange: (Boolean) -> Unit) {
+            val sw = Switch(this).apply {
+                text = title
+                textSize = 15f
+                isChecked = checked
+                setTextColor(ink)
+                setPadding(0, dp(13), 0, dp(13))
+                minHeight = dp(54)
+                gravity = Gravity.CENTER_VERTICAL
+            }
+            sw.setOnCheckedChangeListener { _, value -> onChange(value) }
+            box.addView(sw)
+            if (subtitle != null) {
+                box.addView(TextView(this).apply {
+                    text = subtitle
+                    textSize = 11.5f
+                    setTextColor(inkSoft)
+                    setPadding(dp(2), 0, dp(2), dp(10))
+                })
+            }
         }
-        val guardSwitch = Switch(this).apply {
-            text = "외부 이동 차단 (리다이렉트 방어)"
-            textSize = 15f
-            isChecked = redirectGuardOn
-            setTextColor(ink)
+
+        fun save(key: String, value: Boolean) {
+            prefs.edit().putBoolean(key, value).apply()
         }
-        val ytSwitch = Switch(this).apply {
-            text = "유튜브 광고 차단 · 자동 건너뛰기"
-            textSize = 15f
-            isChecked = ytAdBlockOn
-            setTextColor(ink)
+
+        addSwitch("광고 · 팝업 차단", adBlockOn, null) { on ->
+            adBlockOn = on
+            save("adblock", on)
+            updateShieldIcon()
+            toast(if (on) "광고 차단을 켰어요" else "광고 차단을 껐어요")
         }
-        val bgPlaySwitch = Switch(this).apply {
-            text = "유튜브 백그라운드 재생"
-            textSize = 15f
-            isChecked = backgroundPlayOn
-            setTextColor(ink)
+        addSwitch("외부 이동 차단 (리다이렉트 방어)", redirectGuardOn, null) { on ->
+            redirectGuardOn = on
+            save("guard", on)
         }
-        val httpsSwitch = Switch(this).apply {
-            text = "HTTPS 우선 연결 (보안 연결)"
-            textSize = 15f
-            isChecked = httpsFirstOn
-            setTextColor(ink)
+        addSwitch("유튜브 광고 차단 · 자동 건너뛰기", ytAdBlockOn, null) { on ->
+            ytAdBlockOn = on
+            save("ytadblock", on)
+            if (isYouTubePage()) webView.reload()
         }
+        addSwitch("유튜브 백그라운드 재생", backgroundPlayOn, "화면을 꺼도 소리가 이어집니다") { on ->
+            backgroundPlayOn = on
+            save("bgplay", on)
+            try {
+                webView.evaluateJavascript(Scripts.bgToggle(on), null)
+            } catch (t: Throwable) {
+            }
+            if (on) {
+                if (isYouTubePage()) webView.onResume()
+                toast("화면을 꺼도 유튜브 소리가 계속 나요")
+            } else {
+                stopBackgroundPlayService()
+                toast("백그라운드 재생을 껐어요")
+            }
+        }
+        addSwitch("HTTPS 우선 연결 (보안 연결)", httpsFirstOn, null) { on ->
+            httpsFirstOn = on
+            save("httpsfirst", on)
+        }
+        addSwitch("HTTPS(SNI) 우회 연결", sniBypassOn, "통신사에서 막은 사이트를 우회 연결로 엽니다") { on ->
+            sniBypassOn = on
+            save("snibypass", on)
+            applySniBypass(on, true)
+            handler.postDelayed({ reloadIfWebPage() }, 500)
+        }
+
         val stats = TextView(this).apply {
             text = "이번 실행에서 막은 광고·팝업·이동: " + blockedTotal.get() + "건"
             textSize = 12.5f
             setTextColor(inkSoft)
-            setPadding(0, dp(12), 0, 0)
+            setPadding(0, dp(14), 0, 0)
         }
         val note = TextView(this).apply {
             text = "외부 이동 차단을 켜면 다른 사이트로 이동할 때마다 어느 주소로 가는지 먼저 보여 줍니다. " +
                 "1fichier·mediafire·mega 같은 파일 저장 사이트는 바로 열리고, 광고 경유 링크(clk.sh 등)는 건너뜁니다.\n\n" +
                 "유튜브 광고 차단은 영상 재생은 건드리지 않고 광고 요청과 광고 화면만 막습니다. " +
-                "HTTPS 우선 연결은 http 주소를 https로 바꿔 열고, 안 되는 사이트는 자동으로 원래대로 엽니다."
+                "백그라운드 재생을 켜면 다른 앱으로 넘어가거나 화면을 꺼도 영상 소리가 이어집니다.\n\n" +
+                "HTTPS 우선 연결은 http 주소를 https로 바꿔 열고, 안 되는 사이트는 자동으로 원래대로 엽니다. " +
+                "HTTPS(SNI) 우회 연결은 통신사가 사이트 이름(SNI)을 보고 막는 연결을 기기 안에서 한 번 갈라 보내 " +
+                "뚫는 기능입니다. 유튜브나 은행처럼 정상적으로 열리는 사이트에서 문제가 생기면 이 스위치를 꺼 주세요."
             textSize = 12f
             setTextColor(inkSoft)
             setPadding(0, dp(10), 0, 0)
@@ -952,16 +1028,12 @@ class MainActivity : Activity() {
             }
         }
         val version = TextView(this).apply {
-            text = "클린 브라우저 v" + BuildConfig.VERSION_NAME + " (v" + BuildConfig.VERSION_CODE + ")"
+            text = "클린 브라우저 v" + BuildConfig.VERSION_NAME + " (v" + BuildConfig.VERSION_CODE + ")" +
+                (if (proxyActive) " · 우회 연결 켜짐" else "")
             textSize = 11.5f
             setTextColor(inkSoft)
             setPadding(0, dp(14), 0, 0)
         }
-        box.addView(adSwitch)
-        box.addView(guardSwitch)
-        box.addView(ytSwitch)
-        box.addView(bgPlaySwitch)
-        box.addView(httpsSwitch)
         box.addView(stats)
         box.addView(note)
         box.addView(folderBtn)
@@ -970,29 +1042,85 @@ class MainActivity : Activity() {
 
         val scroll = ScrollView(this).apply { addView(box) }
 
+        // 저장/닫기 두 버튼을 두지 않습니다. 스위치는 누르는 순간 저장되므로 닫기만 있으면 됩니다.
         AlertDialog.Builder(this)
             .setTitle("🛡 클린 실드")
             .setView(scroll)
-            .setPositiveButton("저장") { _, _ ->
-                val ytBefore = ytAdBlockOn
-                adBlockOn = adSwitch.isChecked
-                redirectGuardOn = guardSwitch.isChecked
-                ytAdBlockOn = ytSwitch.isChecked
-                backgroundPlayOn = bgPlaySwitch.isChecked
-                httpsFirstOn = httpsSwitch.isChecked
-                prefs.edit()
-                    .putBoolean("adblock", adBlockOn)
-                    .putBoolean("guard", redirectGuardOn)
-                    .putBoolean("ytadblock", ytAdBlockOn)
-                    .putBoolean("bgplay", backgroundPlayOn)
-                    .putBoolean("httpsfirst", httpsFirstOn)
-                    .apply()
-                updateShieldIcon()
-                if (ytBefore != ytAdBlockOn && isYouTubePage()) webView.reload()
-                toast(if (adBlockOn) "광고 차단을 켰어요" else "광고 차단을 껐어요")
-            }
-            .setNegativeButton("닫기", null)
+            .setPositiveButton("닫기", null)
             .show()
+    }
+
+    /**
+     * SNI 우회: 127.0.0.1 의 로컬 프록시를 띄우고 WebView 의 모든 연결을 그곳으로 보냅니다.
+     * 끌 때는 WebView 프록시 설정을 지우고 소켓을 닫습니다(원래의 직접 연결로 복귀).
+     */
+    private fun applySniBypass(enable: Boolean, announce: Boolean) {
+        val executor = Executor { task -> handler.post(task) }
+        if (!WebViewFeature.isFeatureSupported(WebViewFeature.PROXY_OVERRIDE)) {
+            proxyActive = false
+            if (announce && enable) toast("이 기기의 WebView 는 우회 연결을 지원하지 않아요")
+            return
+        }
+        if (enable) {
+            val proxy = sniProxy ?: SniBypassProxy().also { sniProxy = it }
+            val listenPort = proxy.start()
+            if (listenPort <= 0) {
+                proxyActive = false
+                if (announce) toast("우회 연결을 시작하지 못했어요")
+                return
+            }
+            val config = ProxyConfig.Builder()
+                .addProxyRule("127.0.0.1:" + listenPort)
+                .addBypassRule("<local>")
+                .addBypassRule("127.0.0.1")
+                .build()
+            try {
+                ProxyController.getInstance().setProxyOverride(config, executor) {
+                    proxyActive = true
+                    if (announce && !isFinishing && !isDestroyed) toast("우회 연결을 켰어요")
+                }
+            } catch (t: Throwable) {
+                proxyActive = false
+                if (announce) toast("우회 연결을 켜지 못했어요")
+            }
+        } else {
+            try {
+                ProxyController.getInstance().clearProxyOverride(executor) {
+                    proxyActive = false
+                }
+            } catch (t: Throwable) {
+            }
+            proxyActive = false
+            try {
+                sniProxy?.stop()
+            } catch (t: Throwable) {
+            }
+            if (announce && !isFinishing && !isDestroyed) toast("우회 연결을 껐어요")
+        }
+    }
+
+    /** 우회 연결을 켜고 끈 뒤, 실제 웹 페이지를 보고 있을 때만 새 연결로 다시 읽습니다. */
+    private fun reloadIfWebPage() {
+        val url = pageUrl
+        if (isFinishing || isDestroyed) return
+        if (url.isBlank() || url.startsWith("data:") || url.startsWith(START_ORIGIN)) return
+        webView.reload()
+    }
+
+    /** 화면이 꺼져도 재생이 이어지도록 전경 서비스를 띄웁니다. */
+    private fun startBackgroundPlayService() {
+        if (!backgroundPlayOn || !isYouTubePage()) return
+        try {
+            MediaPlayService.start(this)
+        } catch (t: Throwable) {
+        }
+    }
+
+    private fun stopBackgroundPlayService() {
+        try {
+            MediaPlayService.stop(this)
+        } catch (t: Throwable) {
+        }
     }
 
     // ---------------------------------------------------------------- video detection / download

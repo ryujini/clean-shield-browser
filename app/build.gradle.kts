@@ -11,8 +11,8 @@ android {
         applicationId = "com.ryujini.cleanshieldbrowser"
         minSdk = 29
         targetSdk = 34
-        versionCode = 4
-        versionName = "1.3.0"
+        versionCode = 5
+        versionName = "1.4.0"
 
         // Phones only: drop the x86 emulator copies of the ML Kit native libraries.
         ndk {
@@ -52,6 +52,9 @@ android {
 
 dependencies {
     implementation("androidx.core:core-ktx:1.13.1")
+
+    // WebView 트래픽을 로컬 프록시(SNI 우회)로 보내기 위한 ProxyController.
+    implementation("androidx.webkit:webkit:1.12.1")
 
     // Direct (mp4/webm) downloads with Referer/Cookie headers, and HLS playlist + segment fetching.
     implementation("com.squareup.okhttp3:okhttp:4.12.0")

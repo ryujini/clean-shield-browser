@@ -311,13 +311,28 @@ object Scripts {
 """.trimIndent()
 
     /**
-     * YouTube (v1.3.0): hide the ad slots, skip video ads automatically, and keep the player
-     * running when the screen goes away.
+     * YouTube (v1.3.0 → v1.4.0): hide the ad slots, skip video ads automatically, and keep the
+     * player running when the screen goes away.
      *
      * The request side lives in [AdBlocker.isYouTubeAd]; this script only handles what the
      * player draws and does on the page. Neither touches /youtubei/v1/player or
      * googlevideo.com, so the video itself still loads and plays.
+     *
+     * 배경 재생은 두 겹으로 지킵니다. (1) 유튜브에 페이지가 "보이는 중"이라고 알려 주는
+     * 속성(hidden/visibilityState)과, 그것을 바꾸는 이벤트(visibilitychange/blur/pagehide)를
+     * 막고, (2) 그래도 플레이어가 스스로 멈추면 진짜로 숨겨진 동안에만 다시 재생합니다.
+     * 사용자가 직접 멈춘 것은 8초 동안 건드리지 않습니다.
      */
+    fun youtube(backgroundPlay: Boolean = true): String =
+        YOUTUBE.replace("__CS_BG_DEFAULT__", if (backgroundPlay) "true" else "false")
+
+    /** 배경 재생 스위치를 페이지 이동 없이 바로 켜고 끕니다. */
+    fun bgToggle(on: Boolean): String {
+        val value = if (on) "true" else "false"
+        return "try{if(window.__csBg){window.__csBg.on=" + value +
+            "; if(!" + value + "){window.__csBg.since=0; window.__csBg.userPause=0;}}}catch(e){}"
+    }
+
     val YOUTUBE = """
 (function(){
   try{
@@ -430,26 +445,91 @@ object Scripts {
       }catch(e){}
     }
 
-    // --- background play: the player only pauses itself when the page looks hidden ---
+    // --- background play (v1.4.0) --------------------------------------------
+    // 유튜브는 document.hidden / visibilityState 를 보고 스스로 멈춥니다. 그것을 "보이는 중"
+    // 으로 고정하고, 화면이 꺼질 때 오는 이벤트도 유튜브에는 전달하지 않습니다.
+    var bg = {on: __CS_BG_DEFAULT__, since: 0, userPause: 0};
+    window.__csBg = bg;
+
+    var realHiddenDesc = null;
+    try{ realHiddenDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden'); }catch(e){}
+    if(!realHiddenDesc){ try{ realHiddenDesc = Object.getOwnPropertyDescriptor(document, 'hidden'); }catch(e){} }
+    function realHidden(){
+      try{ if(realHiddenDesc && realHiddenDesc.get) return !!realHiddenDesc.get.call(document); }catch(e){}
+      return false;
+    }
+
+    function lock(name){
+      var get = function(){
+        var isFlag = (name === 'hidden' || name === 'webkitHidden');
+        if(bg.on) return isFlag ? false : 'visible';
+        var real = realHidden();
+        return isFlag ? real : (real ? 'hidden' : 'visible');
+      };
+      try{ Object.defineProperty(document, name, {configurable: true, get: get}); }catch(e){}
+      try{ Object.defineProperty(Document.prototype, name, {configurable: true, get: get}); }catch(e){}
+    }
+    lock('hidden');
+    lock('visibilityState');
+    lock('webkitHidden');
+    lock('webkitVisibilityState');
+
+    // 진짜 숨김 여부는 우리끼리 기억합니다(유튜브에는 안 알립니다).
     try{
-      Object.defineProperty(document, 'hidden', {configurable: true, get: function(){ return false; }});
-      Object.defineProperty(document, 'visibilityState', {configurable: true, get: function(){ return 'visible'; }});
-      Object.defineProperty(document, 'webkitHidden', {configurable: true, get: function(){ return false; }});
-      Object.defineProperty(document, 'webkitVisibilityState', {configurable: true, get: function(){ return 'visible'; }});
+      document.addEventListener('visibilitychange', function(){
+        try{ bg.since = realHidden() ? Date.now() : 0; }catch(e){ bg.since = 0; }
+      }, true);
     }catch(e){}
+
+    function muteEvent(type){
+      var handler = function(e){
+        if(!bg.on) return;
+        try{ e.stopImmediatePropagation(); }catch(t){}
+      };
+      try{ document.addEventListener(type, handler, true); }catch(e){}
+      try{ window.addEventListener(type, handler, true); }catch(e){}
+    }
+    muteEvent('visibilitychange');
+    muteEvent('webkitvisibilitychange');
+    muteEvent('pagehide');
+    muteEvent('freeze');
+    muteEvent('blur');
+
+    // 사용자가 직접 누른 멈춤은 건드리지 않도록 따로 적어 둡니다.
     try{
-      document.addEventListener('visibilitychange', function(e){
-        try{ e.stopImmediatePropagation(); }catch(t){}
-      }, true);
-      window.addEventListener('blur', function(e){
-        try{ e.stopImmediatePropagation(); }catch(t){}
+      document.addEventListener('pause', function(e){
+        try{
+          var v = e.target;
+          if(!v || v.tagName !== 'VIDEO') return;
+          var active = false;
+          try{ active = !!(navigator.userActivation && navigator.userActivation.isActive); }catch(t){}
+          if(active) bg.userPause = Date.now();
+        }catch(t){}
       }, true);
     }catch(e){}
+
+    // 화면이 꺼져 유튜브가 스스로 멈췄을 때만 조용히 다시 재생합니다.
+    function keepPlaying(){
+      try{
+        if(!bg.on || !bg.since) return;
+        if(Date.now() - bg.userPause < 8000) return;
+        if(adShowing()) return;
+        var v = q('video');
+        if(!v) return;
+        if(!v.paused || v.ended) return;
+        if(!isFinite(v.duration) || v.duration <= 0) return;
+        if(v.readyState < 2) return;
+        if(bg.since > 0 && Date.now() - bg.since < 600) return;
+        var p = v.play();
+        if(p && p.catch) p.catch(function(){});
+      }catch(e){}
+    }
 
     boot();
     tick();
     setInterval(function(){ try{ boot(); }catch(e){} }, 1000);
     setInterval(function(){ try{ tick(); }catch(e){} }, 350);
+    setInterval(function(){ try{ keepPlaying(); }catch(e){} }, 1000);
   }catch(e){}
 })();
 """.trimIndent()
