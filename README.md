@@ -2,7 +2,24 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v2.1.1 새 소식 (동영상 화면을 v2.0.0 스타일로 되돌림)
+
+v2.1.0 에서 넷플릭스 스타일로 바꿨던 전체 화면·재생 창이 기기에서 어색해, **`FullscreenHolder`(MainActivity)와 `VideoPlayerDialog` 를 v2.0.0 모습으로 되돌렸습니다.**
+
+- **↩️ 되돌린 것**
+  - 전체 화면: 구석의 `⛶ 꽉찬화면` 단추 하나 — **1배 → 꽉찬화면 → 5배** 순서로 돕니다. 밝기·소리는 화면 가운데 짧은 안내(`☀️ 밝기 65%` / `🔊 볼륨 50%`).
+  - 앱 안 재생 창: 아래 한 줄 `⏸ · 시간 · 막대 · 전체 길이`, 화면을 한 번 누르면 재생/멈춤.
+  - 새로 넣었던 `HudGauge.kt`(세로 막대 게이지), `🔒 잠금`, `⚡ 배속`, `⛶ 원본/꽉찬화면`·`↺ 10 / 10 ↻` 단추, `VIDEO_COVER`(페이지 `<video>` 에 `object-fit: cover` 를 거는 꽉찬화면)를 뺐습니다.
+- **✅ 그대로 남긴 것**
+  - `.ts .m2ts .avi .flv .wmv .mpg .mpeg .ogv` 와 `video/*` 파일을 앱 안 재생 창에서 열기 (`VideoPlayerDialog.isVideoFile`, `DownloadsSheet.openPublic`/`openLocked`)
+  - 두 손가락 **5배** 확대 (전체 화면·재생 창)
+  - 링크를 0.5초 꾹 누르면 미리보기 카드, **3초 계속 누르면 이동**, 손을 떼면 곧바로 닫힘 + 뒤 화면 블러 (`Scripts.PEEK`, `MainActivity.showPeek`/`setPeekBlur`)
+  - 🧚 **지니 AI(구글 Gemini)** — 키는 CI secret `GEMINI_API_KEY` 에서 `BuildConfig.GEMINI_API_KEY` 로 심고, 없으면 무료 Pollinations 로 답합니다. (`AiChatDialog`)
+  - 고정 서명 키(`9d42d778…`), `REQUEST_INSTALL_PACKAGES` 없음
+
 ## v2.1.0 새 기능 (4가지)
+
+> ⚠️ 아래 네 번째(넷플릭스 스타일 전체 화면·재생 창)는 **v2.1.1 에서 v2.0.0 모습으로 되돌렸습니다.** 앞의 세 가지(모든 영상 형식·꾹 눌러 미리보기·미리보기 블러)는 그대로입니다.
 
 - **🎞 모든 영상 형식을 앱 안에서 재생** — 다운로드 목록에서 `.mp4 .mkv .webm .mov .m4v .3gp` 뿐 아니라 **`.ts .m2ts .avi .flv .wmv .mpg .mpeg .ogv`** 도 누르면 지니브라우저 재생 창에서 열립니다. 확장자를 몰라도 파일이 `video/*` 로 잡히면 재생합니다. (`VideoPlayerDialog.isVideoFile`, `DownloadsSheet.openPublic`/`openLocked`)
 - **👀 꾹 눌러 미리보기: 손가락만으로** — 웹페이지에서 링크를 누르고 있으면 **0.5초에 화면 84%×62% 둥근 카드**가 뜨고 맨 위 가는 막대가 3초 동안 차오릅니다. **3.0초까지 계속 누르고 있으면 그 주소로 이동**, **손을 떼거나(touchend/touchcancel) 20px 넘게 움직이면 곧바로 닫힙니다**. 이동·새 탭·닫기 단추는 없앴습니다. 카드는 손가락을 가로채지 않도록(`dispatchTouchEvent → false`) WebView 가 계속 같은 손가락을 받습니다. (`Scripts.PEEK`, `MainActivity.showPeek`/`hidePeek`)
