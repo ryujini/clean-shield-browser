@@ -1,19 +1,26 @@
 package com.ryujini.cleanshieldbrowser
 
 import android.app.Activity
-import android.app.Dialog
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.graphics.Color
-import android.graphics.drawable.ColorDrawable
+import android.graphics.SurfaceTexture
 import android.graphics.Typeface
+import android.media.AudioAttributes
 import android.media.AudioManager
+import android.media.MediaPlayer
+import android.media.PlaybackParams
 import android.net.Uri
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
+import android.util.Rational
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.ScaleGestureDetector
+import android.view.Surface
+import android.view.TextureView
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -22,7 +29,8 @@ import android.widget.LinearLayout
 import android.widget.SeekBar
 import android.widget.TextView
 import android.widget.Toast
-import android.widget.VideoView
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import java.util.Locale
 
 /**
@@ -34,12 +42,26 @@ import java.util.Locale
  * 누르면(잠근 파일은 4자리 비밀번호를 넣은 바로 그 자리에서) 앱 안 재생 창이 열립니다.
  * 파일이 `video/` 로 시작하는 MIME 으로 잡혔다면 확장자를 몰라도 이 창에서 엽니다.
  *
+ * v2.1.3 (요청 2·5·6):
+ * - **화면이 까맣게만 나오던 문제 수정.** VideoView(SurfaceView) 는 자기 표면에
+ *   `setBackgroundColor(BLACK)` 이 걸리면 영상 위에 검은색이 덮여 소리만 났습니다.
+ *   이제 **TextureView + MediaPlayer** 로 그립니다. 검은 배경은 뒤쪽 컨테이너에만 있고,
+ *   영상은 그 위에 그려집니다.
+ * - **홈으로 나가면 작은 창(PiP)** — 재생 중에 홈/다른 앱으로 가면 자동으로
+ *   `enterPictureInPictureMode` 로 넘어가 계속 볼 수 있습니다.
+ * - **오프닝 건너뛰기(+40초)** — 재생 초반 3분 안에 화면 오른쪽 아래에 넷플릭스 스타일
+ *   단추가 떴다가, 누르면 40초 앞으로 가고 바로 사라집니다(15초 뒤 자동으로 사라짐).
+ * - ⏪10 · 10⏩ · 배속(0.75x~2x) 단추를 더했습니다.
+ *
  * - ▶ ⏸ · 남은 시간 · 끌어서 이동하는 막대
  * - 화면 왼쪽을 위아래로 끌면 밝기, 오른쪽을 끌면 소리 (가운데에 잠깐 안내)
  * - 두 손가락으로 확대·축소 (1~8배), 꽉찬화면보다 더 확대하면 한 손가락으로 끌어 이동
  * - 구석의 `⛶ 꽉찬화면` 단추(1배 → 꽉찬화면 → 8배, 2초 뒤에 저절로 사라짐) — 전체 화면 영상과 같습니다
  * - 화면을 톡 누르면 재생/멈춤
  * - 오른쪽 위 ✕ 로 닫으면 원래 밝기로 돌아가고 재생이 멈춥니다.
+ *
+ * v2.1.3 부터는 Dialog 가 아니라 **지금 화면(Activity) 위에 얹는 전체 화면 뷰** 입니다.
+ * 그래야 PiP(작은 창)로 나갈 때 영상이 그대로 보입니다.
  */
 class VideoPlayerDialog(
     private val activity: Activity,
@@ -47,8 +69,36 @@ class VideoPlayerDialog(
     private val uri: Uri
 ) {
 
-    private var dialog: Dialog? = null
-    private var video: VideoView? = null
+    companion object {
+        /** 지금 떠 있는 재생 창. PiP 전환·앱 종료 때 씁니다. */
+        @Volatile
+        var active: VideoPlayerDialog? = null
+            private set
+
+        /** 오프닝 건너뛰기 단추를 띄우는 구간 (0~3분). */
+        private const val SKIP_WINDOW_MS = 180_000
+
+        /** 누르지 않아도 사라지는 시간. */
+        private const val SKIP_VISIBLE_MS = 15_000L
+
+        /** 오프닝 건너뛰기가 앞으로 보내는 시간 (+40초). */
+        private const val SKIP_STEP_MS = 40_000
+
+        private val SPEEDS = floatArrayOf(0.75f, 1f, 1.25f, 1.5f, 2f)
+
+        /** 다운로드 목록에서 앱 안 재생 창으로 열 영상 파일인지 (요청 6). */
+        fun isVideoFile(name: String): Boolean {
+            val ext = name.substringAfterLast('.', "").lowercase()
+            return ext in setOf(
+                "mp4", "mkv", "webm", "mov", "m4v", "3gp",
+                "ts", "m2ts", "avi", "flv", "wmv", "mpg", "mpeg", "ogv"
+            )
+        }
+    }
+
+    private var overlay: FrameLayout? = null
+    private var texture: TextureView? = null
+    private var player: MediaPlayer? = null
     private var seek: SeekBar? = null
     private var playBtn: TextView? = null
     private var timeLabel: TextView? = null
@@ -57,12 +107,23 @@ class VideoPlayerDialog(
     private var controls: View? = null
     private var topBar: View? = null
     private var pill: TextView? = null
+    private var skipBtn: TextView? = null
+    private var speedBtn: TextView? = null
     private var playerBox: PlayerBox? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private var savedBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
     private var prepared = false
     private var zoom = 1f
+    private var inPip = false
+
+    /** v2.1.3: 오프닝 건너뛰기 단추를 이미 썼는지(한 번만 뜨게). */
+    private var skipUsed = false
+    private var skipShownAt = 0L
+
+    /** 재생 속도 (v2.1.3). */
+    private var speed = 1f
+    private var speedIndex = 1
 
     // v2.1.2: 확대한 영상을 끌어 옮길 때의 위치와, 꽉찬화면 배율·단추 차례.
     private var transX = 0f
@@ -73,21 +134,47 @@ class VideoPlayerDialog(
     /** 영상의 가로/세로 비율. 꽉찬화면 배율을 실제 영상 비율로 계산할 때 씁니다. */
     private var videoAspect = 16f / 9f
 
+    // ---------------------------------------------------------------- 열기
+
     fun show() {
-        if (dialog != null) return
+        if (overlay != null) return
+        val host = activity.findViewById<ViewGroup>(android.R.id.content)
+        if (host == null) {
+            toast("영상을 열지 못했어요")
+            return
+        }
 
         val root = PlayerBox(activity).apply {
             setBackgroundColor(Color.BLACK)
-        }
-        playerBox = root
-
-        video = VideoView(activity).apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(Color.BLACK)
         }
-        root.addView(video)
+        playerBox = root
+
+        // 영상은 TextureView 에 그립니다 (SurfaceView 와 달리 검은 배경이 덮이지 않습니다).
+        texture = TextureView(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT, Gravity.CENTER
+            )
+            surfaceTextureListener = object : TextureView.SurfaceTextureListener {
+                override fun onSurfaceTextureAvailable(st: SurfaceTexture, width: Int, height: Int) {
+                    prepareIfPossible()
+                }
+
+                override fun onSurfaceTextureSizeChanged(st: SurfaceTexture, width: Int, height: Int) {
+                    applyFit()
+                }
+
+                override fun onSurfaceTextureDestroyed(st: SurfaceTexture): Boolean {
+                    releasePlayer()
+                    return true
+                }
+
+                override fun onSurfaceTextureUpdated(st: SurfaceTexture) {}
+            }
+        }
+        root.addView(texture)
 
         // 위쪽: 제목 + ✕
         val top = LinearLayout(activity).apply {
@@ -121,12 +208,12 @@ class VideoPlayerDialog(
         root.addView(top)
         topBar = top
 
-        // 아래쪽: ⏸ · 시간 · 막대 · 전체 길이
+        // 아래쪽: ⏸ · ⏪10 · 시간 · 막대 · 전체 길이 · 10⏩ · 배속
         val bar = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(0x66000000)
-            setPadding(dp(8), dp(6), dp(12), dp(6))
+            setPadding(dp(6), dp(6), dp(8), dp(6))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM
@@ -137,11 +224,12 @@ class VideoPlayerDialog(
             textSize = 16f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(6), dp(10), dp(6))
+            setPadding(dp(8), dp(6), dp(8), dp(6))
             isClickable = true
             setOnClickListener { togglePlay() }
         }
         bar.addView(playBtn)
+        bar.addView(barButton("⏪10") { seekBy(-10_000) })
         timeLabel = TextView(activity).apply {
             text = "00:00"
             textSize = 11f
@@ -163,7 +251,7 @@ class VideoPlayerDialog(
 
                 override fun onStopTrackingTouch(bar: SeekBar?) {
                     try {
-                        video?.seekTo(bar?.progress ?: 0)
+                        player?.seekTo(bar?.progress ?: 0)
                     } catch (t: Throwable) {
                     }
                 }
@@ -174,9 +262,12 @@ class VideoPlayerDialog(
             text = "00:00"
             textSize = 11f
             setTextColor(0xFFB9C2CE.toInt())
-            setPadding(dp(6), 0, 0, 0)
+            setPadding(dp(6), 0, dp(2), 0)
         }
         bar.addView(durationLabel)
+        bar.addView(barButton("10⏩") { seekBy(10_000) })
+        speedBtn = barButton("1x") { cycleSpeed() }
+        bar.addView(speedBtn)
         root.addView(bar)
         controls = bar
 
@@ -204,6 +295,31 @@ class VideoPlayerDialog(
         }
         root.addView(pillView)
         pill = pillView
+
+        // v2.1.3 (요청 6): 넷플릭스 스타일 `오프닝 건너뛰기`. 누르면 +40초.
+        val skip = TextView(activity).apply {
+            text = "오프닝 건너뛰기"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            background = Skin.rounded(0xCC1B1B1B.toInt(), 8, activity)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            visibility = View.GONE
+            alpha = 0f
+            isClickable = true
+            setOnClickListener { skipOpening() }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                rightMargin = dp(14)
+                bottomMargin = dp(96)
+            }
+        }
+        root.addView(skip)
+        skipBtn = skip
 
         hud = TextView(activity).apply {
             textSize = 13f
@@ -250,45 +366,64 @@ class VideoPlayerDialog(
             if (side == 1) hideControlsBriefly() else hideControlsBriefly()
         }
 
-        val d = Dialog(activity)
-        d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-        d.setContentView(root)
-        d.window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
-        d.window?.setLayout(
-            ViewGroup.LayoutParams.MATCH_PARENT,
-            ViewGroup.LayoutParams.MATCH_PARENT
-        )
-        // 상태바·내비게이션 바를 숨겨 영상 화면을 넓게 씁니다 (닫으면 되돌아갑니다).
-        d.window?.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
-        d.setOnDismissListener {
-            stop()
-            restoreBrightness()
-            handler.removeCallbacks(ticker)
-            handler.removeCallbacks(hideHud)
-            handler.removeCallbacks(pillHide)
-        }
-        d.show()
-        dialog = d
+        Skin.skin(root)
+        host.addView(root)
+        overlay = root
+        active = this
 
         try {
             savedBrightness = activity.window.attributes.screenBrightness
         } catch (t: Throwable) {
         }
+        enterFullscreenWindow()
 
+        startBrightness = currentBrightness()
+        startVolume = currentVolume()
+        hideControlsBriefly()
+        handler.postDelayed({ showPill() }, 200)
+
+        // 창이 화면에 붙은 뒤에 SurfaceTexture 가 준비되므로, 여기서도 한 번 시도합니다.
+        handler.post { prepareIfPossible() }
         try {
-            video?.setVideoURI(uri)
-            video?.setOnPreparedListener { player ->
+            handler.postDelayed({ prepareIfPossible() }, 300)
+        } catch (t: Throwable) {
+        }
+    }
+
+    // ---------------------------------------------------------------- 재생기
+
+    /**
+     * SurfaceTexture 가 준비되면 MediaPlayer 를 만들고 영상을 올립니다 (v2.1.3).
+     * TextureView 는 준비 시점이 조금 늦을 수 있어 여러 번 불러도 한 번만 만듭니다.
+     */
+    private fun prepareIfPossible() {
+        if (player != null || overlay == null) return
+        val surfaceTexture = try {
+            texture?.surfaceTexture
+        } catch (t: Throwable) {
+            null
+        } ?: return
+        try {
+            val mp = MediaPlayer()
+            mp.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_MEDIA)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                    .build()
+            )
+            mp.setSurface(Surface(surfaceTexture))
+            mp.setDataSource(activity, uri)
+            mp.setOnPreparedListener { prepared0 ->
                 prepared = true
-                player.isLooping = false
-                // v2.1.2: 꽉찬화면 배율을 실제 영상 비율로 계산하려고 비율을 기억해 둡니다.
                 try {
-                    if (player.videoWidth > 0 && player.videoHeight > 0) {
-                        videoAspect = player.videoWidth.toFloat() / player.videoHeight.toFloat()
+                    if (prepared0.videoWidth > 0 && prepared0.videoHeight > 0) {
+                        videoAspect = prepared0.videoWidth.toFloat() / prepared0.videoHeight.toFloat()
                     }
                 } catch (t: Throwable) {
                 }
+                applyFit()
                 val total = try {
-                    player.duration
+                    prepared0.duration
                 } catch (t: Throwable) {
                     0
                 }
@@ -296,30 +431,51 @@ class VideoPlayerDialog(
                     seek?.max = total
                     durationLabel?.text = clock(total.toLong())
                 }
-                video?.start()
+                try {
+                    prepared0.start()
+                } catch (t: Throwable) {
+                }
                 updatePlayButton()
                 ticker.run()
             }
-            video?.setOnCompletionListener {
+            mp.setOnVideoSizeChangedListener { _, width, height ->
+                if (width > 0 && height > 0) {
+                    videoAspect = width.toFloat() / height.toFloat()
+                    applyFit()
+                }
+            }
+            mp.setOnCompletionListener {
                 updatePlayButton()
             }
-            video?.setOnErrorListener { _, _, _ ->
+            mp.setOnErrorListener { _, _, _ ->
                 toast("이 영상은 앱 안에서 재생하지 못했어요. 다른 플레이어로 열어 볼게요")
                 dismiss()
                 true
             }
+            player = mp
+            mp.prepareAsync()
         } catch (t: Throwable) {
             toast("영상을 열지 못했어요")
+            dismiss()
         }
+    }
 
-        Skin.skin(root)
-        // 기본 밝기는 지금 것을 그대로 쓰고, 제스처로만 바꿉니다.
-        startBrightness = currentBrightness()
-        startVolume = currentVolume()
-        // 잠깐 뒤 조작 막대를 숨겨 화면을 가리지 않게 합니다 (화면을 누르면 다시 나옵니다).
-        hideControlsBriefly()
-        // v2.1.2: 배율 단추도 잠깐 보여 주고 2초 뒤에 숨깁니다.
-        handler.postDelayed({ showPill() }, 200)
+    private fun releasePlayer() {
+        val mp = player
+        player = null
+        prepared = false
+        try {
+            mp?.setOnPreparedListener(null)
+        } catch (t: Throwable) {
+        }
+        try {
+            mp?.stop()
+        } catch (t: Throwable) {
+        }
+        try {
+            mp?.release()
+        } catch (t: Throwable) {
+        }
     }
 
     private var startBrightness = 0.5f
@@ -328,10 +484,18 @@ class VideoPlayerDialog(
     private val ticker = object : Runnable {
         override fun run() {
             try {
-                val v = video ?: return
-                if (v.isPlaying || prepared) {
-                    val position = v.currentPosition
-                    val total = v.duration
+                val v = player ?: return
+                if (prepared) {
+                    val position = try {
+                        v.currentPosition
+                    } catch (t: Throwable) {
+                        0
+                    }
+                    val total = try {
+                        v.duration
+                    } catch (t: Throwable) {
+                        0
+                    }
                     if (total > 0) {
                         seek?.max = total
                         seek?.progress = position
@@ -339,6 +503,7 @@ class VideoPlayerDialog(
                     }
                     timeLabel?.text = clock(position.toLong())
                     updatePlayButton()
+                    updateSkipHint(position)
                 }
             } catch (t: Throwable) {
             } finally {
@@ -348,7 +513,7 @@ class VideoPlayerDialog(
     }
 
     private fun togglePlay() {
-        val v = video ?: return
+        val v = player ?: return
         try {
             if (v.isPlaying) v.pause() else v.start()
         } catch (t: Throwable) {
@@ -361,12 +526,215 @@ class VideoPlayerDialog(
     }
 
     private fun updatePlayButton() {
-        val playing = try {
-            video?.isPlaying == true
+        val playing = isPlaying()
+        playBtn?.text = if (playing) "⏸" else "▶"
+    }
+
+    /** 지금 영상이 재생 중인지 (PiP 로 나갈지 판단할 때 씁니다). */
+    fun isPlaying(): Boolean {
+        return try {
+            player?.isPlaying == true
         } catch (t: Throwable) {
             false
         }
-        playBtn?.text = if (playing) "⏸" else "▶"
+    }
+
+    /** 앞뒤로 [deltaMs] 만큼 이동합니다 (±10초). */
+    private fun seekBy(deltaMs: Int) {
+        val v = player ?: return
+        try {
+            val total = if (prepared) v.duration else 0
+            var target = v.currentPosition + deltaMs
+            if (target < 0) target = 0
+            if (total > 0 && target > total - 500) target = maxOf(0, total - 500)
+            v.seekTo(target)
+            timeLabel?.text = clock(target.toLong())
+        } catch (t: Throwable) {
+        }
+        showPill()
+    }
+
+    /** 0.75x → 1x → 1.25x → 1.5x → 2x → 0.75x (v2.1.3). */
+    private fun cycleSpeed() {
+        speedIndex = (speedIndex + 1) % SPEEDS.size
+        speed = SPEEDS[speedIndex]
+        speedBtn?.text = if (speed == 1f) "1x" else String.format(Locale.KOREA, "%sx", trim(speed))
+        applySpeed()
+        showHud("⏩ 배속 " + trim(speed) + "배")
+    }
+
+    private fun trim(value: Float): String {
+        return if (value == Math.round(value).toFloat()) {
+            Math.round(value).toString()
+        } else {
+            String.format(Locale.KOREA, "%.2f", value).trimEnd('0').trimEnd('.')
+        }
+    }
+
+    /** 배속을 MediaPlayer 에 적용합니다. 멈춰 있던 영상이 저절로 재생되지 않게 되돌립니다. */
+    private fun applySpeed() {
+        val v = player ?: return
+        if (!prepared) return
+        val wasPlaying = isPlaying()
+        try {
+            val params = PlaybackParams()
+            params.speed = speed
+            params.pitch = 1f
+            v.playbackParams = params
+        } catch (t: Throwable) {
+        }
+        if (!wasPlaying) {
+            try {
+                v.pause()
+            } catch (t: Throwable) {
+            }
+        }
+        updatePlayButton()
+    }
+
+    // ---------------------------------------------------------------- 오프닝 건너뛰기
+
+    /**
+     * 재생 초반(0~3분)에 `오프닝 건너뛰기` 단추를 띄웁니다 (v2.1.3, 요청 6).
+     * 한 번 쓴 뒤에는 다시 뜨지 않고, 누르지 않아도 15초 뒤 스르르 사라집니다.
+     */
+    private fun updateSkipHint(position: Int) {
+        val button = skipBtn ?: return
+        if (skipUsed || inPip) {
+            if (button.visibility == View.VISIBLE) hideSkip()
+            return
+        }
+        if (position > SKIP_WINDOW_MS) {
+            if (button.visibility == View.VISIBLE) hideSkip(true)
+            return
+        }
+        if (!isPlaying()) {
+            if (button.visibility == View.VISIBLE) hideSkip()
+            return
+        }
+        if (button.visibility == View.VISIBLE) {
+            // 이미 떠 있으면 자동으로 사라지는 시각만 지킵니다.
+            if (skipShownAt > 0 && System.currentTimeMillis() - skipShownAt > SKIP_VISIBLE_MS) {
+                hideSkip(true)
+            }
+            return
+        }
+        skipShownAt = System.currentTimeMillis()
+        button.animate().cancel()
+        button.visibility = View.VISIBLE
+        button.animate().alpha(1f).setDuration(180).start()
+        handler.removeCallbacks(skipHide)
+        handler.postDelayed(skipHide, SKIP_VISIBLE_MS)
+    }
+
+    private fun skipOpening() {
+        val v = player ?: return
+        skipUsed = true
+        try {
+            val total = if (prepared) v.duration else 0
+            var target = v.currentPosition + SKIP_STEP_MS
+            if (total > 0 && target > total - 500) target = maxOf(0, total - 500)
+            v.seekTo(target)
+            timeLabel?.text = clock(target.toLong())
+            seek?.progress = target
+        } catch (t: Throwable) {
+        }
+        hideSkip()
+        showHud("⏩ 오프닝을 건너뛰었어요 (+40초)")
+    }
+
+    private fun hideSkip(remember: Boolean = false) {
+        if (remember) skipUsed = true
+        val button = skipBtn ?: return
+        handler.removeCallbacks(skipHide)
+        try {
+            button.animate().cancel()
+            button.animate().alpha(0f).setDuration(160).withEndAction(Runnable {
+                try {
+                    if (button.alpha < 0.05f) button.visibility = View.GONE
+                } catch (t: Throwable) {
+                }
+            }).start()
+        } catch (t: Throwable) {
+            try {
+                button.visibility = View.GONE
+            } catch (t2: Throwable) {
+            }
+        }
+    }
+
+    private val skipHide = Runnable { hideSkip() }
+
+    // ---------------------------------------------------------------- 작은 창(PiP)
+
+    /** PiP 로 들어갈 때 쓸 화면 비율과 설정 (v2.1.3, 요청 5). */
+    fun pipParams(): PictureInPictureParams? {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
+        return try {
+            val aspect = if (videoAspect > 0.01f) videoAspect else 16f / 9f
+            // PiP 는 0.42 ~ 2.39 사이 비율만 받습니다.
+            val width = 16
+            var height = Math.round(width / aspect)
+            if (height < 7) height = 7
+            if (height > 38) height = 38
+            PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(width, height))
+                .build()
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** PiP 로 들어가면 조작 단추를 모두 숨기고, 돌아오면 다시 보여 줍니다. */
+    fun onPipMode(isInPip: Boolean) {
+        inPip = isInPip
+        val bar = if (isInPip) View.GONE else View.VISIBLE
+        try {
+            topBar?.visibility = bar
+            controls?.visibility = bar
+        } catch (t: Throwable) {
+        }
+        if (isInPip) {
+            try {
+                pill?.visibility = View.GONE
+                skipBtn?.visibility = View.GONE
+                hud?.visibility = View.GONE
+            } catch (t: Throwable) {
+            }
+        } else {
+            showPill()
+        }
+    }
+
+    // ---------------------------------------------------------------- 화면 맞춤·확대
+
+    /** 영상 비율을 지키며 화면 안에 맞춥니다(레터박스). 검은 배경은 뒤쪽 컨테이너가 칠합니다. */
+    private fun applyFit() {
+        val box = overlay ?: return
+        val tv = texture ?: return
+        val boxW = box.width.toFloat()
+        val boxH = box.height.toFloat()
+        if (boxW < dp(20).toFloat() || boxH < dp(20).toFloat()) return
+        val aspect = if (videoAspect > 0.01f) videoAspect else 16f / 9f
+        var width = boxW
+        var height = boxW / aspect
+        if (height > boxH) {
+            height = boxH
+            width = boxH * aspect
+        }
+        val w = Math.max(1, Math.round(width))
+        val h = Math.max(1, Math.round(height))
+        val lp = tv.layoutParams as? FrameLayout.LayoutParams ?: return
+        if (lp.width != w || lp.height != h) {
+            lp.width = w
+            lp.height = h
+            lp.gravity = Gravity.CENTER
+            tv.layoutParams = lp
+        }
+        applyZoom()
+        // 화면을 꽉 채우는 배율을 영상 비율로 다시 계산해 둡니다.
+        val fill = maxOf(boxW / w.toFloat(), boxH / h.toFloat())
+        fillScale = if (fill.isFinite() && fill > 1f) fill.coerceIn(1f, 8f) else 1.3f
     }
 
     private fun hideControlsBriefly() {
@@ -398,9 +766,9 @@ class VideoPlayerDialog(
     }
 
     private fun applyZoom() {
-        val target = video ?: return
-        val boxW = (playerBox?.width ?: target.width).toFloat()
-        val boxH = (playerBox?.height ?: target.height).toFloat()
+        val target = texture ?: return
+        val boxW = (overlay?.width ?: target.width).toFloat()
+        val boxH = (overlay?.height ?: target.height).toFloat()
         target.pivotX = target.width / 2f
         target.pivotY = target.height / 2f
         target.scaleX = zoom
@@ -447,8 +815,8 @@ class VideoPlayerDialog(
 
     /** 화면을 꽉 채우는 배율을 영상 비율과 화면 비율로 계산해 적용합니다. */
     private fun applyFillZoom() {
-        val boxW = (playerBox?.width ?: 0).toFloat()
-        val boxH = (playerBox?.height ?: 0).toFloat()
+        val boxW = (overlay?.width ?: 0).toFloat()
+        val boxH = (overlay?.height ?: 0).toFloat()
         if (boxW < dp(20).toFloat() || boxH < dp(20).toFloat()) {
             // 아직 크기를 재기 전이면 익숙한 정도로만 늘려 둡니다.
             setZoom(1.3f)
@@ -474,9 +842,10 @@ class VideoPlayerDialog(
         step = if (zoom > 1.02f) 1 else 0
     }
 
-    /** 이 자리가 ✕·재생 막대·배율 단추처럼 화면 위 부품 위인지 (v2.1.2). */
+    /** 이 자리가 ✕·재생 막대·배율·건너뛰기 단추처럼 화면 위 부품 위인지 (v2.1.2). */
     private fun onOverlay(x: Float, y: Float): Boolean {
-        return insideView(pill, x, y) || insideView(topBar, x, y) || insideView(controls, x, y)
+        return insideView(pill, x, y) || insideView(topBar, x, y) ||
+            insideView(controls, x, y) || insideView(skipBtn, x, y)
     }
 
     private fun insideView(view: View?, x: Float, y: Float): Boolean {
@@ -487,6 +856,7 @@ class VideoPlayerDialog(
     /** 배율 단추를 잠깐 보여 주고 2초 뒤에 스르르 숨깁니다. */
     private fun showPill() {
         val label = pill ?: return
+        if (inPip) return
         try {
             label.animate().cancel()
             label.alpha = 0.9f
@@ -499,6 +869,7 @@ class VideoPlayerDialog(
 
     private val pillHide = Runnable {
         val label = pill ?: return@Runnable
+        if (inPip) return@Runnable
         try {
             label.animate().cancel()
             label.animate().alpha(0f).setDuration(180).withEndAction(Runnable {
@@ -529,6 +900,8 @@ class VideoPlayerDialog(
         } catch (t: Throwable) {
         }
     }
+
+    // ---------------------------------------------------------------- 밝기·소리
 
     private fun currentBrightness(): Float {
         val value = activity.window.attributes.screenBrightness
@@ -582,23 +955,57 @@ class VideoPlayerDialog(
         }
     }
 
-    private fun stop() {
+    // ---------------------------------------------------------------- 창·정리
+
+    private fun enterFullscreenWindow() {
         try {
-            video?.stopPlayback()
+            activity.window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         } catch (t: Throwable) {
         }
         try {
-            video?.setOnPreparedListener(null)
+            val controller = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
         } catch (t: Throwable) {
         }
     }
 
-    private fun dismiss() {
+    private fun exitFullscreenWindow() {
         try {
-            dialog?.dismiss()
+            activity.window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         } catch (t: Throwable) {
         }
-        dialog = null
+        try {
+            val controller = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** MainActivity 가 화면을 닫을 때(앱 종료 등) 재생을 멈추고 뷰를 걷어 냅니다. */
+    fun close() {
+        dismiss()
+    }
+
+    fun dismiss() {
+        val root = overlay
+        overlay = null
+        if (active === this) active = null
+        prepared = false
+        releasePlayer()
+        handler.removeCallbacks(ticker)
+        handler.removeCallbacks(pillHide)
+        handler.removeCallbacks(hideHud)
+        handler.removeCallbacks(skipHide)
+        if (root != null) {
+            try {
+                (root.parent as? ViewGroup)?.removeView(root)
+            } catch (t: Throwable) {
+            }
+        }
+        restoreBrightness()
+        exitFullscreenWindow()
     }
 
     private fun clock(millis: Long): String {
@@ -621,6 +1028,18 @@ class VideoPlayerDialog(
     }
 
     private fun dp(value: Int): Int = Skin.dp(activity, value)
+
+    private fun barButton(label: String, action: () -> Unit): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setPadding(dp(6), dp(7), dp(6), dp(7))
+            isClickable = true
+            setOnClickListener { action() }
+        }
+    }
 
     /**
      * 영상 화면 자체. 한 손가락 위아래(왼쪽=밝기, 오른쪽=소리), 두 손가락 확대,
@@ -769,17 +1188,6 @@ class VideoPlayerDialog(
             } catch (t: Throwable) {
                 true
             }
-        }
-    }
-
-    companion object {
-        /** 다운로드 목록에서 앱 안 재생 창으로 열 영상 파일인지 (요청 6). */
-        fun isVideoFile(name: String): Boolean {
-            val ext = name.substringAfterLast('.', "").lowercase()
-            return ext in setOf(
-                "mp4", "mkv", "webm", "mov", "m4v", "3gp",
-                "ts", "m2ts", "avi", "flv", "wmv", "mpg", "mpeg", "ogv"
-            )
         }
     }
 }

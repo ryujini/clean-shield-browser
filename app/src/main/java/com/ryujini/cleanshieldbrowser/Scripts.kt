@@ -960,6 +960,30 @@ window.__csTtsExtract = function(){
         "for(var i=0;i<l.length;i++){var v=l[i];v.style.removeProperty('object-fit');" +
         "v.style.removeProperty('transform');}return 1;}catch(e){return 0;}})();"
 
+    // ------------------------------------------------------------------ v2.1.3
+
+    /**
+     * 전체 화면 영상의 상태 (v2.1.3, 요청 6).
+     * -> "P:재생초:가로:세로" (재생 중이면 P, 멈춤이면 p). 영상이 없으면 빈 문자열.
+     */
+    val FULLSCREEN_VIDEO_STATE = "(function(){try{var l=document.querySelectorAll('video');" +
+        "if(!l.length)return '';var v=null;for(var i=0;i<l.length;i++){" +
+        "if(!l[i].paused&&!l[i].ended){v=l[i];break;}}" +
+        "if(!v){for(var j=0;j<l.length;j++){if(l[j].currentTime>0){v=l[j];break;}}}" +
+        "if(!v)v=l[0];" +
+        "return (v.paused||v.ended?'p':'P')+':'+Math.floor(v.currentTime||0)+':'+" +
+        "(v.videoWidth||0)+':'+(v.videoHeight||0);}catch(e){return '';}})();"
+
+    /** 오프닝 건너뛰기: 지금 영상을 40초 앞으로 (v2.1.3, 요청 6). */
+    val SKIP_OPENING_40 = "(function(){try{var l=document.querySelectorAll('video');" +
+        "if(!l.length)return '';var v=null;for(var i=0;i<l.length;i++){" +
+        "if(!l[i].paused&&!l[i].ended){v=l[i];break;}}" +
+        "if(!v){for(var j=0;j<l.length;j++){if(l[j].currentTime>0){v=l[j];break;}}}" +
+        "if(!v)v=l[0];" +
+        "var end=(isFinite(v.duration)&&v.duration>0)?v.duration:(v.currentTime+40);" +
+        "v.currentTime=Math.max(0,Math.min(v.currentTime+40,end-0.5));" +
+        "return String(Math.floor(v.currentTime));}catch(e){return '';}})();"
+
     // ------------------------------------------------------------------ v2.0.0
 
     /**

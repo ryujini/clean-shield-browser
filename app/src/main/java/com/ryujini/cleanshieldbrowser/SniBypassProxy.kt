@@ -1,6 +1,8 @@
 package com.ryujini.cleanshieldbrowser
 
 import android.util.Log
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONObject
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
@@ -11,19 +13,29 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.net.URLEncoder
 import java.util.concurrent.ConcurrentHashMap
-import javax.net.ssl.HttpsURLConnection
+import java.util.concurrent.TimeUnit
 
 /**
- * SNI 우회용 로컬 프록시 (v1.4.0).
+ * SNI 우회용 로컬 프록시 (v1.4.0 → v2.1.3).
  *
  * 한국 통신사는 HTTPS 접속에서 TLS ClientHello 안의 SNI(사이트 이름)를 보고 사이트를
  * 막습니다. 그 검사 장비는 패킷 하나 안에서 이름을 찾기 때문에, 이름이 두 패킷에
- * 나뉘어 있으면 그냥 통과합니다. 이 프록시는 WebView 의 모든 연결을 127.0.0.1 에서
- * 받아, 첫 TLS 기록(ClientHello)만 SNI 한가운데에서 끊어 두 조각으로 보낸 뒤 나머지는
- * 그대로 중계합니다. 암호화는 손대지 않으므로 인증서·보안 검사는 브라우저가 그대로 합니다.
+ * 나뉘어 있으면 그냥 통과합니다.
  *
- * - 이름 풀이는 DoH(dns.google, cloudflare-dns.com)로 하고, 실패하면 InetAddress 로 넘어갑니다.
- *   (막히는 사이트는 통신사 DNS 에서도 지워져 있어서 일반 조회로는 IP 를 못 찾습니다.)
+ * v2.1.3: SKT 망·와이파이 공유기에서도 막히지 않도록 두 가지를 함께 합니다.
+ *  1) WebView(Chromium)의 ClientHello 는 TLS 1.3 + Post-Quantum(X25519MLKEM768) 때문에
+ *     1,700바이트가 넘기도 합니다. 한 번의 read() 로는 다 안 와서 SNI 가 반쯤만 담긴 채
+ *     잘리던 것을, **첫 TLS 레코드를 5바이트 헤더 + 본문 길이만큼 끝까지 읽도록** 고쳤습니다.
+ *  2) TCP 조각으로만 나누던 것을, **TLS 레코드 자체를 두 개의 유효한 Handshake 레코드**
+ *     (`0x16 0x03 0x01 <len> ...`)로 나눠 SNI 호스트명 한가운데를 가르는 방식
+ *     (ByeDPI·유니콘 계열)으로 강화했습니다. 두 레코드의 본문을 이어 붙이면 원래 ClientHello
+ *     한 개와 똑같으므로 서버는 정상으로 받아들입니다.
+ * 암호화는 손대지 않으므로 인증서·보안 검사는 브라우저가 그대로 합니다.
+ *
+ * - 이름 풀이는 DoH(dns.google, cloudflare-dns.com)로 하고, 도메인 DoH 가 실패하면
+ *   IP 로 직접 묻는 DoH(https://1.1.1.1/dns-query, https://8.8.8.8/resolve)를 거친 뒤
+ *   마지막에 InetAddress 로 넘어갑니다. (막히는 사이트는 통신사 DNS 에서도 지워져 있어서
+ *   일반 조회로는 IP 를 못 찾습니다.)
  * - CONNECT(HTTPS) 뿐 아니라 일반 http:// 요청도 그대로 중계합니다.
  */
 class SniBypassProxy {
@@ -36,12 +48,24 @@ class SniBypassProxy {
         private const val RELAY_BUFFER = 32 * 1024
         private const val SPLIT_PAUSE_MS = 16L
 
+        /** TLS 레코드 하나의 본문 최대 길이 (TLS 규격). 이보다 크면 나누지 않고 그대로 보냅니다. */
+        private const val MAX_TLS_RECORD = 16384
+
         private val IPV4 = Regex("^\\d{1,3}(\\.\\d{1,3}){3}$")
     }
 
     private data class DnsEntry(val ip: String, val until: Long)
 
     private val dnsCache = ConcurrentHashMap<String, DnsEntry>()
+
+    /** DoH 질의용. 프록시를 거치지 않고 앱에서 곧바로 나갑니다. */
+    private val dohClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
+            .retryOnConnectionFailure(true)
+            .build()
+    }
 
     @Volatile
     private var server: ServerSocket? = null
@@ -175,21 +199,21 @@ class SniBypassProxy {
 
         val toServer = upstream.getOutputStream()
 
-        // 첫 조각(보통 TLS ClientHello)만 받아서 SNI 가 한 패킷에 담기지 않게 나눠 보냅니다.
-        var first: ByteArray? = null
+        // 첫 TLS 레코드(보통 ClientHello)를 끝까지 받아, SNI 가 한 레코드·한 패킷에 담기지 않게 나눠 보냅니다.
+        var first: FirstRecord? = null
         try {
             client.soTimeout = 8000
-            first = readSome(fromClient)
+            first = readFirstRecord(fromClient)
         } catch (t: Throwable) {
             Log.d(TAG, "first read: " + t.message)
         }
-        if (first == null || first.isEmpty()) {
+        if (first == null || first.data.isEmpty()) {
             closeQuietly(upstream)
             closeQuietly(client)
             return
         }
         try {
-            sendSplit(toServer, first)
+            sendSplit(toServer, first.data, first.complete)
         } catch (t: Throwable) {
             closeQuietly(upstream)
             closeQuietly(client)
@@ -347,24 +371,117 @@ class SniBypassProxy {
 
     // ---------------------------------------------------------------- ClientHello split
 
-    private fun sendSplit(out: OutputStream, data: ByteArray) {
-        val cut = splitPoint(data)
-        if (cut <= 0 || cut >= data.size) {
-            out.write(data)
-            out.flush()
-            return
+    /** 첫 레코드와, 그 레코드를 끝까지 다 읽었는지(잘리지 않았는지). */
+    private class FirstRecord(val data: ByteArray, val complete: Boolean)
+
+    /**
+     * 연결 직후의 첫 TLS 레코드를 **끝까지** 읽습니다 (v2.1.3).
+     *
+     * Chromium 의 ClientHello 는 양자내성 키교환(X25519MLKEM768)이 들어가면 1,700바이트를
+     * 넘습니다. read() 한 번은 그보다 적게 돌아오는 경우가 많아, 5바이트 헤더를 먼저 받고
+     * 헤더가 알려 준 본문 길이만큼 반복해서 읽어 모읍니다.
+     */
+    private fun readFirstRecord(input: InputStream): FirstRecord? {
+        val header = ByteArray(5)
+        var got = 0
+        while (got < 5) {
+            val read = try {
+                input.read(header, got, 5 - got)
+            } catch (t: Throwable) {
+                -1
+            }
+            if (read < 0) {
+                return if (got > 0) FirstRecord(header.copyOf(got), false) else null
+            }
+            got += read
         }
-        // 첫 바이트를 따로, 그다음 SNI 한가운데까지, 마지막으로 나머지.
-        out.write(data, 0, 1)
-        out.flush()
-        pause()
-        if (cut > 1) {
-            out.write(data, 1, cut - 1)
+        // TLS Handshake 레코드(0x16)가 아니면 헤더만 그대로 넘깁니다(예: 평문).
+        if ((header[0].toInt() and 0xFF) != 0x16) return FirstRecord(header, true)
+        val length = u16(header, 3)
+        if (length <= 0 || length > MAX_TLS_RECORD) return FirstRecord(header, true)
+        val body = ByteArray(length)
+        var offset = 0
+        while (offset < length) {
+            val read = try {
+                input.read(body, offset, length - offset)
+            } catch (t: Throwable) {
+                -1
+            }
+            if (read <= 0) break
+            offset += read
+        }
+        if (offset < length) {
+            // 끝까지 못 받았으면 자른 채로 나누지 않습니다(레코드 경계가 어긋나기 때문).
+            return FirstRecord(header + body.copyOf(offset), false)
+        }
+        return FirstRecord(header + body, true)
+    }
+
+    /**
+     * 첫 레코드를 보냅니다 (v2.1.3).
+     *
+     * 완전히 읽은 TLS Handshake 레코드라면 SNI 한가운데를 기준으로 **두 개의 유효한
+     * Handshake 레코드**로 다시 포장해 보냅니다. 첫 레코드는 1바이트 + 나머지로 한 번 더
+     * TCP 조각을 나눠, 패킷 하나에 SNI 가 담기는 경우를 없앱니다.
+     */
+    private fun sendSplit(out: OutputStream, data: ByteArray, complete: Boolean) {
+        val records = if (complete) splitTlsRecords(data) else null
+        if (records == null || records.size < 2) {
+            // 나눌 수 없으면 예전처럼 첫 바이트만 떼어 보냅니다.
+            out.write(data, 0, 1)
             out.flush()
             pause()
+            if (data.size > 1) {
+                out.write(data, 1, data.size - 1)
+                out.flush()
+            }
+            return
         }
-        out.write(data, cut, data.size - cut)
-        out.flush()
+        // 두 레코드 모두 TCP 조각으로 한 번 더 나눠 보냅니다.
+        for ((index, record) in records.withIndex()) {
+            out.write(record, 0, 1)
+            out.flush()
+            pause()
+            if (record.size > 1) {
+                out.write(record, 1, record.size - 1)
+                out.flush()
+                pause()
+            }
+            if (index == 0 && records.size > 1) pause()
+        }
+    }
+
+    /**
+     * TLS Handshake 레코드 하나를 SNI 한가운데에서 끊어 두 레코드로 다시 만듭니다.
+     * 나눌 수 없으면 null (그대로 보냅니다).
+     */
+    private fun splitTlsRecords(record: ByteArray): List<ByteArray>? {
+        if (record.size < 8) return null
+        if ((record[0].toInt() and 0xFF) != 0x16) return null
+        val bodyLength = record.size - 5
+        val cut = splitPoint(record)
+        if (cut <= 5 || cut >= record.size) return null
+        val firstBody = bodyLength - (record.size - cut)
+        val secondBody = record.size - cut
+        if (firstBody <= 0 || secondBody <= 0) return null
+        if (firstBody > MAX_TLS_RECORD || secondBody > MAX_TLS_RECORD) return null
+        val major = record[1]
+        val minor = record[2]
+        val first = ByteArray(5 + firstBody)
+        first[0] = 0x16
+        first[1] = major
+        first[2] = minor
+        first[3] = ((firstBody shr 8) and 0xFF).toByte()
+        first[4] = (firstBody and 0xFF).toByte()
+        System.arraycopy(record, 5, first, 5, firstBody)
+        val second = ByteArray(5 + secondBody)
+        second[0] = 0x16
+        second[1] = major
+        second[2] = minor
+        second[3] = ((secondBody shr 8) and 0xFF).toByte()
+        second[4] = (secondBody and 0xFF).toByte()
+        System.arraycopy(record, cut, second, 5, secondBody)
+        return listOf(first, second)
     }
 
     private fun pause() {
@@ -480,6 +597,13 @@ class SniBypassProxy {
         return fallback
     }
 
+    /**
+     * DoH 로 이름을 찾습니다 (v2.1.3).
+     *
+     * 도메인 주소(dns.google, cloudflare-dns.com)가 막혔거나 느릴 때를 대비해, **IP 로 직접
+     * 묻는 DoH**(https://1.1.1.1/dns-query, https://8.8.8.8/resolve)를 뒤에 붙였습니다.
+     * IP 로 접속해도 두 서버의 인증서에 IP 가 들어 있어 정상 검증됩니다.
+     */
     private fun dohLookup(host: String, type: String): String? {
         val encoded = try {
             URLEncoder.encode(host, "UTF-8")
@@ -488,31 +612,31 @@ class SniBypassProxy {
         }
         val endpoints = arrayOf(
             "https://dns.google/resolve?name=" + encoded + "&type=" + type,
-            "https://cloudflare-dns.com/dns-query?name=" + encoded + "&type=" + type
+            "https://cloudflare-dns.com/dns-query?name=" + encoded + "&type=" + type,
+            "https://1.1.1.1/dns-query?name=" + encoded + "&type=" + type,
+            "https://8.8.8.8/resolve?name=" + encoded + "&type=" + type
         )
         for (endpoint in endpoints) {
-            var connection: HttpsURLConnection? = null
             try {
-                connection = java.net.URL(endpoint).openConnection() as HttpsURLConnection
-                connection.connectTimeout = 5000
-                connection.readTimeout = 5000
-                connection.setRequestProperty("Accept", "application/dns-json")
-                val body = connection.inputStream.bufferedReader().use { it.readText() }
-                val answer = JSONObject(body).optJSONArray("Answer") ?: continue
-                for (i in 0 until answer.length()) {
-                    val entry = answer.optJSONObject(i) ?: continue
-                    // 1 = A, 28 = AAAA
-                    if (entry.optInt("type") != 1 && entry.optInt("type") != 28) continue
-                    val data = entry.optString("data")
-                    if (data.isNotEmpty() && !data.contains(' ')) return data
+                val request = Request.Builder()
+                    .url(endpoint)
+                    .header("Accept", "application/dns-json")
+                    .get()
+                    .build()
+                dohClient.newCall(request).execute().use { response ->
+                    if (!response.isSuccessful) return@use
+                    val body = response.body?.string() ?: return@use
+                    val answer = JSONObject(body).optJSONArray("Answer") ?: return@use
+                    for (i in 0 until answer.length()) {
+                        val entry = answer.optJSONObject(i) ?: continue
+                        // 1 = A, 28 = AAAA
+                        if (entry.optInt("type") != 1 && entry.optInt("type") != 28) continue
+                        val data = entry.optString("data")
+                        if (data.isNotEmpty() && !data.contains(' ')) return data
+                    }
                 }
             } catch (t: Throwable) {
-                Log.d(TAG, "doh " + endpoint.substringBefore("/resolve").substringBefore("/dns-query") + ": " + t.message)
-            } finally {
-                try {
-                    connection?.disconnect()
-                } catch (t: Throwable) {
-                }
+                Log.d(TAG, "doh " + endpoint.substringBefore("?") + ": " + t.message)
             }
         }
         return null
@@ -537,13 +661,6 @@ class SniBypassProxy {
             }
         }
         return out.toByteArray()
-    }
-
-    private fun readSome(input: InputStream): ByteArray? {
-        val buffer = ByteArray(RELAY_BUFFER)
-        val read = input.read(buffer)
-        if (read <= 0) return null
-        return buffer.copyOf(read)
     }
 
     private fun writeAscii(out: OutputStream, text: String) {

@@ -5,6 +5,7 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.PictureInPictureParams
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
@@ -26,6 +27,7 @@ import android.provider.MediaStore
 import android.text.TextUtils
 import android.text.InputType
 import android.util.TypedValue
+import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -126,6 +128,20 @@ class MainActivity : Activity() {
 
     /** 전체 화면 영상용 껍데기(확대·이동·꽉 찬 화면 단추). */
     private var fullscreenHolder: FullscreenHolder? = null
+
+    // v2.1.3 (요청 5·6): 전체 화면 영상의 오프닝 건너뛰기 단추와 작은 창(PiP) 상태.
+    private var fullscreenSkip: TextView? = null
+    private var fullscreenSkipUsed = false
+    private var fullscreenSkipShownAt = 0L
+
+    /** 전체 화면 영상이 지금 재생 중인지·화면 비율(1초마다 페이지에 물어 갱신). */
+    @Volatile
+    private var fullscreenVideoPlaying = false
+    @Volatile
+    private var fullscreenVideoAspect = 16f / 9f
+
+    /** 지금 작은 창(PiP) 안에 있는지. */
+    private var inPip = false
 
     // ---------------------------------------------------------------- state
 
@@ -329,6 +345,13 @@ class MainActivity : Activity() {
 
     override fun onDestroy() {
         handler.removeCallbacks(sleepTicker)
+        handler.removeCallbacks(fullscreenWatch)
+        handler.removeCallbacks(fullscreenSkipHide)
+        // v2.1.3: 앱을 닫으면 떠 있던 재생 창도 재생을 멈추고 걷어 냅니다.
+        try {
+            VideoPlayerDialog.active?.close()
+        } catch (t: Throwable) {
+        }
         try {
             ttsReader.shutdown()
         } catch (t: Throwable) {
@@ -1886,6 +1909,8 @@ class MainActivity : Activity() {
                 )
             )
             holder.addView(zoomPill(holder))
+            // v2.1.3 (요청 6): 재생 초반에 뜨는 넷플릭스 스타일 `오프닝 건너뛰기` 단추.
+            holder.addView(fullscreenSkipButton())
             fullscreenHolder = holder
             contentHolder.addView(
                 holder,
@@ -1904,6 +1929,8 @@ class MainActivity : Activity() {
             progressBar.visibility = View.GONE
             window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
             enterImmersive()
+            // v2.1.3: 영상 위치·재생 여부를 1초마다 확인해 오프닝 건너뛰기 단추를 띄웁니다.
+            startFullscreenWatch()
         }
 
         override fun onHideCustomView() {
@@ -1997,6 +2024,7 @@ class MainActivity : Activity() {
 
     private fun exitFullscreen() {
         val holder = fullscreenHolder ?: return
+        stopFullscreenWatch()
         val view = customView
         try {
             holder.removeAllViews()
@@ -2029,6 +2057,218 @@ class MainActivity : Activity() {
                 view.scaleY = 1f
                 view.translationX = 0f
                 view.translationY = 0f
+            }
+        } catch (t: Throwable) {
+        }
+    }
+
+    // ---------------------------------------------------------------- 오프닝 건너뛰기·PiP (v2.1.3)
+
+    /** 전체 화면 영상의 `오프닝 건너뛰기` 단추. 처음엔 숨김이고, 재생 초반 3분 안에 나타납니다. */
+    private fun fullscreenSkipButton(): TextView {
+        val button = TextView(this).apply {
+            text = "오프닝 건너뛰기"
+            textSize = 12f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            background = Skin.rounded(0xCC1B1B1B.toInt(), 8, this@MainActivity)
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            visibility = View.GONE
+            alpha = 0f
+            isClickable = true
+            setOnClickListener { skipOpeningInFullscreen() }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                rightMargin = dp(14)
+                // 배율 단추(아래에서 20dp)보다 위에 앉힙니다.
+                bottomMargin = dp(58)
+            }
+        }
+        fullscreenSkip = button
+        return button
+    }
+
+    private val fullscreenWatch = object : Runnable {
+        override fun run() {
+            if (fullscreenHolder == null) return
+            try {
+                webView.evaluateJavascript(Scripts.FULLSCREEN_VIDEO_STATE) { raw ->
+                    onFullscreenVideoState(decodeJsString(raw))
+                }
+            } catch (t: Throwable) {
+            }
+            handler.postDelayed(this, 1000)
+        }
+    }
+
+    private fun startFullscreenWatch() {
+        fullscreenSkipUsed = false
+        fullscreenSkipShownAt = 0L
+        fullscreenVideoPlaying = false
+        fullscreenVideoAspect = 16f / 9f
+        handler.removeCallbacks(fullscreenWatch)
+        handler.postDelayed(fullscreenWatch, 1200)
+    }
+
+    private fun stopFullscreenWatch() {
+        handler.removeCallbacks(fullscreenWatch)
+        handler.removeCallbacks(fullscreenSkipHide)
+        fullscreenSkip = null
+        fullscreenVideoPlaying = false
+    }
+
+    /** "P:12:1920:1080" 을 읽어 재생 여부·위치·비율을 기억하고 단추를 띄웁니다. */
+    private fun onFullscreenVideoState(state: String) {
+        if (state.isBlank()) return
+        val parts = state.split(":")
+        if (parts.size < 2) return
+        val playing = parts[0] == "P"
+        val position = parts[1].toIntOrNull() ?: 0
+        val width = parts.getOrNull(2)?.toIntOrNull() ?: 0
+        val height = parts.getOrNull(3)?.toIntOrNull() ?: 0
+        fullscreenVideoPlaying = playing
+        if (width > 0 && height > 0) fullscreenVideoAspect = width.toFloat() / height.toFloat()
+        updateFullscreenSkip(playing, position)
+    }
+
+    /**
+     * 재생 초반(0~3분)에 `오프닝 건너뛰기` 를 띄웁니다 (v2.1.3, 요청 6).
+     * 한 번 쓰면 다시 뜨지 않고, 누르지 않아도 15초 뒤 스르르 사라집니다.
+     */
+    private fun updateFullscreenSkip(playing: Boolean, positionSeconds: Int) {
+        val button = fullscreenSkip ?: return
+        if (inPip) return
+        if (fullscreenSkipUsed || !playing || positionSeconds > 180) {
+            if (button.visibility == View.VISIBLE) hideFullscreenSkip(fullscreenSkipUsed)
+            return
+        }
+        if (button.visibility == View.VISIBLE) {
+            if (fullscreenSkipShownAt > 0 &&
+                System.currentTimeMillis() - fullscreenSkipShownAt > 15000L
+            ) {
+                hideFullscreenSkip(true)
+            }
+            return
+        }
+        fullscreenSkipShownAt = System.currentTimeMillis()
+        try {
+            button.animate().cancel()
+            button.visibility = View.VISIBLE
+            button.animate().alpha(1f).setDuration(180).start()
+        } catch (t: Throwable) {
+        }
+        handler.removeCallbacks(fullscreenSkipHide)
+        handler.postDelayed(fullscreenSkipHide, 15000L)
+    }
+
+    private fun hideFullscreenSkip(remember: Boolean) {
+        if (remember) fullscreenSkipUsed = true
+        val button = fullscreenSkip ?: return
+        handler.removeCallbacks(fullscreenSkipHide)
+        try {
+            button.animate().cancel()
+            button.animate().alpha(0f).setDuration(160).withEndAction(Runnable {
+                try {
+                    if (button.alpha < 0.05f) button.visibility = View.GONE
+                } catch (t: Throwable) {
+                }
+            }).start()
+        } catch (t: Throwable) {
+            try {
+                button.visibility = View.GONE
+            } catch (t2: Throwable) {
+            }
+        }
+    }
+
+    private val fullscreenSkipHide = Runnable { hideFullscreenSkip(false) }
+
+    /** 오프닝 건너뛰기를 눌렀을 때: 사이트 영상을 40초 앞으로 보내고 단추를 바로 지웁니다. */
+    private fun skipOpeningInFullscreen() {
+        fullscreenSkipUsed = true
+        try {
+            webView.evaluateJavascript(Scripts.SKIP_OPENING_40) { }
+        } catch (t: Throwable) {
+        }
+        hideFullscreenSkip(true)
+    }
+
+    // ---------------------------------------------------------------- 작은 창(PiP)
+
+    /**
+     * 재생 중에 홈·다른 앱으로 나가면 자동으로 작은 창(PiP)으로 넘어갑니다 (v2.1.3, 요청 5).
+     * 영상이 멈춰 있거나 전체 화면 영상이 아니면 아무 것도 하지 않습니다.
+     */
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        tryEnterPictureInPicture()
+    }
+
+    private fun tryEnterPictureInPicture() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        if (inPip) return
+        val player = VideoPlayerDialog.active
+        val fromPlayer = player != null && player.isPlaying()
+        val fromFullscreen = fullscreenHolder != null && fullscreenVideoPlaying
+        if (!fromPlayer && !fromFullscreen) return
+        val params = if (fromPlayer) {
+            player?.pipParams()
+        } else {
+            pipParams(fullscreenVideoAspect)
+        }
+        try {
+            if (params != null) {
+                enterPictureInPictureMode(params)
+            } else {
+                enterPictureInPictureMode()
+            }
+        } catch (t: Throwable) {
+            // 작은 창을 지원하지 않는 기기·런처에서는 그냥 넘어갑니다.
+        }
+    }
+
+    /** 영상 비율로 PiP 창 비율을 만듭니다 (0.42 ~ 2.39 사이만 허용). */
+    private fun pipParams(aspect: Float): PictureInPictureParams? {
+        return try {
+            val ratio = if (aspect.isFinite() && aspect > 0.01f) aspect else 16f / 9f
+            var height = Math.round(16f / ratio)
+            if (height < 7) height = 7
+            if (height > 38) height = 38
+            PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, height))
+                .build()
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    /** 작은 창으로 들어가면 화면 위 단추를 모두 숨기고, 돌아오면 다시 보여 줍니다. */
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: android.content.res.Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        inPip = isInPictureInPictureMode
+        try {
+            VideoPlayerDialog.active?.onPipMode(isInPictureInPictureMode)
+        } catch (t: Throwable) {
+        }
+        try {
+            fullscreenHolder?.setPipMode(isInPictureInPictureMode)
+        } catch (t: Throwable) {
+        }
+        try {
+            if (isInPictureInPictureMode) {
+                topBar.visibility = View.GONE
+                bottomBar.visibility = View.GONE
+                fullscreenSkip?.visibility = View.GONE
+                handler.removeCallbacks(fullscreenSkipHide)
+            } else if (fullscreenHolder == null) {
+                resetBars()
             }
         } catch (t: Throwable) {
         }
@@ -2120,6 +2360,7 @@ class MainActivity : Activity() {
 
         /** 배율 단추를 잠깐 보여 주고 2초 뒤에 숨깁니다. */
         fun showPill() {
+            if (pipMode) return
             val label = pill ?: return
             try {
                 label.animate().cancel()
@@ -2240,6 +2481,24 @@ class MainActivity : Activity() {
             updateLabel()
             // 전체 화면에 들어오면 단추를 잠깐 보여 주고 2초 뒤에 숨깁니다 (v2.1.2).
             pillView.postDelayed({ showPill() }, 150)
+        }
+
+        /** v2.1.3: 작은 창(PiP) 안에서는 배율 단추·안내를 숨깁니다. */
+        private var pipMode = false
+
+        fun setPipMode(value: Boolean) {
+            pipMode = value
+            val label = pill
+            if (value) {
+                try {
+                    label?.animate()?.cancel()
+                    label?.visibility = View.GONE
+                    hud?.visibility = View.GONE
+                } catch (t: Throwable) {
+                }
+            } else {
+                showPill()
+            }
         }
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -4228,11 +4487,50 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * 읽어 주기 실행 (v1.3.0 → v2.1.3).
+     *
+     * 200자보다 긴 글을 요약해서 읽기로 해 두었으면 **지니 AI(구글 Gemini)** 가 귀로 듣기 좋은
+     * 구어체 3~5문장으로 줄입니다. 열쇠가 없거나 오프라인이면 [Reader] 의 기기 안 요약으로
+     * 조용히 넘어갑니다. 읽는 목소리는 그대로 Edge 신경망 여성 음성(SunHi)입니다.
+     */
     private fun speakBody(body: String, token: Int) {
         if (token != ttsToken) return
         val short = Reader.isShort(body)
         val summarize = ttsSummaryOn && !short
+        if (summarize && body.length >= AiSummary.MIN_CHARS && AiSummary.available()) {
+            toast("지니 AI가 귀로 듣기 좋게 요약하는 중…")
+            AiSummary.summarize(body) { summary ->
+                if (token != ttsToken) return@summarize
+                if (summary != null) {
+                    startReading(
+                        summary,
+                        token,
+                        "지니 AI가 " + Reader.sentenceCount(summary) + "문장으로 요약해 읽어 드려요"
+                    )
+                } else {
+                    val offline = Reader.forReading(body)
+                    startReading(
+                        offline,
+                        token,
+                        "본문 " + Reader.sentenceCount(offline) + "문장으로 요약해 읽어 드려요"
+                    )
+                }
+            }
+            return
+        }
         val text = if (summarize) Reader.forReading(body) else Reader.wholeReading(body)
+        startReading(
+            text,
+            token,
+            if (!summarize) "본문을 그대로 읽어 드려요"
+            else "본문 " + Reader.sentenceCount(text) + "문장으로 요약해 읽어 드려요"
+        )
+    }
+
+    /** 준비한 글을 실제로 읽기 시작합니다. */
+    private fun startReading(text: String, token: Int, doneMessage: String) {
+        if (token != ttsToken) return
         if (text.isBlank()) {
             ttsBusy = false
             updateTtsButton()
@@ -4246,10 +4544,7 @@ class MainActivity : Activity() {
             toast(ttsReader.lastError ?: "읽어 주기 엔진을 준비하는 중이에요. 잠시 뒤 다시 눌러 주세요.")
             return
         }
-        toast(
-            if (!summarize) "본문을 그대로 읽어 드려요"
-            else "본문 " + Reader.sentenceCount(text) + "문장으로 요약해 읽어 드려요"
-        )
+        toast(doneMessage)
     }
 
     private fun decodeJsString(raw: String?): String {

@@ -223,6 +223,12 @@ class DownloadsSheet(
     /** 앱 안 재생 창을 엽니다 (v2.0.0, 요청 6). */
     private fun openVideo(name: String, uri: Uri) {
         try {
+            // v2.1.3: 재생 창은 이제 Activity 화면 위에 직접 얹히므로, 뒤에 떠 있는
+            // 다운로드 목록 창(다른 창)이 영상을 가리지 않도록 먼저 닫습니다.
+            try {
+                dialog?.dismiss()
+            } catch (t: Throwable) {
+            }
             VideoPlayerDialog(activity, name, uri).show()
         } catch (t: Throwable) {
             toast("영상을 열지 못했어요")
