@@ -1682,8 +1682,11 @@ class MainActivity : Activity() {
                 countBlocked("ad")
                 return blockedResponse()
             }
-            if (adBlockOn && VideoRegistry.detectNetwork(url)) {
-                handler.post { updateDownloadButton() }
+            if (adBlockOn && isActiveView(view)) {
+                val genAtRequest = (view as? ShieldWebView)?.pageGen ?: 0L
+                if (VideoRegistry.detectNetwork(url) && isStillCurrent(view, genAtRequest)) {
+                    handler.post { if (isStillCurrent(view, genAtRequest)) updateDownloadButton() }
+                }
             }
             // Playlists that carry no ".m3u8" in their address are checked by content.
             val genNow = (view as? ShieldWebView)?.pageGen ?: 0L
