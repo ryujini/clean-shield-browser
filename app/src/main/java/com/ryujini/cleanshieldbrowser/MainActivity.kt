@@ -3185,7 +3185,7 @@ class MainActivity : Activity() {
     /**
      * 다운로드 탐색기의 `📱 폰 영상` (v2.1.5, 요청 3).
      *
-     * 안드로이드 파일 선택기(ACTION_OPEN_DOCUMENT)를 video/* 로 열어, 휴대폰에 저장된 동영상을
+     * 안드로이드 파일 선택기(ACTION_OPEN_DOCUMENT)를 video 타입으로 열어, 휴대폰에 저장된 동영상을
      * 고르면(content://...) 바로 앱 안 재생 창([VideoPlayerDialog])으로 엽니다.
      */
     private fun pickPhoneVideo() {

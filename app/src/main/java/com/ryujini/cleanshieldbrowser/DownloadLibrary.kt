@@ -41,7 +41,8 @@ object DownloadLibrary {
 
         /** [parent] 바로 아래의 폴더들(이름순). */
         fun children(parent: String): List<String> =
-            folders.filter { parentOf(it) == parent }.sortedWith(compareBy({ it.lowercase() }))
+            folders.filter { DownloadLibrary.parentOf(it) == parent }
+                .sortedWith(compareBy({ it.lowercase() }))
 
         /** [folder] 바로 안에 있는 파일 수. */
         fun fileCount(folder: String): Int = placements.values.count { it == folder }
