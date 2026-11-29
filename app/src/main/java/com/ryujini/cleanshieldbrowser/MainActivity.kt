@@ -228,8 +228,10 @@ class MainActivity : Activity() {
         loadTrendingIfNeeded()
 
         if (savedInstanceState != null && !reloadHomeOnCreate) {
-            webView.restoreState(savedInstanceState)
+            // v1.8.0: 여러 탭이면 탭을 먼저 되살려 지금 탭을 정한 뒤, 그 탭에 WebView 상태를 복원합니다.
+            // (그래야 화면을 다시 만들 때 지금 보던 탭이 제자리에 돌아옵니다.)
             restoreTabs(savedInstanceState)
+            webView.restoreState(savedInstanceState)
         } else {
             // 테마·글꼴·글자 크기를 바꾸러 화면을 새로 만들었고 그때 첫 화면을 보고 있었다면,
             // 예전 HTML 이 되살아나지 않게 새 설정으로 첫 화면을 다시 그립니다 (v1.7.0).
@@ -1124,8 +1126,10 @@ class MainActivity : Activity() {
         val wantedActive = state.getInt("tab_active", 0)
         for (i in 1 until urls.length()) {
             if (tabs.size >= MAX_TABS) break
-            val url = urls.optString(i)
             val tab = createTab(visible = false)
+            // 지금 탭은 위에서 saveState 로 복원되므로 주소를 또 불러오지 않습니다.
+            if (i == wantedActive) continue
+            val url = urls.optString(i)
             if (url.isNotBlank() && !url.startsWith("data:")) {
                 if (url.startsWith(START_ORIGIN)) {
                     tab.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
