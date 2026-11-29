@@ -2,6 +2,21 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v1.7.0 새 기능 (11가지)
+
+- **🔑 고정 서명 키 + 🔄 앱 안 새 버전 확인** — 빌드마다 새로 만들어지던 debug 키 대신, GitHub Actions Secrets(`SIGNING_KEY_BASE64`·`SIGNING_ALIAS`·`SIGNING_STORE_PASS`·`SIGNING_KEY_PASS`)에 넣어 둔 **하나의 release keystore**(PKCS12)로 서명합니다. 그래서 이제 새 버전을 지우지 않고 덮어 설치할 수 있습니다. 🛡 설정의 `🔄 새 버전 확인` 은 `api.github.com/repos/ryujini/clean-shield-browser/releases/latest` 를 읽어 지금 버전(`BuildConfig.VERSION_NAME`)과 견주고, 새 버전이 있으면 APK 를 앱 캐시에 내려받아 설치 화면을 띄웁니다(설치 허용이 꺼져 있으면 설정 화면을 열어 줌). `app/build.gradle.kts` 의 `signingConfigs`, `Updater.kt` 참고.
+  - ⚠️ v1.6.0 은 build 마다 다른 debug 키로 서명돼 있어, **v1.7.0 은 한 번만 기존 앱을 지우고 새로 설치**해야 합니다(그때 앱 설정은 초기화). 그다음 버전부터는 덮어 설치가 됩니다.
+- **✨ 자체 AI 채팅** — 홈의 `✨ AI` 가 duck.ai 웹페이지 대신 **앱 안 채팅 창**을 엽니다. 둥근 카드·다크모드·고른 글꼴 그대로이고, 위에 모델 선택 콤보박스와 `지우기`, 아래에 입력칸과 `전송` 이 있습니다. API 키가 필요 없는 `https://text.pollinations.ai/` 에 `{"messages":[...],"model":"..."}` 를 보내 답을 받습니다. 모델 목록은 앱이 열릴 때 `text.pollinations.ai/models` 에서 새로 읽어 오고, 무료 한도(IP당 45초에 1회)에 걸리면 그 사실을 한국어로 알려 줍니다 (`AiChatDialog.kt`).
+- **🌙 다크모드·글꼴·글자 크기 변경이 첫 화면에 즉시 반영** — 화면을 다시 만들 때 `savedInstanceState` 로 **예전 홈 HTML** 이 되살아나던 문제를 고쳤습니다. 첫 화면을 보고 있었다면 새 설정으로 홈을 다시 그립니다 (`reloadHomeOnCreate`).
+- **⏱ 취침 타이머를 설정 창 안 콤보 박스로** — 팝업을 한 번 더 띄우던 방식을 없애고, 설정 줄 안의 드롭다운(`끄기 · 1분 · 2분 · 5분 · 10분 · 15분 · 20분 · 30분 · 1시간`)에서 고르면 바로 적용됩니다. 옆에 `남은 시간 MM:SS` 가 1초마다 줄어듭니다 (`SkinSpinnerAdapter`, `sleepTicker`).
+- **🔊 읽어 주기에서 해시태그 제외** — 본문 추출 규칙에 `[data-section="TalkArticleBody-tags"]`, `.tag`, `.tags`, `.tag_list`, `[class*="tag"]`, `[class*="keyword"]`, 태그 블록 안의 `a[href*="tag"|"search"]` 를 넣고, 본문 끝의 `#단어` 줄/토큰도 걷어 냅니다. 또 판의 새 구조(`TalkArticleBody`)를 찾으면 짧은 글이라도 `article` 까지 내려가지 않아 공유 버튼·추천 목록을 읽지 않습니다 (`Scripts.TTS_EXTRACT`).
+- **🔤 무료 한글 글꼴 12종 추가** — 앱 내장 4종에 더해 **주아체·도현체(배민)·마루부리·고운바탕·고운돋움·프리텐다드·검은고딕·개구체·송명·동글·구기·나눔손글씨 펜** 을 고를 수 있습니다. 앱 용량을 늘리지 않도록 **고를 때 한 번만 내려받아** `filesDir/fonts` 에 저장하고 그 뒤로는 인터넷 없이 씁니다(`FontStore.kt`). 내려받은 파일은 첫 4바이트(트루타입·오픈타입)로 글꼴인지 확인합니다.
+- **🐛 외부 사이트에 글꼴이 안 먹던 문제(CORS) 수정** — `shouldInterceptRequest` 가 글꼴 응답에 `Access-Control-Allow-Origin: *` 등을 붙이지 않아 Chromium 이 다른 출처의 `@font-face` 를 버렸습니다. 이제 앱 assets 와 내려받은 글꼴 모두 CORS 헤더를 붙여 주고, `OPTIONS` 사전 요청도 처리합니다. 판 같은 외부 페이지에도 고른 글꼴이 적용됩니다.
+- **↔ 좌우 에지 스와이프 뒤로·앞으로** — 화면 왼쪽 끝에서 밀면 뒤로, 오른쪽 끝에서 밀면 앞으로. 충분히 밀면 반투명 `◀`·`▶` 표시가 뜨고 손을 떼면 이동합니다. 🛡 설정에서 켜고 끕니다(기본 켜짐).
+- **🔗 주소창을 누르면 주소 전체 선택** — `setSelectAllOnFocus(true)` 로 바로 새 주소를 칠 수 있고, 이미 포커스가 있는데 한 번 더 누르면(아직 고치지 않았을 때) 다시 전체 선택합니다.
+- **⛶ 전체 화면 흰 여백 제거 + 꽉찬화면 배율** — 전체 화면에서 창이 시스템 바·디스플레이 컷아웃 아래까지 늘어나고 배경을 모두 검게 칠해 오른쪽 흰 띠가 사라집니다(`layoutInDisplayCutoutMode = SHORT_EDGES`, `WindowCompat.setDecorFitsSystemWindows(false)`, `WindowInsetsControllerCompat`). `꽉찬화면` 은 영상의 실제 비율과 화면 크기로 `max(화면W/영상W, 화면H/영상H)` 를 계산해(16:9 영상이 20:9 화면이면 1.25배 이상) 화면 가운데를 기준으로 늘립니다.
+- **👐 두 손가락으로 확대하면서 이동** — 확대된 상태에서는 손가락 하나로 끌어 옮길 수 있고, **두 손가락을 함께 움직여도** 그 중심점 이동만큼 영상이 따라 움직입니다(사진 앱과 같은 방식). 손가락 하나를 떼도 남은 손가락 위치에서 이어집니다.
+
 ## v1.6.0 새 기능 (16가지)
 
 - **🔊 읽어 주기: 판 글은 요약하지 않고 그대로** — 네이트 판(`m.pann.nate.com`)의 새 화면 구조(`[data-section="TalkArticleBody"]`)와 예전 구조(`#pannContent`, `#contentArea`, `.posting`, `.view-content` …)를 먼저 찾고, 제목(`header#talk-article h1`)을 따로 뽑아 맨 앞에 붙인 뒤 댓글·베스트·추천·광고 블록을 지웁니다. 1,000자 이하(또는 20줄 이하 짧은 줄글)는 **문장을 잘라 내지 않고 본문 전체를** 읽고, 긴 기사만 예전처럼 4~6문장으로 요약합니다 (`Scripts.TTS_EXTRACT`, `Reader.forReading`).
@@ -92,11 +107,13 @@
 
 ## 빌드
 
-GitHub Actions(`.github/workflows/build.yml`)가 `main` push 마다 debug APK 를 빌드하고 Release 에 올립니다.
+GitHub Actions(`.github/workflows/build.yml`)가 `main` push 마다 **고정 서명 키로 서명한 release APK** 를 빌드해 Release 에 올립니다.
 
 ```
-gradle assembleDebug
+gradle assembleRelease
 ```
+
+서명 키는 저장소 Secrets(`SIGNING_KEY_BASE64`·`SIGNING_ALIAS`·`SIGNING_STORE_PASS`·`SIGNING_KEY_PASS`)에서 읽습니다. 키가 없는 로컬 빌드에서는 debug 키로 서명합니다(업데이트 설치 불가).
 
 ## 요구 사항
 - Android 10 (API 29) 이상
