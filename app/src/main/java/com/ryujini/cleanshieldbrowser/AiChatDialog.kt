@@ -278,6 +278,11 @@ class AiChatDialog(private val activity: Activity) {
             }
         }
         box.addView(bubble)
+        // 대화창을 연 뒤에 생기는 말풍선도 고른 글꼴·글자 크기를 그대로 따르게 합니다 (v1.7.0).
+        try {
+            Skin.skin(bubble)
+        } catch (t: Throwable) {
+        }
         scrollToBottom()
         return bubble
     }
