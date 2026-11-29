@@ -117,6 +117,8 @@ class DownloadsSheet(
             if (listBox.childCount > 0) listBox.addView(divider())
             listBox.addView(publicRow(file))
         }
+        // 잠그기·삭제 뒤에 새로 만든 줄에도 고른 글꼴·글자 크기를 다시 입힙니다.
+        Skin.skin(listBox)
     }
 
     // ------------------------------------------------------------- rows
