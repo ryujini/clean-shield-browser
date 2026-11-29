@@ -95,15 +95,15 @@ object HomePage {
 ${p.fontFace}
 *{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
 body{margin:0;background:$bg;color:$text;font-family:${p.fontStack};font-size:${base}px;line-height:1.5}
-.wrap{padding:18px 16px 28px}
+.wrap{padding:18px 16px 28px;max-width:780px;margin:0 auto}
 .hd{display:flex;align-items:center;gap:9px;margin:2px 0 4px}
 .hd .bunny{width:34px;height:34px;flex:0 0 auto;display:block}
 .hd h1{font-size:1.32em;margin:0;letter-spacing:-0.4px;font-weight:800}
 .hd .sp{flex:1 1 auto}
 a.ai{display:inline-flex;align-items:center;gap:4px;background:$card;border:1px solid $cardBorder;color:$text;text-decoration:none;font-size:.85em;font-weight:700;padding:7px 12px;border-radius:20px}
 p.sub{color:$sub;font-size:.86em;margin:2px 0 14px;line-height:1.45}
-.grid{display:-webkit-box;display:flex;flex-wrap:wrap;gap:8px;margin-bottom:2px}
-a.fav{flex:0 0 auto;width:calc(20% - 6.4px);min-width:0;display:flex;flex-direction:column;align-items:center;gap:5px;padding:10px 2px 8px;background:$card;border:1px solid $cardBorder;border-radius:14px;text-decoration:none;color:$text}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(110px,1fr));gap:8px;margin-bottom:2px}
+a.fav{display:flex;flex-direction:column;align-items:center;gap:5px;padding:10px 2px 8px;background:$card;border:1px solid $cardBorder;border-radius:14px;text-decoration:none;color:$text;min-width:0}
 .fav-ic{width:30px;height:30px;border-radius:15px;background:$rankBg;color:$rankFg;font-size:.95em;font-weight:800;display:flex;align-items:center;justify-content:center}
 .fav-tx{font-size:.72em;color:$sub;max-width:100%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .sec{display:flex;align-items:baseline;justify-content:space-between;margin:20px 2px 8px;font-size:.95em;color:$text;font-weight:800;letter-spacing:-0.2px}

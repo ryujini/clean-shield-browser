@@ -587,6 +587,38 @@ window.__csTtsExtract = function(){
     return out.join('\n');
   }
 
+  /**
+   * 글 끝에 붙은 해시태그(#키워드 …) 덩어리를 잘라 냅니다 (v1.8.0).
+   * 판 글은 본문 끝에 "#키워드 #키워드" 가 한 줄로 붙어 오거나, 태그 블록이 따로 오는데
+   * 읽어 주기가 그것까지 읽었습니다. 태그 줄이 나오면 거기서 글을 끊고, 마지막 줄 끝에
+   * 이어 붙은 태그 토큰도 잘라 냅니다.
+   */
+  function cutTailTags(t){
+    if(!t) return '';
+    var lines = t.split('\n');
+    for(var i = 1; i < lines.length; i++){
+      var line = lines[i].replace(/^\s+|\s+$/g, '');
+      if(/^#[^\s#]{1,30}(\s+#[^\s#]{1,30})*$/.test(line)){
+        lines = lines.slice(0, i);
+        break;
+      }
+    }
+    while(lines.length){
+      var last = lines[lines.length - 1].replace(/^\s+|\s+$/g, '');
+      if(!last || /^#[^\s#]{1,30}(\s+#[^\s#]{1,30})*$/.test(last)){
+        lines.pop();
+        continue;
+      }
+      break;
+    }
+    if(lines.length){
+      var tail = lines[lines.length - 1];
+      var cut = tail.replace(/(\s+#[^\s#]{1,30})+\s*$/, '');
+      if(cut !== tail) lines[lines.length - 1] = cut.replace(/\s+$/, '');
+    }
+    return lines.join('\n').replace(/\s+$/, '');
+  }
+
   function textOf(el){
     if(!el) return '';
     try{
@@ -619,21 +651,34 @@ window.__csTtsExtract = function(){
     '.post-content', '.entry-content', '.article-content', '.post-body',
     'article', 'main', '[role="main"]', '[itemprop="articleBody"]', '#articleBody', '#content', '.content'];
 
+  // 앞의 DEDICATED 개는 "이 사이트의 본문"이라고 이름 붙은 자리입니다. 여기서 글을 찾으면
+  // 그 글이 짧아도 다른 곳(article·p 전체)으로 내려가지 않습니다 (v1.8.0).
+  // v1.7.0 까지는 400자 미만이면 페이지 전체 <p> 를 모아, 판의 짧은 글(예: 62자)에서
+  // #키워드 태그·추천 목록까지 읽었습니다.
+  var DEDICATED = 15;
   var best = '';
+  var dedicatedHit = false;
   for(var s = 0; s < BODIES.length; s++){
     var list = document.querySelectorAll(BODIES[s]);
+    var local = '';
     for(var i = 0; i < list.length && i < 6; i++){
       var t = textOf(list[i]);
-      if(t.length > best.length) best = t;
+      if(t.length > local.length) local = t;
     }
-    // 판의 새 화면 구조(TalkArticleBody 계열)를 찾았으면 그게 본문입니다. 짧은 글일 때 아래의
-    // 'article' 까지 내려가면 공유 버튼·추천 목록까지 함께 읽게 되므로 여기서 멈춥니다 (v1.7.0).
-    if(s < 2 && best.length >= 30) break;
+    if(s < DEDICATED){
+      if(local.length >= 10){
+        best = local;
+        dedicatedHit = true;
+        break;
+      }
+      continue;
+    }
+    if(local.length > best.length) best = local;
     // 판처럼 확실한 본문을 찾았으면 그 아래 규칙은 볼 필요가 없습니다.
     if(best.length >= 120) break;
   }
 
-  if(best.length < 400){
+  if(!dedicatedHit && best.length < 400){
     var ps = document.querySelectorAll('p');
     var parts = [], total = 0;
     for(var p = 0; p < ps.length && p < 900 && total < 12000; p++){
@@ -662,7 +707,8 @@ window.__csTtsExtract = function(){
   }
 
   if(!best || best.length < 30) return '';
-  best = stripTags(best);
+  best = cutTailTags(stripTags(best));
+  if(best.length < 10) return '';
   var title = titleOf();
   if(title && best.indexOf(title) !== 0) best = title + '\n' + best;
   return best.slice(0, 14000);

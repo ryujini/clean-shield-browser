@@ -14,35 +14,44 @@ import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
-import android.widget.EditText
 import android.widget.ArrayAdapter
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Spinner
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowInsetsCompat
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 
 /**
- * 앱 안에서 바로 쓰는 AI 채팅 창 (v1.7.0).
+ * 앱 안에서 바로 쓰는 AI 채팅 창 (v1.7.0 → v1.8.0).
  *
- * v1.6.0 까지 홈의 ✨ AI 는 duck.ai 를 웹뷰로 열었습니다. 이제는 앱 모양(둥근 카드·다크모드·
- * 고른 글꼴) 그대로의 채팅 화면을 띄우고, 무료로 쓸 수 있는 Pollinations 텍스트 API
- * (https://text.pollinations.ai) 를 부릅니다. API 키가 필요 없습니다.
+ * 무료로 쓸 수 있는 Pollinations 텍스트 API(https://text.pollinations.ai)를 부르고,
+ * 대화는 `filesDir/ai_chats.json` 에 여러 개로 나누어 저장합니다.
  *
- * 모델 목록은 앱이 열릴 때마다 https://text.pollinations.ai/models 에서 새로 받아 옵니다.
- * (2026-11 기준 무료 익명 사용자에게 열려 있는 모델은 openai-fast 하나뿐이라 목록이 짧게
- * 보일 수 있습니다. 서비스가 모델을 늘리면 목록도 같이 늘어납니다.)
- *
- * 무료 한도는 IP 당 45초에 한 번입니다. 한도에 걸리면 그 사실을 채팅창에 한국어로 알려 줍니다.
+ * v1.8.0 에서 달라진 점
+ *  - 🎤 음성 입력: 코리안 음성 인식(RecognizerIntent)으로 말한 글을 입력칸에 넣습니다.
+ *  - ☰ 목록 · + 새 대화: 지난 대화를 골라 이어 쓰고, 지우고, 새로 시작합니다.
+ *  - 키보드가 올라와도 입력칸·전송 단추가 가려지지 않습니다(ime 인셋만큼 아래를 띄움).
+ *  - 첫 인사말은 짧게. 무료 한도 안내는 실제로 한도에 걸렸을 때만 보여 줍니다.
+ *  - 위쪽 알약 단추로 지니 AI · 제미나이 · 클로바X 를 오갑니다.
  */
-class AiChatDialog(private val activity: Activity) {
+class AiChatDialog(
+    private val activity: Activity,
+    private val onOpenSite: (String) -> Unit = {}
+) {
 
     private val handler = Handler(Looper.getMainLooper())
     private var messages = JSONArray()
@@ -60,6 +69,15 @@ class AiChatDialog(private val activity: Activity) {
     private var busy = false
     private var spinnerReady = false
 
+    // ------------------------------------------------------------ 대화 저장소
+
+    /** 저장된 대화 한 줄. messages 는 [{role, content}] 배열입니다. */
+    private var threads: MutableList<JSONObject> = ArrayList()
+    private var activeId: String = ""
+
+    private val storeFile: File
+        get() = File(activity.filesDir, "ai_chats.json")
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
@@ -71,13 +89,15 @@ class AiChatDialog(private val activity: Activity) {
         val screenW = activity.resources.displayMetrics.widthPixels
         val screenH = activity.resources.displayMetrics.heightPixels
 
+        loadStore()
+
         val card = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             background = Skin.rounded(Skin.dialogBg(activity), 22, activity)
             setPadding(dp(14), dp(12), dp(14), dp(10))
         }
 
-        // --- 위쪽 줄: 제목 · 모델 선택 · 지우기 · 닫기
+        // --- 1줄: 제목 · ☰ 목록 · + 새 대화 · 닫기
         val header = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -91,7 +111,44 @@ class AiChatDialog(private val activity: Activity) {
         header.addView(View(activity).apply {
             layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
         })
+        header.addView(headerButton("☰ 목록") { showThreadList() })
+        header.addView(headerButton("+ 새 대화") { startNewThread() })
+        val closeBtn = TextView(activity).apply {
+            text = "✕"
+            textSize = 15f
+            setTextColor(Skin.muted(activity))
+            setPadding(dp(8), dp(6), dp(4), dp(6))
+            isClickable = true
+            setOnClickListener { dismiss() }
+        }
+        header.addView(closeBtn)
+        card.addView(header)
 
+        // --- 2줄: 지니 AI · 제미나이 · 클로바X (v1.8.0)
+        val pills = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, 0)
+        }
+        pills.addView(aiPill("지니 AI", true) {
+            toast("지금 지니 AI 와 대화하고 있어요")
+        })
+        pills.addView(aiPill("제미나이", false) {
+            dismiss()
+            onOpenSite("https://gemini.google.com")
+        })
+        pills.addView(aiPill("클로바X", false) {
+            dismiss()
+            onOpenSite("https://clova-x.naver.com")
+        })
+        card.addView(pills)
+
+        // --- 3줄: 모델 선택 · 지우기
+        val modelRow = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, 0)
+        }
         modelAdapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, ArrayList(listOf(modelLabel("openai"))))
         modelAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         modelSpinner = Spinner(activity).apply {
@@ -108,28 +165,12 @@ class AiChatDialog(private val activity: Activity) {
 
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
         }
-        header.addView(modelSpinner)
-
-        val clearBtn = TextView(activity).apply {
-            text = "지우기"
-            textSize = 12.5f
-            setTextColor(Skin.muted(activity))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            isClickable = true
-            setOnClickListener { clearChat() }
-        }
-        header.addView(clearBtn)
-
-        val closeBtn = TextView(activity).apply {
-            text = "✕"
-            textSize = 15f
-            setTextColor(Skin.muted(activity))
-            setPadding(dp(8), dp(6), dp(4), dp(6))
-            isClickable = true
-            setOnClickListener { dismiss() }
-        }
-        header.addView(closeBtn)
-        card.addView(header)
+        modelRow.addView(modelSpinner)
+        modelRow.addView(View(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(0, 1, 1f)
+        })
+        modelRow.addView(headerButton("지우기") { clearChat() })
+        card.addView(modelRow)
 
         card.addView(View(activity).apply {
             setBackgroundColor(Skin.divider(activity))
@@ -151,12 +192,27 @@ class AiChatDialog(private val activity: Activity) {
         }
         card.addView(scroller)
 
-        // --- 아래쪽 줄: 입력칸 · 전송
+        // --- 아래쪽 줄: 🎤 · 입력칸 · 전송
         val bottom = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(6), 0, 0)
         }
+        val micBtn = TextView(activity).apply {
+            text = "🎤"
+            textSize = 16f
+            gravity = Gravity.CENTER
+            setTextColor(Skin.muted(activity))
+            background = Skin.rounded(Skin.pill(activity), 16, activity)
+            setPadding(dp(10), dp(9), dp(10), dp(9))
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener { startVoiceInput() }
+        }
+        bottom.addView(micBtn)
         input = EditText(activity).apply {
             hint = "무엇이든 물어보세요"
             textSize = 14f
@@ -210,19 +266,29 @@ class AiChatDialog(private val activity: Activity) {
         d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
         d.setContentView(outer)
         d.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
-        d.window?.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, minOf(screenH * 92 / 100, screenH - dp(30)))
+        // v1.8.0: 태블릿에서 창이 화면 끝까지 늘어나지 않게 폭을 560dp 까지로 제한합니다.
+        val chatWidth = minOf((screenW * 0.94f).toInt(), dp(560)).coerceAtLeast(dp(280))
+        d.window?.setLayout(chatWidth, minOf(screenH * 92 / 100, screenH - dp(30)))
         d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        d.setOnDismissListener { }
+        d.setOnDismissListener { saveStore() }
         d.show()
         dialog = d
 
+        // v1.8.0: 키보드가 올라오면 그 높이만큼 카드 아래를 띄워 입력칸·전송이 가려지지 않게 합니다.
+        val basePadBottom = dp(10)
+        ViewCompat.setOnApplyWindowInsetsListener(outer) { _, insets ->
+            val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+            val want = basePadBottom + ime
+            if (card.paddingBottom != want) {
+                card.setPadding(dp(14), dp(12), dp(14), want)
+                if (ime > 0) scrollToBottom()
+            }
+            insets
+        }
+        ViewCompat.requestApplyInsets(outer)
+
         Skin.skin(outer)
-        addBubble(
-            "안녕하세요, 지니 AI예요. 무엇이든 물어보세요.\n" +
-                "무료 모델이라 한 번 답한 뒤 45초쯤 기다려야 다음 답을 받을 수 있어요. " +
-                "모델은 위의 선택 상자에서 바꿀 수 있습니다.",
-            fromUser = false
-        )
+        renderThread()
         loadModels()
         handler.postDelayed({
             try {
@@ -237,11 +303,43 @@ class AiChatDialog(private val activity: Activity) {
     private fun dp(value: Int): Int = Skin.dp(activity, value)
 
     private fun dismiss() {
+        saveStore()
         try {
             dialog?.dismiss()
         } catch (t: Throwable) {
         }
         dialog = null
+    }
+
+    /** 창 위쪽의 작은 글자 단추 (목록·새 대화·지우기). */
+    private fun headerButton(label: String, onClick: () -> Unit): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 12.5f
+            setTextColor(Skin.muted(activity))
+            setPadding(dp(8), dp(6), dp(6), dp(6))
+            isClickable = true
+            setOnClickListener { onClick() }
+        }
+    }
+
+    /** 지니 AI · 제미나이 · 클로바X 알약 단추. */
+    private fun aiPill(label: String, active: Boolean, onClick: () -> Unit): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(if (active) Color.WHITE else Skin.muted(activity))
+            background = Skin.rounded(if (active) Skin.ACCENT else Skin.pill(activity), 14, activity)
+            setPadding(dp(12), dp(7), dp(12), dp(7))
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener { onClick() }
+        }
     }
 
     private fun modelLabel(name: String): String {
@@ -250,6 +348,225 @@ class AiChatDialog(private val activity: Activity) {
             "openai-fast" -> "GPT-fast (openai-fast)"
             else -> name
         }
+    }
+
+    // ---------------------------------------------------------------- 저장소
+
+    private fun newThread(): JSONObject {
+        return JSONObject().apply {
+            put("id", "t" + System.currentTimeMillis().toString(36) + (Math.random() * 9999).toInt())
+            put("title", "")
+            put("updatedAt", System.currentTimeMillis())
+            put("messages", JSONArray())
+        }
+    }
+
+    private fun loadStore() {
+        threads = ArrayList()
+        activeId = ""
+        val raw = try {
+            if (storeFile.isFile) storeFile.readText(Charsets.UTF_8) else ""
+        } catch (t: Throwable) {
+            ""
+        }
+        if (raw.isNotBlank()) {
+            try {
+                val root = JSONObject(raw)
+                val array = root.optJSONArray("threads") ?: JSONArray()
+                for (i in 0 until array.length()) {
+                    val item = array.optJSONObject(i) ?: continue
+                    if (item.optString("id").isBlank()) continue
+                    if (item.optJSONArray("messages") == null) item.put("messages", JSONArray())
+                    threads.add(item)
+                }
+                activeId = root.optString("active")
+            } catch (t: Throwable) {
+            }
+        }
+        threads.sortByDescending { it.optLong("updatedAt") }
+        if (threads.isEmpty()) {
+            val first = newThread()
+            threads.add(first)
+            activeId = first.optString("id")
+        }
+        if (threads.none { it.optString("id") == activeId }) {
+            activeId = threads[0].optString("id")
+        }
+    }
+
+    private fun saveStore() {
+        try {
+            val array = JSONArray()
+            for (thread in threads) array.put(thread)
+            val root = JSONObject().apply {
+                put("active", activeId)
+                put("threads", array)
+            }
+            storeFile.writeText(root.toString(), Charsets.UTF_8)
+        } catch (t: Throwable) {
+        }
+    }
+
+    private fun currentThread(): JSONObject? {
+        return threads.firstOrNull { it.optString("id") == activeId }
+    }
+
+    /** 지금 대화를 말풍선으로 다시 그립니다. */
+    private fun renderThread() {
+        bubbleBox?.removeAllViews()
+        messages = JSONArray()
+        val thread = currentThread()
+        val array = thread?.optJSONArray("messages") ?: JSONArray()
+        for (i in 0 until array.length()) {
+            val item = array.optJSONObject(i) ?: continue
+            val content = item.optString("content")
+            if (content.isBlank()) continue
+            val role = item.optString("role")
+            addBubble(content, fromUser = role == "user")
+            messages.put(JSONObject().apply {
+                put("role", role)
+                put("content", content)
+            })
+        }
+        if (messages.length() == 0) addBubble(GREETING, fromUser = false)
+        scrollToBottom()
+    }
+
+    private fun startNewThread() {
+        // 지금 대화는 이미 저장돼 있습니다. 빈 대화를 하나 더 만들어 그쪽으로 옮깁니다.
+        val thread = newThread()
+        threads.add(0, thread)
+        activeId = thread.optString("id")
+        saveStore()
+        renderThread()
+        try {
+            input.setText("")
+        } catch (t: Throwable) {
+        }
+    }
+
+    private fun showThreadList() {
+        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        var listDialog: android.app.AlertDialog? = null
+
+        val newBtn = TextView(activity).apply {
+            text = "＋ 새 대화"
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Skin.ACCENT)
+            setPadding(dp(4), dp(8), dp(4), dp(12))
+            isClickable = true
+            setOnClickListener {
+                try {
+                    listDialog?.dismiss()
+                } catch (t: Throwable) {
+                }
+                startNewThread()
+            }
+        }
+        body.addView(newBtn)
+
+        val ordered = ArrayList(threads)
+        ordered.sortByDescending { it.optLong("updatedAt") }
+        if (ordered.isEmpty()) {
+            body.addView(TextView(activity).apply {
+                text = "저장된 대화가 아직 없어요."
+                textSize = 13f
+                setTextColor(Skin.muted(activity))
+                setPadding(dp(4), dp(2), dp(4), dp(10))
+            })
+        }
+
+        for (thread in ordered) {
+            val id = thread.optString("id")
+            val title = thread.optString("title").ifBlank { "새 대화" }
+            val count = thread.optJSONArray("messages")?.length() ?: 0
+            val whenLabel = try {
+                SimpleDateFormat("M월 d일 HH:mm", Locale.KOREA).format(Date(thread.optLong("updatedAt")))
+            } catch (t: Throwable) {
+                ""
+            }
+            body.addView(View(activity).apply {
+                setBackgroundColor(Skin.divider(activity))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+            })
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(11), dp(2), dp(11))
+            }
+            val texts = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            texts.addView(TextView(activity).apply {
+                text = (if (id == activeId) "● " else "") + title.take(40)
+                textSize = 14f
+                setTypeface(Typeface.DEFAULT, if (id == activeId) Typeface.BOLD else Typeface.NORMAL)
+                setTextColor(if (id == activeId) Skin.ACCENT else Skin.text(activity))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            texts.addView(TextView(activity).apply {
+                text = whenLabel + " · " + (count / 2) + "번 대화"
+                textSize = 11.5f
+                setTextColor(Skin.muted(activity))
+                maxLines = 1
+            })
+            row.addView(texts)
+            val remove = TextView(activity).apply {
+                text = "✕"
+                textSize = 15f
+                setTextColor(Skin.muted(activity))
+                setPadding(dp(12), dp(4), dp(6), dp(4))
+                isClickable = true
+                setOnClickListener {
+                    try {
+                        listDialog?.dismiss()
+                    } catch (t: Throwable) {
+                    }
+                    deleteThread(id)
+                }
+            }
+            row.addView(remove)
+            row.setOnClickListener {
+                try {
+                    listDialog?.dismiss()
+                } catch (t: Throwable) {
+                }
+                switchThread(id)
+            }
+            body.addView(row)
+        }
+
+        listDialog = Dialogs.show(
+            activity,
+            "☰ 대화 목록",
+            body,
+            listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
+            maxHeightFraction = 0.7f
+        )
+    }
+
+    private fun switchThread(id: String) {
+        if (threads.none { it.optString("id") == id }) return
+        activeId = id
+        saveStore()
+        renderThread()
+    }
+
+    private fun deleteThread(id: String) {
+        threads.removeAll { it.optString("id") == id }
+        if (threads.isEmpty()) {
+            val fresh = newThread()
+            threads.add(fresh)
+            activeId = fresh.optString("id")
+        } else if (activeId == id) {
+            activeId = threads[0].optString("id")
+        }
+        saveStore()
+        renderThread()
+        toast("대화를 지웠어요")
     }
 
     // ---------------------------------------------------------------- bubbles
@@ -298,10 +615,44 @@ class AiChatDialog(private val activity: Activity) {
 
     private fun clearChat() {
         messages = JSONArray()
+        val thread = currentThread()
+        if (thread != null) {
+            thread.put("messages", JSONArray())
+            thread.put("title", "")
+            thread.put("updatedAt", System.currentTimeMillis())
+        }
+        saveStore()
         bubbleBox?.removeAllViews()
         addBubble("새 대화를 시작했어요. 무엇이든 물어보세요.", fromUser = false)
         input.setText("")
         toast("대화를 지웠어요")
+    }
+
+    // ---------------------------------------------------------------- 음성 입력 (v1.8.0)
+
+    /** 🎤: MainActivity 가 열어 준 음성 인식 화면에서 돌아온 글을 입력칸에 넣습니다. */
+    private fun startVoiceInput() {
+        val host = activity as? MainActivity
+        if (host == null) {
+            toast("이 화면에서는 음성 입력을 쓸 수 없어요")
+            return
+        }
+        host.startVoiceInput(this)
+    }
+
+    fun isOpen(): Boolean = dialog?.isShowing == true
+
+    /** 음성 인식 결과(한국어)를 입력칸 끝에 붙입니다. */
+    fun setVoiceText(text: String) {
+        if (text.isBlank()) return
+        try {
+            val existing = input.text?.toString()?.trim() ?: ""
+            val merged = if (existing.isEmpty()) text.trim() else existing + " " + text.trim()
+            input.setText(merged)
+            input.setSelection(merged.length)
+            input.requestFocus()
+        } catch (t: Throwable) {
+        }
     }
 
     // ---------------------------------------------------------------- models
@@ -370,6 +721,16 @@ class AiChatDialog(private val activity: Activity) {
             put("role", "user")
             put("content", text)
         })
+        val thread = currentThread()
+        if (thread != null) {
+            try {
+                if (thread.optString("title").isBlank()) {
+                    thread.put("title", text.replace('\n', ' ').take(24))
+                }
+                thread.put("updatedAt", System.currentTimeMillis())
+            } catch (t: Throwable) {
+            }
+        }
         trimHistory()
         input.setText("")
         busy = true
@@ -415,13 +776,30 @@ class AiChatDialog(private val activity: Activity) {
                         put("content", answer)
                     })
                     trimHistory()
+                    rememberInThread()
                 } else {
                     addBubble(failure ?: "답을 받지 못했어요. 잠시 뒤 다시 보내 주세요.", fromUser = false, typing = true)
+                    rememberInThread()
                 }
                 busy = false
                 sendBtn.alpha = 1f
             }
         }.start()
+    }
+
+    /** 방금 주고받은 대화를 지금 대화(스레드)에 넣고 파일에 저장합니다. */
+    private fun rememberInThread() {
+        val thread = currentThread() ?: return
+        val array = JSONArray()
+        for (i in 0 until messages.length()) {
+            messages.optJSONObject(i)?.let { array.put(it) }
+        }
+        try {
+            thread.put("messages", array)
+            thread.put("updatedAt", System.currentTimeMillis())
+            saveStore()
+        } catch (t: Throwable) {
+        }
     }
 
     /** 서버가 돌려준 오류를 사용자가 바로 알아들을 수 있는 한국어로 바꿉니다. */
@@ -457,5 +835,10 @@ class AiChatDialog(private val activity: Activity) {
             android.widget.Toast.makeText(activity, message, android.widget.Toast.LENGTH_SHORT).show()
         } catch (t: Throwable) {
         }
+    }
+
+    companion object {
+        /** 첫 인사는 짧게. 무료 한도 안내는 실제로 한도에 걸렸을 때만 보여 줍니다 (v1.8.0). */
+        private const val GREETING = "안녕하세요, 지니 AI예요. 무엇이든 물어보세요."
     }
 }

@@ -485,10 +485,13 @@ object Dialogs {
         dialog.setOnDismissListener { onDismiss?.invoke() }
         dialog.show()
         try {
-            dialog.window?.setLayout(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            // v1.8.0: 태블릿(12.7" 등)에서 창이 화면 끝까지 늘어나지 않게 폭을 제한합니다.
+            // 휴대폰에서는 화면의 92% 를 그대로 쓰고, 넓은 화면에서는 560dp 까지만 넓어집니다.
+            val metrics = activity.resources.displayMetrics
+            val byScreen = (metrics.widthPixels * 0.92f).toInt()
+            val byDp = Skin.dp(activity, 560)
+            val width = minOf(byScreen, byDp).coerceAtLeast(Skin.dp(activity, 260))
+            dialog.window?.setLayout(width, ViewGroup.LayoutParams.WRAP_CONTENT)
         } catch (t: Throwable) {
         }
         Skin.skin(outer)
