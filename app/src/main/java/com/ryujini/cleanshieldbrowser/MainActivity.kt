@@ -752,6 +752,29 @@ class MainActivity : Activity() {
         })
         bottomBar.addView(bottomButton("↻", 17f) { webView.reload() })
         bottomBar.addView(bottomButton("🏠", 16f) { goHome() })
+
+        // v1.9.0: 탭 개수 단추 — 크롬처럼 둥근 네모 테두리 안에 숫자만 넣고, 하단 바 가운데에 둡니다.
+        // (역할은 v1.8.0 그대로: 누르면 탭 바꾸기 창이 열립니다.)
+        tabBtn = TextView(this).apply {
+            text = tabs.size.toString()
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(muted)
+            background = tabBox(muted)
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER)
+            setOnClickListener { showTabSwitcher() }
+        }
+        val tabWrap = FrameLayout(this).apply {
+            // 글자 상자(22dp)보다 넓은 누름 영역을 주어, 가운데 배치하면서도 누르기 쉽게 합니다.
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
+            isClickable = true
+            setOnClickListener { showTabSwitcher() }
+            addView(tabBtn)
+        }
+        bottomBar.addView(tabWrap)
+
         bottomBar.addView(bottomButton("★", 16f) { showBookmarks() })
 
         translateBtn = bottomButton("🌐한", 11.5f) { onTranslateTap() }
@@ -765,23 +788,6 @@ class MainActivity : Activity() {
         ttsBtn = bottomButton("🔊", 14f) { onTtsTap() }
         ttsBtn.setTextColor(accent)
         bottomBar.addView(ttsBtn)
-
-        // v1.8.0: 탭 개수 단추 (작은 둥근 상자). 누르면 탭 바꾸기 창이 열립니다.
-        tabBtn = TextView(this).apply {
-            text = tabs.size.toString()
-            textSize = 12f
-            gravity = Gravity.CENTER
-            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(muted)
-            background = Skin.stroked(Skin.pill(this@MainActivity), Skin.divider(this@MainActivity), 9, this@MainActivity)
-            isClickable = true
-            layoutParams = LinearLayout.LayoutParams(dp(28), dp(30)).apply {
-                leftMargin = dp(2)
-                rightMargin = dp(4)
-            }
-            setOnClickListener { showTabSwitcher() }
-        }
-        bottomBar.addView(tabBtn)
 
         root.addView(topBar)
         root.addView(progressBar)
@@ -917,7 +923,27 @@ class MainActivity : Activity() {
     private fun updateTabButton() {
         if (!::tabBtn.isInitialized) return
         tabBtn.text = tabs.size.toString()
-        tabBtn.setTextColor(if (tabs.size > 1) accent else muted)
+        val color = if (tabs.size > 1) accent else muted
+        tabBtn.setTextColor(color)
+        tabBtn.background = tabBox(color)
+        // 두 자리 숫자도 22dp 상자 안에 들어가게 조금 줄입니다.
+        tabBtn.textSize = if (tabs.size > 9) 9.5f else 11f
+    }
+
+    /** v1.9.0: 탭 개수 단추의 둥근 네모 테두리 (1.6dp 선, 모서리 5dp). */
+    private fun tabBox(color: Int): GradientDrawable {
+        val stroke = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, 1.6f, resources.displayMetrics
+        ).toInt().coerceAtLeast(1)
+        val radius = TypedValue.applyDimension(
+            TypedValue.COMPLEX_UNIT_DIP, 5f, resources.displayMetrics
+        )
+        return GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            setColor(Color.TRANSPARENT)
+            cornerRadius = radius
+            setStroke(stroke, color)
+        }
     }
 
     /** 지금 탭의 상태(주소·보안 표시·번역 단추·다운로드 배지)를 화면에 맞춥니다. */
@@ -1525,6 +1551,12 @@ class MainActivity : Activity() {
         private var pill: TextView? = null
         private var pendingFill = false
 
+        /**
+         * v1.9.0: `꽉찬화면` 배율(1.25~1.35배). 이 배율까지는 한 손가락 위아래로
+         * 왼쪽=밝기, 오른쪽=볼륨을 바꾸고, 이보다 더 확대했을 때만 한 손가락 이동(팬)입니다.
+         */
+        private var fillScale = 1f
+
         /** 두 손가락 중심점의 직전 위치 (v1.7.0: 두 손가락 이동). */
         private var pinchX = 0f
         private var pinchY = 0f
@@ -1713,7 +1745,10 @@ class MainActivity : Activity() {
                 var fill = maxOf(holderW / fittedW.coerceAtLeast(1f), holderH / fittedH.coerceAtLeast(1f))
                 // 16:9 영상이 20:9 이상 긴 화면에 들어오면 1.25배보다 작게 잡히지 않게 합니다.
                 if (videoRatio in 1.5f..2.0f && holderRatio > 1.9f && fill < 1.25f) fill = 1.25f
-                setZoom(fill.coerceIn(1f, 5f))
+                val target = fill.coerceIn(1f, 5f)
+                // v1.9.0: 지금 화면의 꽉찬화면 배율을 기억해 두고, 밝기·볼륨 제스처의 한계로 씁니다.
+                fillScale = target
+                setZoom(target)
             }
         }
 
@@ -1767,7 +1802,8 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_MOVE -> {
                     // v1.8.0: 확대되지 않은 상태에서 한 손가락을 위아래로 끌면
                     // 왼쪽은 밝기, 오른쪽은 소리를 바꿉니다.
-                    if (zoom <= 1.05f && !scaleDetector.isInProgress && ev.pointerCount == 1) {
+                    // v1.9.0: `꽉찬화면`(1.25~1.35배)까지도 밝기·볼륨이 되도록 기준을 꽉찬화면 배율로 옮겼습니다.
+                    if (zoom <= fillScale + 0.05f && !scaleDetector.isInProgress && ev.pointerCount == 1) {
                         val dx = ev.x - gestureStartX
                         val dy = ev.y - gestureStartY
                         if (gestureMode == 0 && Math.abs(dy) > dp(12) && Math.abs(dy) > Math.abs(dx)) {
@@ -1787,7 +1823,9 @@ class MainActivity : Activity() {
                             return true
                         }
                     }
-                    if (!scaleDetector.isInProgress && zoom > 1f) {
+                    // v1.9.0: 한 손가락 이동(팬)은 꽉찬화면보다 더 확대했을 때만 합니다.
+                    // (꽉찬화면 안에서는 두 손가락으로 옮깁니다)
+                    if (!scaleDetector.isInProgress && zoom > fillScale + 0.05f) {
                         val dx = ev.x - lastX
                         val dy = ev.y - lastY
                         if (!moving && (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6))) moving = true
@@ -2922,8 +2960,10 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 🔄 새 버전 확인 (v1.7.0).
-     * GitHub 의 최신 릴리스 태그와 지금 버전을 견주어, 새 버전이 있으면 내려받아 설치합니다.
+     * 🔄 새 버전 확인 (v1.7.0 → v1.9.0).
+     * GitHub 의 최신 릴리스 태그와 지금 버전을 견주어, 새 버전이 있으면 내려받습니다.
+     * v1.9.0 부터는 앱 안에서 설치 화면을 열지 않고, 기본 내려받기로 APK 를 받아 알림으로 설치합니다.
+     * (REQUEST_INSTALL_PACKAGES 권한을 없애기 위해서입니다)
      */
     private fun checkForUpdate(status: TextView) {
         status.setTextColor(inkSoft)
@@ -2944,11 +2984,12 @@ class MainActivity : Activity() {
             status.setTextColor(accent)
             status.text = "새 버전 v" + info.version + " 이 있어요"
             val notes = info.notes.trim()
+            val installTip = "내려받기가 끝나면 알림을 눌러 설치해 주세요. 설정·즐겨찾기는 그대로 남습니다."
             val message = if (notes.isBlank()) {
-                "지금 버전 v" + current + " → 새 버전 v" + info.version + "\n\n" +
-                    "내려받아 설치하면 설정·즐겨찾기는 그대로 남습니다."
+                "지금 버전 v" + current + " → 새 버전 v" + info.version + "\n\n" + installTip
             } else {
-                "지금 버전 v" + current + " → 새 버전 v" + info.version + "\n\n" + notes.take(600)
+                "지금 버전 v" + current + " → 새 버전 v" + info.version + "\n\n" +
+                    notes.take(480) + "\n\n" + installTip
             }
             Dialogs.show(
                 this,
@@ -2961,7 +3002,7 @@ class MainActivity : Activity() {
                         DlgButton.Role.PRIMARY
                     ) {
                         status.setTextColor(inkSoft)
-                        Updater.downloadAndInstall(this, info, status) { url ->
+                        Updater.downloadUpdate(this, info, status) { url ->
                             try {
                                 webView.loadUrl(url)
                             } catch (t: Throwable) {
@@ -3964,11 +4005,8 @@ class MainActivity : Activity() {
         fun openAiChat() {
             handler.post {
                 try {
-                    // v1.8.0: 제미나이·클로바X 알약은 이 창을 닫고 그 사이트를 지금 탭에서 엽니다.
-                    AiChatDialog(this@MainActivity) { url ->
-                        allowedOnce.add(url)
-                        handler.post { webView.loadUrl(url) }
-                    }.show()
+                    // v1.9.0: 제미나이·클로바X 알약을 없애서 이제 지니 AI 대화만 엽니다.
+                    AiChatDialog(this@MainActivity).show()
                 } catch (t: Throwable) {
                     toast("AI 창을 열지 못했어요")
                 }

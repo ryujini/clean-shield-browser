@@ -14,8 +14,8 @@
         android:name="android.permission.READ_EXTERNAL_STORAGE"
         android:maxSdkVersion="32" />
 
-    <!-- v1.7.0: 앱 안에서 새 버전 APK 를 내려받아 설치 화면을 여는 데 씁니다. -->
-    <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
+    <!-- v1.9.0: 앱 안에서 APK 를 설치하지 않습니다(Play Protect '유해한 앱' 경고 원인 제거).
+         새 버전은 기본 내려받기로 받아 완료 알림으로 설치합니다. -->
 
     <!-- 읽어 주기(TTS) 엔진을 찾을 수 있도록 패키지 가시성을 열어 둡니다 (Android 11+). -->
     <queries>

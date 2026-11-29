@@ -46,11 +46,11 @@ import java.util.concurrent.TimeUnit
  *  - ☰ 목록 · + 새 대화: 지난 대화를 골라 이어 쓰고, 지우고, 새로 시작합니다.
  *  - 키보드가 올라와도 입력칸·전송 단추가 가려지지 않습니다(ime 인셋만큼 아래를 띄움).
  *  - 첫 인사말은 짧게. 무료 한도 안내는 실제로 한도에 걸렸을 때만 보여 줍니다.
- *  - 위쪽 알약 단추로 지니 AI · 제미나이 · 클로바X 를 오갑니다.
+ *
+ * v1.9.0: 위쪽의 지니 AI · 제미나이 · 클로바X 알약 단추를 없애고, 안에 든 지니 AI 대화만 남겼습니다.
  */
 class AiChatDialog(
-    private val activity: Activity,
-    private val onOpenSite: (String) -> Unit = {}
+    private val activity: Activity
 ) {
 
     private val handler = Handler(Looper.getMainLooper())
@@ -126,26 +126,8 @@ class AiChatDialog(
         header.addView(closeBtn)
         card.addView(header)
 
-        // --- 2줄: 지니 AI · 제미나이 · 클로바X (v1.8.0)
-        val pills = LinearLayout(activity).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, dp(8), 0, 0)
-        }
-        pills.addView(aiPill("지니 AI", true) {
-            toast("지금 지니 AI 와 대화하고 있어요")
-        })
-        pills.addView(aiPill("제미나이", false) {
-            dismiss()
-            onOpenSite("https://gemini.google.com")
-        })
-        pills.addView(aiPill("클로바X", false) {
-            dismiss()
-            onOpenSite("https://clova-x.naver.com")
-        })
-        card.addView(pills)
-
-        // --- 3줄: 모델 선택 · 지우기
+        // --- 2줄: 모델 선택 · 지우기
+        // (v1.9.0: 제미나이 · 클로바X 알약 단추는 없앴습니다. 안에 든 지니 AI 대화만 남깁니다.)
         val modelRow = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
@@ -321,25 +303,6 @@ class AiChatDialog(
             setTextColor(Skin.muted(activity))
             setPadding(dp(8), dp(6), dp(6), dp(6))
             isClickable = true
-            setOnClickListener { onClick() }
-        }
-    }
-
-    /** 지니 AI · 제미나이 · 클로바X 알약 단추. */
-    private fun aiPill(label: String, active: Boolean, onClick: () -> Unit): TextView {
-        return TextView(activity).apply {
-            text = label
-            textSize = 12.5f
-            gravity = Gravity.CENTER
-            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(if (active) Color.WHITE else Skin.muted(activity))
-            background = Skin.rounded(if (active) Skin.ACCENT else Skin.pill(activity), 14, activity)
-            setPadding(dp(12), dp(7), dp(12), dp(7))
-            isClickable = true
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(6) }
             setOnClickListener { onClick() }
         }
     }
