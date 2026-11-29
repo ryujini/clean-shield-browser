@@ -2039,9 +2039,13 @@ class MainActivity : Activity() {
     /**
      * 전체 화면 영상 확대 (v1.6.0, 요청 2).
      *
-     * 손가락 두 개로 1배에서 5배까지 확대하고, 확대된 동안에는 한 손가락으로 끌어 옮깁니다.
+     * 손가락 두 개로 1배에서 8배까지 확대하고, 확대된 동안에는 한 손가락으로 끌어 옮깁니다.
      * 사이트 플레이어가 핀치를 가로채는 경우가 있어 구석에 단추도 두었습니다.
-     * 단추는 1배 → 꽉 찬 화면 → 5배 순서로 돕니다.
+     * 단추는 1배 → 꽉 찬 화면 → 8배 순서로 돕니다(v2.1.2).
+     *
+     * v2.1.2: 단추는 계속 떠 있지 않고 2초 뒤에 사라집니다. 그리고 250ms 안에 10dp 도
+     * 움직이지 않은 짧은 누르기는 여기서 삼키지 않고 사이트 플레이어에 그대로 넘겨,
+     * 화면을 톡 누르면 재생/멈춤이 되게 했습니다.
      */
     private inner class FullscreenHolder(context: Context) : FrameLayout(context) {
 
@@ -2054,6 +2058,13 @@ class MainActivity : Activity() {
         private var lastY = 0f
         private var moving = false
         private var step = 0
+
+        // v2.1.2: 짧은 누르기(사이트에 그대로 넘길지)를 가늠하려고 두는 값들.
+        private var downAt = 0L
+        private var downX = 0f
+        private var downY = 0f
+        private var maxMove = 0f
+
         private var videoView: View? = null
         private var pill: TextView? = null
         private var pendingFill = false
@@ -2080,6 +2091,41 @@ class MainActivity : Activity() {
                 hud?.visibility = View.GONE
             } catch (t: Throwable) {
             }
+        }
+
+        /**
+         * v2.1.2: 배율 단추는 계속 떠 있지 않고 2초 뒤에 스르르 사라집니다.
+         * 전체 화면에 들어올 때·확대할 때·단추를 누를 때·화면을 짧게 누를 때만 잠깐 보입니다.
+         */
+        private val pillHide = Runnable {
+            val label = pill ?: return@Runnable
+            try {
+                label.animate().cancel()
+                label.animate().alpha(0f).setDuration(180).withEndAction(Runnable {
+                    try {
+                        if (label.alpha < 0.05f) label.visibility = View.GONE
+                    } catch (t: Throwable) {
+                    }
+                }).start()
+            } catch (t: Throwable) {
+                try {
+                    label.visibility = View.GONE
+                } catch (t2: Throwable) {
+                }
+            }
+        }
+
+        /** 배율 단추를 잠깐 보여 주고 2초 뒤에 숨깁니다. */
+        fun showPill() {
+            val label = pill ?: return
+            try {
+                label.animate().cancel()
+                label.alpha = 0.9f
+                label.visibility = View.VISIBLE
+            } catch (t: Throwable) {
+            }
+            removeCallbacks(pillHide)
+            postDelayed(pillHide, 2000)
         }
 
         /** 지금 창 밝기(0~1). 창 밝기가 -1(시스템 따름)이면 시스템 설정 값을 씁니다. */
@@ -2165,6 +2211,8 @@ class MainActivity : Activity() {
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 setZoom(zoom * detector.scaleFactor)
+                // 손가락으로 직접 키운 뒤에는 단추를 누르면 원래 크기로 돌아가게 합니다.
+                step = if (zoom > 1.02f) 2 else 0
                 // v1.7.0 (요청 11): 두 손가락을 함께 옴기면 그 움직임만큼 영상을 끌어 옮깁니다.
                 // (손가락 두 개로 확대하면서 동시에 이동하는, 사진 앱과 같은 방식)
                 if (zoom > 1f) {
@@ -2186,6 +2234,8 @@ class MainActivity : Activity() {
             videoView = view
             pill = pillView
             updateLabel()
+            // 전체 화면에 들어오면 단추를 잠깐 보여 주고 2초 뒤에 숨깁니다 (v2.1.2).
+            pillView.postDelayed({ showPill() }, 150)
         }
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
@@ -2197,13 +2247,11 @@ class MainActivity : Activity() {
             applyTransform()
         }
 
+        /**
+         * 단추를 누를 때마다 1배 → 꽉찬화면 → 8배 → 1배 로 돕니다 (v2.1.2).
+         * 손가락으로 확대해 둔 상태에서 누르면 곧바로 1배로 돌아갑니다.
+         */
         fun cycle() {
-            if (zoom > 1.05f) {
-                // 확대된 상태에서 누르면 원래 크기로 돌아갑니다.
-                step = 0
-                setZoom(1f)
-                return
-            }
             when (step) {
                 0 -> {
                     step = 1
@@ -2213,11 +2261,16 @@ class MainActivity : Activity() {
                         applyFillZoom()
                     }
                 }
-                else -> {
+                1 -> {
                     step = 2
-                    setZoom(5f)
+                    setZoom(8f)
+                }
+                else -> {
+                    step = 0
+                    setZoom(1f)
                 }
             }
+            showPill()
         }
 
         private fun applyFillZoom() {
@@ -2252,7 +2305,7 @@ class MainActivity : Activity() {
                 var fill = maxOf(holderW / fittedW.coerceAtLeast(1f), holderH / fittedH.coerceAtLeast(1f))
                 // 16:9 영상이 20:9 이상 긴 화면에 들어오면 1.25배보다 작게 잡히지 않게 합니다.
                 if (videoRatio in 1.5f..2.0f && holderRatio > 1.9f && fill < 1.25f) fill = 1.25f
-                val target = fill.coerceIn(1f, 5f)
+                val target = fill.coerceIn(1f, 8f)
                 // v1.9.0: 지금 화면의 꽉찬화면 배율을 기억해 두고, 밝기·볼륨 제스처의 한계로 씁니다.
                 fillScale = target
                 setZoom(target)
@@ -2260,7 +2313,7 @@ class MainActivity : Activity() {
         }
 
         fun setZoom(value: Float) {
-            zoom = value.coerceIn(1f, 5f)
+            zoom = value.coerceIn(1f, 8f)
             if (zoom <= 1.02f) {
                 zoom = 1f
                 transX = 0f
@@ -2268,6 +2321,8 @@ class MainActivity : Activity() {
                 step = 0
             }
             applyTransform()
+            // 확대할 때도 단추를 잠깐 보여 줍니다 (2초 뒤 사라짐, v2.1.2).
+            showPill()
         }
 
         private fun applyTransform() {
@@ -2289,7 +2344,7 @@ class MainActivity : Activity() {
         private fun updateLabel() {
             val text = when {
                 zoom <= 1.02f -> "⛶ 꽉찬화면"
-                zoom >= 4.9f -> "1x 되돌리기"
+                zoom >= 7.9f -> "1x 되돌리기"
                 else -> "×" + String.format(Locale.KOREA, "%.1f", zoom)
             }
             pill?.text = text
@@ -2301,12 +2356,19 @@ class MainActivity : Activity() {
                 MotionEvent.ACTION_DOWN -> {
                     lastX = ev.x
                     lastY = ev.y
+                    downX = ev.x
+                    downY = ev.y
+                    downAt = ev.eventTime
+                    maxMove = 0f
                     moving = false
                     gestureMode = 0
                     gestureStartX = ev.x
                     gestureStartY = ev.y
                 }
                 MotionEvent.ACTION_MOVE -> {
+                    // v2.1.2: 짧은 누르기인지 가늠하려고 손가락이 움직인 최대 거리를 잽니다.
+                    val moved = Math.hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()).toFloat()
+                    if (moved > maxMove) maxMove = moved
                     // v1.8.0: 확대되지 않은 상태에서 한 손가락을 위아래로 끌면
                     // 왼쪽은 밝기, 오른쪽은 소리를 바꿉니다.
                     // v1.9.0: `꽉찬화면`(1.25~1.35배)까지도 밝기·볼륨이 되도록 기준을 꽉찬화면 배율로 옮겼습니다.
@@ -2331,19 +2393,20 @@ class MainActivity : Activity() {
                         }
                     }
                     // v1.9.0: 한 손가락 이동(팬)은 꽉찬화면보다 더 확대했을 때만 합니다.
-                    // (꽉찬화면 안에서는 두 손가락으로 옮깁니다)
-                    if (!scaleDetector.isInProgress && zoom > fillScale + 0.05f) {
+                    // v2.1.2: 10dp 를 넘게 움직인 뒤에만 팬으로 잡아, 살짝 흔들린
+                    // 짧은 누르기가 여기서 삼켜지지 않게 했습니다.
+                    if (!scaleDetector.isInProgress && zoom > fillScale + 0.05f &&
+                        ev.pointerCount == 1 && maxMove > dp(10).toFloat()
+                    ) {
                         val dx = ev.x - lastX
                         val dy = ev.y - lastY
-                        if (!moving && (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6))) moving = true
-                        if (moving) {
-                            lastX = ev.x
-                            lastY = ev.y
-                            transX += dx
-                            transY += dy
-                            applyTransform()
-                            return true
-                        }
+                        moving = true
+                        lastX = ev.x
+                        lastY = ev.y
+                        transX += dx
+                        transY += dy
+                        applyTransform()
+                        return true
                     }
                     lastX = ev.x
                     lastY = ev.y
@@ -2358,6 +2421,15 @@ class MainActivity : Activity() {
                     if (moving) {
                         moving = false
                         return true
+                    }
+                    // v2.1.2: 250ms 안에 10dp 도 움직이지 않은 짧은 누르기는 여기서
+                    // 삼키지 않고 사이트 플레이어에 그대로 넘깁니다(재생/멈춤).
+                    // 배율 단추만 잠깐 다시 보여 줍니다.
+                    val elapsed = ev.eventTime - downAt
+                    if (ev.actionMasked == MotionEvent.ACTION_UP && ev.pointerCount == 1 &&
+                        !scaleDetector.isInProgress && elapsed in 0L..249L && maxMove < dp(10).toFloat()
+                    ) {
+                        showPill()
                     }
                 }
 
