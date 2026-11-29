@@ -69,6 +69,8 @@ class VideoPlayerDialog(
     private var startBrightness = 0.5f
     private var startVolume = 0.5f
     private var prepared = false
+    /** VideoView 가 만든 재생기. ⚡ 배속은 이 재생기에 겁니다 (v2.1.0). */
+    private var player: android.media.MediaPlayer? = null
     private var zoom = 1f
     private var fill = false
     private var locked = false
@@ -157,7 +159,7 @@ class VideoPlayerDialog(
         // --- 아래: 재생 막대 + 시간 + 단추 줄 --------------------------------
         val bottom = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(0x8C000000)
+            setBackgroundColor(0x8C000000.toInt())
             setPadding(dp(14), dp(10), dp(14), dp(8))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -231,7 +233,7 @@ class VideoPlayerDialog(
             textSize = 15f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = Skin.rounded(0x8C000000, 16, activity)
+            background = Skin.rounded(0x8C000000.toInt(), 16, activity)
             setPadding(dp(12), dp(8), dp(12), dp(8))
             visibility = View.GONE
             isClickable = true
@@ -331,18 +333,19 @@ class VideoPlayerDialog(
 
         try {
             video?.setVideoURI(uri)
-            video?.setOnPreparedListener { player ->
+            video?.setOnPreparedListener { mp ->
                 prepared = true
-                player.isLooping = false
+                player = mp
+                mp.isLooping = false
                 try {
-                    if (player.videoWidth > 0 && player.videoHeight > 0) {
-                        videoW = player.videoWidth
-                        videoH = player.videoHeight
+                    if (mp.videoWidth > 0 && mp.videoHeight > 0) {
+                        videoW = mp.videoWidth
+                        videoH = mp.videoHeight
                     }
                 } catch (t: Throwable) {
                 }
                 val total = try {
-                    player.duration
+                    mp.duration
                 } catch (t: Throwable) {
                     0
                 }
@@ -478,7 +481,8 @@ class VideoPlayerDialog(
             false
         }
         val applied = try {
-            video?.setPlaybackParams(PlaybackParams().setSpeed(speed))
+            val mp = player ?: return
+            mp.playbackParams = PlaybackParams().setSpeed(speed)
             true
         } catch (t: Throwable) {
             false
@@ -718,6 +722,7 @@ class VideoPlayerDialog(
             video?.stopPlayback()
         } catch (t: Throwable) {
         }
+        player = null
         try {
             video?.setOnPreparedListener(null)
         } catch (t: Throwable) {
