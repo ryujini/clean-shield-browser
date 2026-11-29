@@ -56,11 +56,17 @@ object StreamProbe {
     /**
      * Called from shouldInterceptRequest (background thread). Returns immediately; when the
      * probe finds a playlist, [onFound] runs on that background thread.
+     *
+     * v2.0.0 (요청 9): [gen] 은 이 요청이 일어난 페이지의 세대 번호입니다. 검사를 마치고 결과를
+     * 넣기 직전에 [isCurrent] 로 지금도 그 페이지인지 확인해, 페이지를 옮긴 뒤에 늦게 도착한
+     * 결과가 새 페이지의 영상 목록에 섞이지 않게 합니다.
      */
     fun maybeProbe(
         request: WebResourceRequest?,
         pageUrl: String,
         userAgent: String,
+        gen: Long,
+        isCurrent: (Long) -> Boolean,
         cookieFor: (String) -> String?,
         onFound: () -> Unit
     ) {
@@ -77,7 +83,7 @@ object StreamProbe {
 
         Thread {
             try {
-                probe(url, pageUrl, userAgent, cookieFor(url), onFound)
+                probe(url, pageUrl, userAgent, cookieFor(url), gen, isCurrent, onFound)
             } catch (t: Throwable) {
                 // A probe that fails changes nothing: the request itself went through normally.
             }
@@ -116,6 +122,8 @@ object StreamProbe {
         pageUrl: String,
         userAgent: String,
         cookie: String?,
+        gen: Long,
+        isCurrent: (Long) -> Boolean,
         onFound: () -> Unit
     ) {
         val builder = Request.Builder()
@@ -137,6 +145,8 @@ object StreamProbe {
             }
             val head = buffer.readUtf8()
             if (!head.trimStart().startsWith("#EXTM3U")) return
+            // 페이지를 옮겼으면 이 결과는 버립니다 (요청 9).
+            if (!isCurrent(gen)) return
 
             val keyLine = head.lines()
                 .map { it.trim() }

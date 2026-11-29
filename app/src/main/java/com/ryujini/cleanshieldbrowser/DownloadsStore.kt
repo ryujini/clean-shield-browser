@@ -3,6 +3,7 @@ package com.ryujini.cleanshieldbrowser
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ContentUris
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
@@ -241,6 +242,62 @@ object DownloadsStore {
             }
         }
         return removed
+    }
+
+    /**
+     * 이름 바꾸기 (v2.0.0, 요청 12).
+     *
+     * 새 이름에 확장자가 없으면 원래 확장자를 붙입니다.
+     *  - 앱이 만든 MediaStore 항목: DISPLAY_NAME 만 바꿉니다(파일 내용은 그대로).
+     *  - Download 폴더의 실제 파일: 같은 폴더 안에서 File.renameTo.
+     * 다른 앱이 만든 파일은 안드로이드가 막습니다(RecoverableSecurityException). 그때는 false 를
+     * 돌려주고 화면에서 시스템 파일 앱을 안내합니다.
+     */
+    fun rename(context: Context, file: DownloadedFile, newName: String): Boolean {
+        val target = withExtension(file.name, newName)
+        if (target.isBlank()) return false
+        if (target == file.name) return true
+        if (file.inMediaStore) {
+            try {
+                val values = ContentValues().apply {
+                    put(MediaStore.MediaColumns.DISPLAY_NAME, target)
+                }
+                if (context.contentResolver.update(file.uri, values, null, null) > 0) return true
+            } catch (t: Throwable) {
+                // RecoverableSecurityException: 다른 앱이 만든 파일이라 바꿀 수 없습니다.
+            }
+        }
+        val path = file.path
+        if (path != null) {
+            try {
+                val source = File(path)
+                val destination = File(source.parentFile, target)
+                if (!destination.exists() && source.renameTo(destination)) {
+                    // MediaStore 에도 같은 항목이 있으면 이름을 맞춰 둡니다.
+                    if (file.inMediaStore) {
+                        try {
+                            val values = ContentValues().apply {
+                                put(MediaStore.MediaColumns.DISPLAY_NAME, target)
+                            }
+                            context.contentResolver.update(file.uri, values, null, null)
+                        } catch (t: Throwable) {
+                        }
+                    }
+                    return true
+                }
+            } catch (t: Throwable) {
+            }
+        }
+        return false
+    }
+
+    /** 새 이름에 확장자가 없으면 원래 파일의 확장자를 붙입니다 (요청 12). */
+    fun withExtension(oldName: String, newName: String): String {
+        val clean = newName.trim().replace("/", "_").replace("\\", "_").trim()
+        if (clean.isBlank()) return ""
+        val oldExt = if (oldName.contains('.')) oldName.substringAfterLast('.') else ""
+        if (clean.contains('.') || oldExt.isBlank()) return clean
+        return clean + "." + oldExt
     }
 
     fun formatSize(bytes: Long): String {

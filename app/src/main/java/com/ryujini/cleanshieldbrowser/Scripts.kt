@@ -959,4 +959,95 @@ window.__csTtsExtract = function(){
     val RESET_VIDEO_STYLE = "(function(){try{var l=document.querySelectorAll('video');" +
         "for(var i=0;i<l.length;i++){var v=l[i];v.style.removeProperty('object-fit');" +
         "v.style.removeProperty('transform');}return 1;}catch(e){return 0;}})();"
+
+    // ------------------------------------------------------------------ v2.0.0
+
+    /**
+     * 링크를 꾹 누르면 뜨는 플로팅 미리보기(Peek) — 페이지 쪽 절반 (v2.0.0, 요청 8).
+     *
+     * 손가락을 누르고 있으면
+     *  - 0.5초에 window.CS.peekStart(url, title) 로 앱에 미리보기 창을 열어 달라고 하고,
+     *  - 1.3초까지 계속 누르고 있으면 window.CS.peekCommit(url) 로 그 주소를 바로 엽니다.
+     * 중간에 손을 떼면 미리보기 창은 열어 둔 채(앱의 닫기·바깥 누르기로 닫음) 두고,
+     * 20px 넘게 움직이면 스크롤로 보고 미리보기를 닫습니다.
+     * 길게 누른 뒤에 오는 짧은 클릭은 한 번 막아, 링크가 그대로 열리지 않게 합니다.
+     */
+    val PEEK = """
+(function(){
+  try{
+    if(window.__csPeekReady) return;
+    window.__csPeekReady = true;
+    var START = 500, COMMIT = 1300;
+    var t1 = null, t2 = null, el = null, x0 = 0, y0 = 0, shown = false, fired = false;
+
+    function clearTimers(){
+      if(t1){ clearTimeout(t1); t1 = null; }
+      if(t2){ clearTimeout(t2); t2 = null; }
+    }
+    function anchorOf(t){
+      while(t && t.tagName !== 'A'){ t = t.parentElement; }
+      return (t && t.tagName === 'A') ? t : null;
+    }
+    function isWeb(u){ return /^https?:/i.test(u || ''); }
+    function bridge(name, a, b){
+      try{ if(window.CS && window.CS[name]) window.CS[name](a, b || ''); }catch(e){}
+    }
+    function cancel(){
+      clearTimers();
+      if(shown) bridge('peekCancel');
+      shown = false; el = null;
+    }
+
+    document.addEventListener('touchstart', function(e){
+      if(e.touches && e.touches.length > 1){ cancel(); return; }
+      var a = anchorOf(e.target);
+      if(!a) return;
+      if(a.getAttribute('data-lp')) return;
+      var u = a.href || '';
+      if(!isWeb(u)) return;
+      clearTimers();
+      el = a; shown = false; fired = false;
+      var touch = e.touches && e.touches[0];
+      x0 = touch ? touch.clientX : 0;
+      y0 = touch ? touch.clientY : 0;
+      var title = (a.getAttribute('data-title') || a.textContent || '')
+        .replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '').slice(0, 120);
+      t1 = setTimeout(function(){
+        t1 = null;
+        if(!el) return;
+        shown = true; fired = true;
+        bridge('peekStart', u, title);
+      }, START);
+      t2 = setTimeout(function(){
+        t2 = null;
+        if(!el) return;
+        bridge('peekCommit', u);
+        el = null;
+      }, COMMIT);
+    }, {passive:true});
+
+    document.addEventListener('touchmove', function(e){
+      if(!el && !shown) return;
+      var touch = e.touches && e.touches[0];
+      if(!touch) return;
+      var dx = touch.clientX - x0, dy = touch.clientY - y0;
+      if(dx * dx + dy * dy > 400) cancel();
+    }, {passive:true});
+
+    ['touchend','touchcancel'].forEach(function(type){
+      document.addEventListener(type, function(){
+        clearTimers();
+        el = null;
+      }, {passive:true});
+    });
+
+    document.addEventListener('click', function(e){
+      if(!fired) return;
+      fired = false;
+      e.preventDefault();
+      e.stopPropagation();
+    }, true);
+  }catch(e){}
+})();
+""".trimIndent()
 }

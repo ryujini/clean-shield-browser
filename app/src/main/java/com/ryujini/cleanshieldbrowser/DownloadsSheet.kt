@@ -96,7 +96,7 @@ class DownloadsSheet(
         countLabel.text = if (total == 0) {
             "Download 폴더에서 받은 파일을 여기서 바로 열 수 있어요."
         } else {
-            "파일 " + total + "개 · 누르면 열기, 길게 누르면 잠금·삭제"
+            "파일 " + total + "개 · 누르면 열기, 길게 누르면 잠금·이름 바꾸기·삭제"
         }
 
         if (total == 0) {
@@ -193,6 +193,11 @@ class DownloadsSheet(
     // ------------------------------------------------------------- actions
 
     private fun openPublic(file: DownloadedFile) {
+        // v2.0.0 (요청 6): 영상 파일은 폰의 다른 앱 대신 지니브라우저 안 재생 창에서 엽니다.
+        if (VideoPlayerDialog.isVideoFile(file.name)) {
+            openVideo(file.name, file.uri)
+            return
+        }
         // v1.9.0: 설치 권한(REQUEST_INSTALL_PACKAGES)을 뺐으므로 앱이 APK 를 직접 설치 화면으로
         // 넘길 수 없습니다. 폰의 기본 파일 앱(다운로드 폴더)에서 눌러 설치하도록 안내합니다.
         if (file.name.endsWith(".apk", true)) {
@@ -210,6 +215,15 @@ class DownloadsSheet(
             ),
             "이 형식을 열 수 있는 앱을 찾지 못했어요.\n공유로 다른 앱에 보내거나, 시스템 파일 앱에서 열어 보세요."
         )
+    }
+
+    /** 앱 안 재생 창을 엽니다 (v2.0.0, 요청 6). */
+    private fun openVideo(name: String, uri: Uri) {
+        try {
+            VideoPlayerDialog(activity, name, uri).show()
+        } catch (t: Throwable) {
+            toast("영상을 열지 못했어요")
+        }
     }
 
     /** APK 는 앱 안에서 설치하지 않고, 폰의 기본 설치 화면으로 안내합니다 (v1.9.0). */
@@ -237,6 +251,7 @@ class DownloadsSheet(
             "🔒 4자리 비밀번호로 잠금" to { lockFile(file) },
             "📂 열기" to { openPublic(file) },
             "📤 공유" to { sharePublic(file) },
+            "✏️ 이름 바꾸기" to { renamePublic(file) },
             "🗑️ 삭제" to { confirmDeletePublic(file) }
         )
         menu = actionMenu(file.name, items) { menu?.dismiss() }
@@ -248,9 +263,77 @@ class DownloadsSheet(
             "🔓 잠금 해제" to { unlockFile(item) },
             "📂 비밀번호 입력하고 열기" to { openLocked(item) },
             "📤 비밀번호 입력하고 공유" to { shareLocked(item) },
+            "✏️ 이름 바꾸기" to { renameLocked(item) },
             "🗑️ 삭제" to { confirmDeleteLocked(item) }
         )
         menu = actionMenu(item.name, items) { menu?.dismiss() }
+    }
+
+    // ------------------------------------------------------------- rename (v2.0.0)
+
+    /** 공개 파일 이름 바꾸기 (요청 12). 다른 앱이 만든 파일은 안드로이드가 막습니다. */
+    private fun renamePublic(file: DownloadedFile) {
+        askRename(file.name) { name ->
+            if (DownloadsStore.rename(activity, file, name)) {
+                toast("이름을 바꿨어요")
+                reload()
+            } else {
+                Dialogs.note(
+                    activity,
+                    "이름을 바꾸지 못했어요",
+                    "다른 앱이 만든 파일이라 지니브라우저가 이름을 바꿀 수 없어요.\n" +
+                        "폰의 시스템 파일 앱에서 직접 바꿔 주세요."
+                )
+            }
+        }
+    }
+
+    /** 잠근 파일 이름 바꾸기 (요청 12). 앱 안 파일과 잠금 목록을 함께 바꿉니다. */
+    private fun renameLocked(item: LockedFile) {
+        askRename(item.name) { name ->
+            val changed = LockedStore.rename(activity, item, name)
+            if (changed != null) {
+                toast("이름을 바꿨어요")
+                reload()
+            } else {
+                toast("이름을 바꾸지 못했어요")
+            }
+        }
+    }
+
+    /** 새 이름을 받는 작은 입력창. 확장자를 빼면 알려 주고 원래 것을 붙입니다. */
+    private fun askRename(currentName: String, onApply: (String) -> Unit) {
+        val input = EditText(activity).apply {
+            setText(currentName)
+            textSize = 15f
+            setTextColor(Skin.text(activity))
+            setHintTextColor(Skin.muted(activity))
+            setSingleLine(true)
+            background = Skin.stroked(Skin.pill(activity), Skin.divider(activity), 14, activity)
+            setPadding(
+                Skin.dp(activity, 12), Skin.dp(activity, 11),
+                Skin.dp(activity, 12), Skin.dp(activity, 11)
+            )
+        }
+        try {
+            val base = currentName.substringBeforeLast('.', currentName)
+            input.setSelection(0, base.length)
+        } catch (t: Throwable) {
+        }
+        val dialog = Dialogs.show(
+            activity,
+            "✏️ 이름 바꾸기",
+            input,
+            listOf(
+                DlgButton("바꾸기", DlgButton.Role.PRIMARY) {
+                    val name = input.text?.toString()?.trim() ?: ""
+                    if (name.isBlank()) toast("새 이름을 넣어 주세요") else onApply(name)
+                },
+                DlgButton("취소")
+            ),
+            "확장자(.mp4 등)를 빼면 원래 것을 붙입니다.\n지금 이름: " + currentName
+        )
+        focusInput(input, dialog)
     }
 
     /** 줄을 길게 눌렀을 때 뜨는 동작 목록. 알약 버튼 대신 줄 목록으로 보여 줍니다. */
@@ -384,6 +467,11 @@ class DownloadsSheet(
             if (file == null) {
                 toast("파일을 찾지 못했어요")
                 reload()
+                return@askPin
+            }
+            // v2.0.0 (요청 6): 잠근 영상도 Download 폴더로 옮기지 않고 바로 앱 안에서 재생합니다.
+            if (VideoPlayerDialog.isVideoFile(item.name)) {
+                openVideo(item.name, file.uri)
                 return@askPin
             }
             if (!DownloadsStore.open(activity, file)) {

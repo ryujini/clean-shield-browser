@@ -28,21 +28,19 @@ object Reader {
     fun sentenceCount(text: String): Int = sentences(text).size
 
     /**
-     * 짧은 글은 요약하지 않고 그대로 읽는 기준 (v1.6.0).
+     * 요약하지 않고 그대로 읽는 글자 수 기준 (v2.0.0).
      *
-     * 판 글은 대개 1,500~2,500자에 짧은 줄이 30개 안팎입니다. 기사(긴 문단 30~60개)와
-     * 구분하려고 "글자 수" 뿐 아니라 "줄 수와 한 줄 평균 길이"도 함께 봅니다.
+     * v1.9.0 까지는 "1,500자 이하" 또는 "40줄 이하이면서 한 줄이 짧은 글"을 모두 짧은 글로 봐서,
+     * 판 글·블로그 글처럼 300자를 넘는 글도 요약 없이 통째로 읽혔습니다. 이제는 아주 짧은 글
+     * (300자 이하)만 그대로 읽고, 그보다 긴 글은 4~5문장으로 요약합니다.
      */
-    private const val SHORT_CHARS = 1500
-    private const val SHORT_LINES = 40
-    private const val SHORT_LINE_AVERAGE = 80
+    private const val SHORT_CHARS = 300
 
     /**
-     * 읽어 주기에 넘길 글 (v1.6.0).
+     * 읽어 주기에 넘길 글 (v2.0.0).
      *
-     * 판 같은 커뮤니티 글을 4~6문장으로 잘라 읽으면 문맥이 끊겨서 무슨 말인지 알 수 없습니다.
-     * 그래서 짧은 글(1,500자 이하, 또는 40줄 이하이면서 한 줄이 짧은 줄글)은 정리한 본문을
-     * 그대로 읽고, 긴 기사만 예전처럼 추출 요약합니다.
+     * 300자 이하의 아주 짧은 글만 정리한 본문을 그대로 읽고, 그보다 긴 기사·글은
+     * 추출 요약으로 4~5문장만 읽습니다. (요약을 끄면 [wholeReading] 으로 본문 전체를 읽습니다.)
      */
     fun forReading(text: String, maxSentences: Int = 5): String {
         val cleaned = normalize(text)
@@ -51,26 +49,27 @@ object Reader {
         return summarize(cleaned, maxSentences)
     }
 
-    /** 요약하지 않고 읽을 만한 길이인지. */
+    /** 요약하지 않고 본문을 그대로 읽을 때 넘길 글 (v2.0.0, TTS 요약 끔). */
+    fun wholeReading(text: String): String {
+        val cleaned = normalize(text)
+        if (cleaned.isEmpty()) return ""
+        return wholeForSpeech(cleaned, 20000)
+    }
+
+    /** 요약하지 않고 읽어도 되는 아주 짧은 글인지 (v2.0.0: 300자 이하). */
     fun isShort(text: String): Boolean {
-        if (text.length <= SHORT_CHARS) return true
-        val lines = text.split(Regex("\\n+")).map { it.trim() }.filter { it.isNotEmpty() }
-        if (lines.isEmpty()) return true
-        if (lines.size > SHORT_LINES) return false
-        val average = lines.sumOf { it.length }.toDouble() / lines.size
-        // 줄은 적은데 한 줄이 아주 길면 기사이므로 요약 대상입니다.
-        return average < SHORT_LINE_AVERAGE
+        return text.length <= SHORT_CHARS
     }
 
     /** 여러 줄로 된 짧은 글을 읽기 좋게 한 덩어리로 잇습니다(문단 사이만 띄웁니다). */
-    private fun wholeForSpeech(text: String): String {
+    private fun wholeForSpeech(text: String, limit: Int = 4000): String {
         val builder = StringBuilder()
         for (line in text.split(Regex("\\n+"))) {
             val piece = line.trim()
             if (piece.isEmpty()) continue
             if (builder.isNotEmpty()) builder.append(' ')
             builder.append(piece)
-            if (builder.length >= 4000) break
+            if (builder.length >= limit) break
         }
         return builder.toString().trim()
     }

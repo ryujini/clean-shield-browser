@@ -97,7 +97,10 @@ class MainActivity : Activity() {
     private lateinit var shieldBtn: TextView
     private lateinit var lockIcon: TextView
     private lateinit var adBadge: TextView
-    private lateinit var downloadBtn: TextView
+    /** v2.0.0: ⬇ 아이콘 + 작은 동그란 숫자 배지 (요청 13). */
+    private lateinit var downloadBtn: FrameLayout
+    private lateinit var downloadIcon: TextView
+    private lateinit var downloadBadge: TextView
     private lateinit var translateBtn: TextView
     private lateinit var enBtn: TextView
     private lateinit var ttsBtn: TextView
@@ -154,6 +157,22 @@ class MainActivity : Activity() {
     private var sniProxy: SniBypassProxy? = null
     private var proxyActive = false
 
+    /** v2.0.0: 링크를 꾹 눌렀을 때 뜨는 플로팅 미리보기(Peek). */
+    private var peekPanel: View? = null
+    private var peekWeb: WebView? = null
+    private var peekProgress: ProgressBar? = null
+
+    /** v2.0.0: 스크롤할 때 주소창·하단 바를 숨겼는지와, 그 판단에 쓰는 누적 거리(px). */
+    private var barsHidden = false
+    private var scrollAccum = 0
+
+    /** v2.0.0: 읽어 주기가 본문을 요약해서 읽을지 (기본 켜짐). */
+    private var ttsSummaryOn = true
+
+    /** v2.0.0: 취침 타이머 콤보 박스가 처음 값을 고르는 중인지 (알림이 잘못 뜨지 않게). */
+    private var sleepSpinnerReady = false
+    private var sleepSpinnerIndex = 0
+
     /** Hosts lifted from http:// to https:// this session, so a failure can fall back once. */
     private val httpsUpgradedHosts = HashSet<String>()
 
@@ -188,6 +207,9 @@ class MainActivity : Activity() {
     /** 열려 있는 다운로드 목록 창. 잠금 확인 뒤 새로 그릴 때 씁니다. */
     private var downloadsSheet: DownloadsSheet? = null
 
+    /** v2.0.0: 탭 바꾸기 카드 격자 창. 탭을 하나 닫은 뒤 격자를 다시 그릴 때 씁니다. */
+    private var tabSwitcherDialog: AlertDialog? = null
+
     /** 잠근 파일의 원본을 지우려고 안드로이드 확인을 기다리는 주소들. */
     private var pendingLockUris: List<Uri> = emptyList()
 
@@ -213,6 +235,7 @@ class MainActivity : Activity() {
         httpsFirstOn = prefs.getBoolean("httpsfirst", true)
         sniBypassOn = prefs.getBoolean("snibypass", true)
         swipeBackOn = prefs.getBoolean("swipeback", true)
+        ttsSummaryOn = prefs.getBoolean("tts_summary", true)
         prefs.getStringSet("allowed_hosts", null)?.let { allowedHosts.addAll(it) }
 
         window.statusBarColor = barBg
@@ -320,6 +343,10 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
+        if (peekPanel != null) {
+            hidePeek()
+            return
+        }
         if (quickPanel != null) {
             hideQuickPanel()
             return
@@ -474,7 +501,7 @@ class MainActivity : Activity() {
             emptyList()
         }
         val tops = try {
-            visitStats.top(5, pinnedRoots())
+            visitStats.top(5)
         } catch (t: Throwable) {
             emptyList()
         }
@@ -617,6 +644,270 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------------------------------------------------------- link peek (v2.0.0)
+
+    /**
+     * 링크를 꾹 누르면 뜨는 플로팅 미리보기 창 (요청 8).
+     *
+     * 화면의 82% 폭 · 65% 높이의 둥근 카드에 그 주소를 미리 읽어 보여 주고, 아래에
+     * [이동] [새 탭] [닫기] 단추를 둡니다. 바깥을 누르면 닫힙니다.
+     * 페이지 쪽 스크립트(Scripts.PEEK)가 0.5초에 이 창을 열고, 1.3초까지 계속 누르고 있으면
+     * [commitPeek] 으로 바로 그 주소를 엽니다.
+     */
+    private fun showPeek(url: String, title: String) {
+        if (isFinishing || isDestroyed) return
+        if (!this::contentHolder.isInitialized) return
+        if (url.isBlank() || !url.startsWith("http")) return
+        hidePeek()
+
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = Skin.rounded(Skin.dialogBg(this@MainActivity), 20, this@MainActivity)
+            elevation = dp(10).toFloat()
+            clipToOutline = true
+        }
+
+        val header = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(13), dp(9), dp(4), dp(4))
+        }
+        header.addView(TextView(this).apply {
+            text = title.ifBlank { compactUrl(url) }.take(64)
+            textSize = 12.5f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(ink)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        header.addView(TextView(this).apply {
+            text = "✕"
+            textSize = 14f
+            setTextColor(muted)
+            setPadding(dp(10), dp(4), dp(10), dp(4))
+            isClickable = true
+            setOnClickListener { hidePeek() }
+        })
+        panel.addView(header)
+
+        panel.addView(TextView(this).apply {
+            text = compactUrl(url).take(90)
+            textSize = 10.5f
+            setTextColor(muted)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.MIDDLE
+            setPadding(dp(13), 0, dp(13), dp(5))
+        })
+
+        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progress = 8
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2))
+        }
+        panel.addView(progress)
+
+        val frame = FrameLayout(this).apply {
+            setBackgroundColor(if (Skin.dark(this@MainActivity)) 0xFF0F1218.toInt() else Color.WHITE)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
+        }
+        val preview = WebView(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            setBackgroundColor(if (Skin.dark(this@MainActivity)) 0xFF0F1218.toInt() else Color.WHITE)
+        }
+        try {
+            val settings = preview.settings
+            settings.javaScriptEnabled = true
+            settings.domStorageEnabled = true
+            settings.loadWithOverviewMode = true
+            settings.useWideViewPort = true
+            settings.javaScriptCanOpenWindowsAutomatically = false
+            settings.mediaPlaybackRequiresUserGesture = true
+            settings.userAgentString = userAgentString.ifBlank { settings.userAgentString }
+        } catch (t: Throwable) {
+        }
+        preview.webChromeClient = object : WebChromeClient() {
+            override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                try {
+                    progress.progress = newProgress
+                } catch (t: Throwable) {
+                }
+            }
+        }
+        preview.webViewClient = object : WebViewClient() {
+            // 미리보기 안에서 다른 곳으로 넘어가지 않고, 이 링크만 보여 줍니다.
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+            @Deprecated("Deprecated in Java")
+            override fun shouldOverrideUrlLoading(view: WebView?, target: String?): Boolean = true
+        }
+        frame.addView(preview)
+        panel.addView(frame)
+
+        val actions = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.END or Gravity.CENTER_VERTICAL
+            setPadding(dp(9), dp(8), dp(9), dp(4))
+        }
+        actions.addView(peekButton("이동", DlgButton.Role.PRIMARY) {
+            commitPeek(url)
+        })
+        actions.addView(peekButton("새 탭", DlgButton.Role.SECONDARY) {
+            hidePeek()
+            openNewTab(url)
+        })
+        actions.addView(peekButton("닫기", DlgButton.Role.SECONDARY) {
+            hidePeek()
+        })
+        panel.addView(actions)
+
+        val layer = FrameLayout(this)
+        layer.addView(View(this).apply {
+            setBackgroundColor(0x66101418)
+            isClickable = true
+            setOnClickListener { hidePeek() }
+        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        val width = (contentHolder.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) * 82 / 100
+        val height = (contentHolder.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels) * 65 / 100
+        layer.addView(panel, FrameLayout.LayoutParams(width, height, Gravity.CENTER))
+        contentHolder.addView(layer, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        peekPanel = layer
+        peekWeb = preview
+        peekProgress = progress
+        Skin.skin(panel)
+        try {
+            preview.loadUrl(url)
+        } catch (t: Throwable) {
+        }
+    }
+
+    private fun peekButton(label: String, role: DlgButton.Role, onClick: () -> Unit): TextView {
+        val fill = if (role == DlgButton.Role.PRIMARY) accent else pillBg
+        val color = if (role == DlgButton.Role.PRIMARY) Color.WHITE else ink
+        return TextView(this).apply {
+            text = label
+            textSize = 12.5f
+            gravity = Gravity.CENTER
+            setTextColor(color)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            background = rounded(fill, dp(12))
+            setPadding(dp(14), dp(8), dp(14), dp(8))
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { leftMargin = dp(5) }
+            setOnClickListener { onClick() }
+        }
+    }
+
+    /** 미리보기에서 [이동]을 눌렀거나 1.3초를 넘게 누르고 있을 때: 그 주소를 지금 탭에서 엽니다. */
+    private fun commitPeek(url: String) {
+        hidePeek()
+        if (url.isBlank()) return
+        allowedOnce.add(url)
+        try {
+            urlBar.clearFocus()
+            val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+            imm.hideSoftInputFromWindow(urlBar.windowToken, 0)
+        } catch (t: Throwable) {
+        }
+        urlBar.setText(compactUrl(url))
+        webView.loadUrl(url)
+    }
+
+    private fun hidePeek() {
+        val panel = peekPanel ?: return
+        peekPanel = null
+        val preview = peekWeb
+        peekWeb = null
+        peekProgress = null
+        try {
+            contentHolder.removeView(panel)
+        } catch (t: Throwable) {
+        }
+        try {
+            preview?.stopLoading()
+            preview?.destroy()
+        } catch (t: Throwable) {
+        }
+    }
+
+    // ---------------------------------------------------------------- scroll bars (v2.0.0)
+
+    /** 이 탭이 지금 그 페이지를 계속 보여 주고 있는지. (늦게 온 영상 감지 결과를 버리는 기준) */
+    private fun isStillCurrent(view: WebView?, gen: Long): Boolean {
+        val tab = view as? ShieldWebView ?: return true
+        return tab.pageGen == gen
+    }
+
+    /**
+     * 페이지를 위아래로 스크롤할 때 주소창·하단 바를 숨기거나 보여 줍니다 (요청 11).
+     * 첫 화면·주소창에 입력 중일 때·전체 화면 영상에서는 건드리지 않습니다.
+     */
+    private fun onContentScroll(delta: Int) {
+        if (fullscreenHolder != null) return
+        if (isHomePage() || urlBar.hasFocus() || quickPanel != null || peekPanel != null) {
+            showBars()
+            return
+        }
+        if (delta > 0) {
+            scrollAccum = (scrollAccum + delta).coerceAtMost(dp(160))
+            if (!barsHidden && scrollAccum > dp(18)) hideBars()
+        } else {
+            scrollAccum = (scrollAccum + delta).coerceAtLeast(-dp(160))
+            if (barsHidden && scrollAccum < -dp(12)) showBars()
+        }
+        try {
+            if (webView.scrollY <= 0 && scrollAccum < 0) showBars()
+        } catch (t: Throwable) {
+        }
+    }
+
+    private fun hideBars() {
+        if (barsHidden) return
+        if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
+        if (topBar.visibility != View.VISIBLE && bottomBar.visibility != View.VISIBLE) return
+        barsHidden = true
+        val topHeight = topBar.height.toFloat()
+        val bottomHeight = bottomBar.height.toFloat()
+        topBar.animate().translationY(-if (topHeight > 0f) topHeight else dp(52).toFloat())
+            .setDuration(170).withEndAction {
+                if (barsHidden) topBar.visibility = View.GONE
+            }.start()
+        bottomBar.animate().translationY(if (bottomHeight > 0f) bottomHeight else dp(54).toFloat())
+            .setDuration(170).withEndAction {
+                if (barsHidden) bottomBar.visibility = View.GONE
+            }.start()
+    }
+
+    private fun showBars() {
+        scrollAccum = 0
+        if (!barsHidden) return
+        if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
+        barsHidden = false
+        topBar.visibility = View.VISIBLE
+        bottomBar.visibility = View.VISIBLE
+        topBar.animate().translationY(0f).setDuration(170).start()
+        bottomBar.animate().translationY(0f).setDuration(170).start()
+    }
+
+    /** 전체 화면에서 나올 때처럼 바를 바로 제자리에 돌려놓습니다. */
+    private fun resetBars() {
+        barsHidden = false
+        scrollAccum = 0
+        if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
+        topBar.animate().cancel()
+        bottomBar.animate().cancel()
+        topBar.translationY = 0f
+        bottomBar.translationY = 0f
+        topBar.visibility = View.VISIBLE
+        bottomBar.visibility = View.VISIBLE
+    }
+
     // ---------------------------------------------------------------- ui construction
 
     private fun buildUi() {
@@ -706,8 +997,45 @@ class MainActivity : Activity() {
             addView(adBadge)
         }
 
-        downloadBtn = barButton("⬇", 20f, 44)
-        downloadBtn.setOnClickListener { showVideoSheet() }
+        // v2.0.0 (요청 13): ⬇ 아이콘 오른쪽 아래에 작은 동그란 숫자 배지를 붙입니다.
+        // 두 자리(24)·세 자리(99+)도 배지가 글자에 맞춰 늘어나 잘리지 않습니다.
+        downloadIcon = TextView(this).apply {
+            text = "⬇"
+            textSize = 20f
+            gravity = Gravity.CENTER
+            setTextColor(barText)
+            isClickable = false
+            layoutParams = FrameLayout.LayoutParams(
+                dp(32), dp(40), Gravity.START or Gravity.CENTER_VERTICAL
+            )
+        }
+        downloadBadge = TextView(this).apply {
+            text = ""
+            textSize = 8.5f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            background = rounded(accent, dp(8))
+            includeFontPadding = false
+            setPadding(dp(2), 0, dp(2), 0)
+            minWidth = dp(15)
+            minHeight = dp(15)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.BOTTOM
+            ).apply {
+                rightMargin = dp(1)
+                bottomMargin = dp(3)
+            }
+        }
+        downloadBtn = FrameLayout(this).apply {
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(dp(44), dp(40))
+            addView(downloadIcon)
+            addView(downloadBadge)
+            setOnClickListener { showVideoSheet() }
+        }
 
         lockIcon = TextView(this).apply {
             text = ""
@@ -854,6 +1182,8 @@ class MainActivity : Activity() {
             setBackgroundColor(if (Skin.dark(this@MainActivity)) 0xFF0F1218.toInt() else Color.WHITE)
             keepPlayingInBackground = { (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0 }
             visibility = if (visible) View.VISIBLE else View.GONE
+            // v2.0.0 (요청 11): 이 탭을 위아래로 스크롤하면 주소창·하단 바를 숨기거나 보여 줍니다.
+            onScrollDelta = { delta -> if (this@MainActivity.tabs.getOrNull(activeIndex) === this) onContentScroll(delta) }
         }
         contentHolder.addView(view)
         tabs.add(view)
@@ -900,7 +1230,7 @@ class MainActivity : Activity() {
             url.isBlank() || url.startsWith(START_ORIGIN) || url.startsWith("data:")
         }
 
-        target.addJavascriptInterface(Bridge(), "CS")
+        target.addJavascriptInterface(Bridge(target), "CS")
         target.webViewClient = BrowserClient()
         target.webChromeClient = ChromeClient()
 
@@ -950,6 +1280,7 @@ class MainActivity : Activity() {
     /** 지금 탭의 상태(주소·보안 표시·번역 단추·다운로드 배지)를 화면에 맞춥니다. */
     private fun refreshActiveTabUi() {
         val view = activeTabOrNull() ?: return
+        showBars()
         pageUrl = view.url ?: ""
         translated = false
         translating = false
@@ -975,7 +1306,10 @@ class MainActivity : Activity() {
     private fun switchTab(index: Int) {
         if (index !in tabs.indices || index == activeIndex) return
         hideQuickPanel()
+        hidePeek()
         val previous = activeTabOrNull()
+        // v2.0.0 (요청 10): 떠나기 전에 그 탭의 지금 화면을 작은 그림으로 담아 둡니다.
+        captureThumbnail(previous)
         previous?.visibility = View.GONE
         activeIndex = index
         val target = tabs[index]
@@ -983,13 +1317,32 @@ class MainActivity : Activity() {
         refreshActiveTabUi()
     }
 
-    /** + 새 탭: 첫 화면으로 시작하는 탭을 하나 더 엽니다. */
-    private fun openNewTab() {
+    /** 탭의 지금 화면을 0.35배로 줄여 [ShieldWebView.thumbnail] 에 담습니다 (요청 10). */
+    private fun captureThumbnail(tab: ShieldWebView?) {
+        val view = tab ?: return
+        if (view.visibility != View.VISIBLE) return
+        if (view.width <= 0 || view.height <= 0) return
+        try {
+            val scale = 0.35f
+            val w = (view.width * scale).toInt().coerceAtLeast(1)
+            val h = (view.height * scale).toInt().coerceAtLeast(1)
+            val bitmap = Bitmap.createBitmap(w, h, Bitmap.Config.RGB_565)
+            val canvas = android.graphics.Canvas(bitmap)
+            canvas.scale(scale, scale)
+            view.draw(canvas)
+            view.thumbnail = bitmap
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** + 새 탭: 첫 화면으로 시작하는 탭을 하나 더 엽니다. [url] 을 주면 그 주소로 시작합니다. */
+    private fun openNewTab(url: String? = null) {
         if (tabs.size >= MAX_TABS) {
             toast("탭은 " + MAX_TABS + "개까지 열 수 있어요")
             return
         }
         hideQuickPanel()
+        hidePeek()
         val previous = activeTabOrNull()
         val view = createTab(visible = false)
         previous?.visibility = View.GONE
@@ -1001,7 +1354,11 @@ class MainActivity : Activity() {
         updateTabButton()
         applyWebTheme()
         applyTextZoom()
-        view.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
+        if (url.isNullOrBlank()) {
+            view.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
+        } else {
+            view.loadUrl(url)
+        }
     }
 
     /**
@@ -1038,97 +1395,184 @@ class MainActivity : Activity() {
         refreshActiveTabUi()
     }
 
-    /** 탭 바꾸기 창: 열린 탭을 제목·주소와 함께 보여 주고, 고르거나 닫거나 새로 엽니다. */
+    /**
+     * 탭 바꾸기 창 (v2.0.0, 요청 10).
+     *
+     * v1.9.0 까지는 글자 목록이었습니다. 이제는 삼성 인터넷처럼 탭마다 그 화면을 작은 그림으로
+     * 보여 주는 카드 격자입니다. 휴대폰은 2열, 태블릿(600dp 이상)은 4열이고, 지금 탭은
+     * 강조색 테두리로 구분합니다. 카드 오른쪽 위 ✕ 로 닫고, 아래 ＋ 새 탭으로 하나 더 엽니다.
+     */
     private fun showTabSwitcher() {
         if (isFinishing || isDestroyed) return
+        hidePeek()
+        captureThumbnail(activeTabOrNull())
+
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        var dialog: AlertDialog? = null
+        val columns = if (resources.configuration.screenWidthDp >= 600) 4 else 2
+
+        var row: LinearLayout? = null
+        for ((index, tab) in tabs.withIndex()) {
+            if (index % columns == 0) {
+                row = LinearLayout(this).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.TOP
+                }
+                body.addView(row)
+            }
+            row?.addView(tabCard(index, tab, columns))
+        }
+        // 마지막 줄을 카드 수에 맞춰 빈 칸으로 메워, 카드 폭이 위 줄과 같게 합니다.
+        val rest = tabs.size % columns
+        if (rest != 0) {
+            for (i in rest until columns) {
+                row?.addView(View(this).apply {
+                    layoutParams = LinearLayout.LayoutParams(0, 1, 1f).apply {
+                        leftMargin = dp(4)
+                        rightMargin = dp(4)
+                    }
+                })
+            }
+        }
 
         body.addView(TextView(this).apply {
             text = "＋ 새 탭"
-            textSize = 14f
+            textSize = 13.5f
+            gravity = Gravity.CENTER
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(accent)
-            setPadding(dp(4), dp(6), dp(4), dp(12))
+            background = Skin.stroked(pillBg, Skin.divider(this@MainActivity), 14, this@MainActivity)
+            setPadding(0, dp(11), 0, dp(11))
             isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+                topMargin = dp(6)
+            }
             setOnClickListener {
                 try {
-                    dialog?.dismiss()
+                    tabSwitcherDialog?.dismiss()
                 } catch (t: Throwable) {
                 }
                 openNewTab()
             }
         })
 
-        for ((index, tab) in tabs.withIndex()) {
-            val home = isTabHome(tab)
-            val title = tab.title?.takeIf { it.isNotBlank() } ?: if (home) "첫 화면" else "새 탭"
-            val url = tab.url ?: ""
-            val active = index == activeIndex
-            body.addView(View(this).apply {
-                setBackgroundColor(Skin.divider(this@MainActivity))
-                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
-            })
-            val row = LinearLayout(this).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(4), dp(11), dp(2), dp(11))
-            }
-            val texts = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-            texts.addView(TextView(this).apply {
-                text = (if (active) "● " else "") + title.take(50)
-                textSize = 14f
-                setTypeface(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
-                setTextColor(if (active) accent else ink)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.END
-            })
-            texts.addView(TextView(this).apply {
-                text = when {
-                    home -> "첫 화면"
-                    url.startsWith("data:") -> "첫 화면"
-                    else -> compactUrl(url).take(80)
-                }
-                textSize = 11.5f
-                setTextColor(inkSoft)
-                maxLines = 1
-                ellipsize = TextUtils.TruncateAt.MIDDLE
-            })
-            row.addView(texts)
-            row.addView(TextView(this).apply {
-                text = "✕"
-                textSize = 15f
-                setTextColor(muted)
-                setPadding(dp(12), dp(4), dp(6), dp(4))
-                isClickable = true
-                setOnClickListener {
-                    try {
-                        dialog?.dismiss()
-                    } catch (t: Throwable) {
-                    }
-                    closeTab(index)
-                }
-            })
-            row.setOnClickListener {
-                try {
-                    dialog?.dismiss()
-                } catch (t: Throwable) {
-                }
-                switchTab(index)
-            }
-            body.addView(row)
-        }
-
-        dialog = Dialogs.show(
+        tabSwitcherDialog = Dialogs.show(
             this,
             "탭 " + tabs.size + "개",
             body,
             listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
-            maxHeightFraction = 0.7f
+            maxHeightFraction = 0.8f
         )
+    }
+
+    /** 탭 하나를 카드(그림 + 제목 + ✕)로 그립니다. */
+    private fun tabCard(index: Int, tab: ShieldWebView, columns: Int): View {
+        val active = index == activeIndex
+        val home = isTabHome(tab)
+        val title = tab.title?.takeIf { it.isNotBlank() } ?: if (home) "첫 화면" else "새 탭"
+        val thumbHeight = if (columns >= 4) dp(150) else dp(122)
+
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                leftMargin = dp(4)
+                rightMargin = dp(4)
+                topMargin = dp(3)
+                bottomMargin = dp(4)
+            }
+        }
+
+        val frame = FrameLayout(this).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, thumbHeight)
+            background = if (active) {
+                Skin.stroked(Skin.pill(this@MainActivity), accent, 13, this@MainActivity)
+            } else {
+                Skin.stroked(Skin.pill(this@MainActivity), Skin.divider(this@MainActivity), 13, this@MainActivity)
+            }
+            clipToOutline = true
+        }
+
+        val shot = tab.thumbnail
+        if (shot != null) {
+            frame.addView(android.widget.ImageView(this).apply {
+                setImageBitmap(shot)
+                scaleType = android.widget.ImageView.ScaleType.CENTER_CROP
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            })
+        } else {
+            // 아직 그림이 없는 탭(방금 연 탭·홈)은 제목 첫 글자와 🌐 로 채웁니다.
+            val placeholder = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                setPadding(dp(4), dp(4), dp(4), dp(4))
+            }
+            placeholder.addView(TextView(this).apply {
+                text = if (home) "🏠" else "🌐"
+                textSize = 22f
+                gravity = Gravity.CENTER
+                setTextColor(muted)
+            })
+            placeholder.addView(TextView(this).apply {
+                text = title.take(12)
+                textSize = 10.5f
+                gravity = Gravity.CENTER
+                setTextColor(muted)
+                maxLines = 2
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            frame.addView(placeholder)
+        }
+
+        // 카드 오른쪽 위 동그로운 ✕ (누르면 그 탭을 닫습니다).
+        frame.addView(TextView(this).apply {
+            text = "✕"
+            textSize = 11f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = rounded(0xAA1B2130.toInt(), dp(11))
+            layoutParams = FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP or Gravity.END).apply {
+                rightMargin = dp(4)
+                topMargin = dp(4)
+            }
+            isClickable = true
+            setOnClickListener {
+                try {
+                    tabSwitcherDialog?.dismiss()
+                } catch (t: Throwable) {
+                }
+                closeTab(index)
+                // 하나 닫은 뒤에도 격자를 이어서 보여 주어 여러 탭을 연달아 닫을 수 있게 합니다.
+                handler.postDelayed({ if (!isFinishing && !isDestroyed) showTabSwitcher() }, 200)
+            }
+        })
+
+        frame.setOnClickListener {
+            try {
+                tabSwitcherDialog?.dismiss()
+            } catch (t: Throwable) {
+            }
+            switchTab(index)
+        }
+        card.addView(frame)
+
+        card.addView(TextView(this).apply {
+            text = (if (active) "● " else "") + title
+            textSize = 11.5f
+            setTypeface(Typeface.DEFAULT, if (active) Typeface.BOLD else Typeface.NORMAL)
+            setTextColor(if (active) accent else ink)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), dp(5), dp(2), 0)
+        })
+        return card
     }
 
     private fun isTabHome(tab: ShieldWebView): Boolean {
@@ -1240,11 +1684,15 @@ class MainActivity : Activity() {
             }
             if (adBlockOn && VideoRegistry.detectNetwork(url)) {
                 handler.post { updateDownloadButton() }
-            }            // Playlists that carry no ".m3u8" in their address are checked by content.
+            }
+            // Playlists that carry no ".m3u8" in their address are checked by content.
+            val genNow = (view as? ShieldWebView)?.pageGen ?: 0L
             StreamProbe.maybeProbe(
                 request,
                 pageUrl,
                 userAgentString,
+                genNow,
+                { gen -> isStillCurrent(view, gen) },
                 { target -> CookieManager.getInstance().getCookie(target) }
             ) {
                 handler.post { updateDownloadButton() }
@@ -1259,6 +1707,13 @@ class MainActivity : Activity() {
 
         override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
             super.onPageStarted(view, url, favicon)
+            // v2.0.0 (요청 9): 이 탭의 페이지 세대 번호를 올려, 늦게 도착한 이전 페이지의
+            // 영상 감지 결과가 지금 페이지에 섞이지 않게 합니다.
+            (view as? ShieldWebView)?.let { it.pageGen = it.pageGen + 1 }
+            // 새 페이지로 가면 주소창·하단 바를 다시 보여 주고, 감지해 둔 영상을 비웁니다.
+            if (isActiveView(view)) {
+                showBars()
+            }
             // 배경 탭은 화면(주소창·번역 단추·보안 표시)을 건드리지 않습니다 (v1.8.0).
             if (!isActiveView(view)) return
             pageUrl = url ?: ""
@@ -1305,6 +1760,8 @@ class MainActivity : Activity() {
             if (!isActiveView(view)) return
             if (url.isNullOrBlank() || isReload) return
             if (url == pageUrl) return
+            // 한 페이지 안에서 주소만 바꾼 이동도 새 페이지로 보고 세대 번호를 올립니다 (요청 9).
+            (view as? ShieldWebView)?.let { it.pageGen = it.pageGen + 1 }
             pageUrl = url
             clearDetectedMedia()
             updateSecurityIcon(pageUrl)
@@ -1506,8 +1963,7 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
         }
         customViewCallback = null
-        topBar.visibility = View.VISIBLE
-        bottomBar.visibility = View.VISIBLE
+        resetBars()
         // v1.8.0: 손으로 바꾼 밝기를 원래 창 밝기로 되돌립니다.
         try {
             val attrs = window.attributes
@@ -2002,6 +2458,12 @@ class MainActivity : Activity() {
             target.evaluateJavascript(Scripts.TRANSLATE, null)
             target.evaluateJavascript(Scripts.TTS_EXTRACT, null)
             target.evaluateJavascript(Scripts.EN_FIELD, null)
+            // v2.0.0: 실제 웹페이지에서만 링크를 꾹 눌러 미리보기(Peek)를 쓸 수 있게 합니다.
+            // (우리 첫 화면의 카드는 앱이 직접 길게 누르기를 받으므로 빠집니다.)
+            val peekPage = target.url ?: pageUrl
+            if (!peekPage.startsWith(START_ORIGIN) && !peekPage.startsWith("data:")) {
+                target.evaluateJavascript(Scripts.PEEK, null)
+            }
             val page = target.url ?: pageUrl
             if (AdBlocker.isYouTubeHost(AdBlocker.hostOfUrl(page))) {
                 target.evaluateJavascript(Scripts.youtube(backgroundPlayOn), null)
@@ -2387,7 +2849,11 @@ class MainActivity : Activity() {
     /** 🏠: back to the browser's own start page (the one shown when the app opens). */
     private fun goHome() {
         hideQuickPanel()
+        hidePeek()
         clearDetectedMedia()
+        // v2.0.0 (요청 9): 홈으로 가면 세대 번호를 올려 이전 페이지의 감지 결과를 버립니다.
+        activeTabOrNull()?.let { it.pageGen = it.pageGen + 1 }
+        showBars()
         translated = false
         translating = false
         updateTranslateButton()
@@ -2424,7 +2890,7 @@ class MainActivity : Activity() {
             fontScale = Skin.scalePercent(this),
             favorites = favorites(),
             top = try {
-                visitStats.top(5, pinnedRoots())
+                visitStats.top(5)
             } catch (t: Throwable) {
                 emptyList()
             },
@@ -2489,17 +2955,6 @@ class MainActivity : Activity() {
         return out
     }
 
-    /** TOP 5 에서 뺄 사이트(이미 즐겨찾기에 있는 곳) 의 루트 도메인. */
-    private fun pinnedRoots(): Set<String> {
-        val roots = HashSet<String>()
-        for (fav in favorites()) {
-            val host = AdBlocker.hostOfUrl(fav.url)
-            val root = AdBlocker.rootDomain(host)
-            if (root.isNotBlank()) roots.add(root)
-        }
-        return roots
-    }
-
     private fun showHomeLongPress(kind: String, url: String, title: String) {
         if (isFinishing || isDestroyed) return
         if (url.isBlank()) return
@@ -2512,7 +2967,7 @@ class MainActivity : Activity() {
                 label,
                 null,
                 listOf(
-                    DlgButton("☆ 즐겨찾기에서 빼기", DlgButton.Role.DANGER) {
+                    DlgButton("☆ 빼기", DlgButton.Role.DANGER) {
                         if (isPin) {
                             savePins(loadPins().filter { it.url != url })
                         } else {
@@ -2524,7 +2979,7 @@ class MainActivity : Activity() {
                         refreshHomeIfShown()
                     },
                     DlgButton("열기", DlgButton.Role.PRIMARY) { webView.loadUrl(url) },
-                    DlgButton("닫기")
+                    DlgButton("✕")
                 ),
                 host + "\n\n즐겨찾기에서 뺄까요?"
             )
@@ -2535,13 +2990,13 @@ class MainActivity : Activity() {
             label,
             null,
             listOf(
-                DlgButton("⭐ 즐겨찾기 추가", DlgButton.Role.PRIMARY) {
+                DlgButton("⭐ 추가", DlgButton.Role.PRIMARY) {
                     addPin(label, url)
                 },
-                DlgButton("🗑️ 목록에서 삭제", DlgButton.Role.DANGER) {
+                DlgButton("🗑️ 삭제", DlgButton.Role.DANGER) {
                     removeVisit(url)
                 },
-                DlgButton("닫기")
+                DlgButton("✕")
             ),
             host + "\n\n이 사이트를 어떻게 할까요?"
         )
@@ -2809,18 +3264,22 @@ class MainActivity : Activity() {
             }
         }
         sleepSpinner.setSelection(selectedIndex)
-        var sleepReady = false
+        // v2.0.0 (요청 5): 처음 값을 고를 때 오는 콜백이 "취침 타이머를 껐어요" 를 띄우지 않도록,
+        // 창이 뜬 뒤에야 비로소 사용자의 선택으로 받아들입니다.
+        sleepSpinnerReady = false
+        sleepSpinnerIndex = selectedIndex
         sleepSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
             override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
-                if (!sleepReady) return
+                if (!sleepSpinnerReady) return
+                if (position == sleepSpinnerIndex) return
                 val minutes = sleepMinutes.getOrNull(position) ?: return
+                sleepSpinnerIndex = position
                 setSleepTimer(minutes)
                 sleepCountdown.text = sleepRowLabel()
             }
 
             override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
         }
-        sleepReady = true
         sleepRow.addView(sleepSpinner)
         box.addView(sleepRow)
         box.addView(TextView(this).apply {
@@ -2841,6 +3300,20 @@ class MainActivity : Activity() {
         ) { on ->
             swipeBackOn = on
             save("swipeback", on)
+        }
+
+        // --- v2.0.0 (요청 1): 읽어 주기 요약
+        addSwitch(
+            "🔊 TTS 요약해서 읽기",
+            ttsSummaryOn,
+            "300자가 넘는 글은 4~5문장으로 줄여 읽습니다. 끄면 본문을 통째로 읽어요"
+        ) { on ->
+            ttsSummaryOn = on
+            save("tts_summary", on)
+            toast(
+                if (on) "이제 300자가 넘는 글은 4~5문장으로 요약해 읽어요"
+                else "이제 본문을 통째로 읽어요"
+            )
         }
 
         // --- v1.7.0: 새 버전 확인 · 설치
@@ -2931,6 +3404,8 @@ class MainActivity : Activity() {
             listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
             maxHeightFraction = 0.72f
         )
+        // 콤보 박스의 첫 선택 콜백(창이 뜨면서 한 번 오는 것)이 끝난 뒤에 사용자의 선택으로 봅니다.
+        handler.postDelayed({ sleepSpinnerReady = true }, 450)
     }
 
     /** 설정에서 "이름 · 값" 한 줄. 누르면 고를 수 있는 창이 뜹니다. */
@@ -3091,8 +3566,11 @@ class MainActivity : Activity() {
 
     private fun setSleepTimer(minutes: Int) {
         if (minutes <= 0) {
+            // v2.0.0 (요청 5): 걸려 있던 타이머가 없을 때는 "껐어요" 안내를 띄우지 않습니다.
+            val wasActive = sleepUntil() > 0
             prefs.edit().remove("sleep_until").apply()
             sleepLabel?.text = "끄기"
+            if (!wasActive) return
             if (sleepRemainingMs() <= 0 && !isYouTubePage()) stopBackgroundPlayService()
             toast("취침 타이머를 껐어요")
             return
@@ -3307,16 +3785,25 @@ class MainActivity : Activity() {
     }
 
     private fun updateDownloadButton() {
+        if (!::downloadIcon.isInitialized) return
         val count = VideoRegistry.size()
-        if (count > 0) {
-            downloadBtn.text = "⬇ " + count
-            downloadBtn.setTextColor(accent)
-        } else if (VideoRegistry.unsupported() != null) {
-            downloadBtn.text = "⬇ !"
-            downloadBtn.setTextColor(0xFFE0A030.toInt())
-        } else {
-            downloadBtn.text = "⬇"
-            downloadBtn.setTextColor(muted)
+        when {
+            count > 0 -> {
+                downloadIcon.setTextColor(accent)
+                downloadBadge.background = rounded(accent, dp(8))
+                downloadBadge.text = if (count > 99) "99+" else count.toString()
+                downloadBadge.visibility = View.VISIBLE
+            }
+            VideoRegistry.unsupported() != null -> {
+                downloadIcon.setTextColor(0xFFE0A030.toInt())
+                downloadBadge.background = rounded(0xFFE0A030.toInt(), dp(8))
+                downloadBadge.text = "!"
+                downloadBadge.visibility = View.VISIBLE
+            }
+            else -> {
+                downloadIcon.setTextColor(muted)
+                downloadBadge.visibility = View.GONE
+            }
         }
     }
 
@@ -3616,7 +4103,8 @@ class MainActivity : Activity() {
     private fun speakBody(body: String, token: Int) {
         if (token != ttsToken) return
         val short = Reader.isShort(body)
-        val text = Reader.forReading(body)
+        val summarize = ttsSummaryOn && !short
+        val text = if (summarize) Reader.forReading(body) else Reader.wholeReading(body)
         if (text.isBlank()) {
             ttsBusy = false
             updateTtsButton()
@@ -3631,7 +4119,7 @@ class MainActivity : Activity() {
             return
         }
         toast(
-            if (short) "본문을 그대로 읽어 드려요"
+            if (!summarize) "본문을 그대로 읽어 드려요"
             else "본문 " + Reader.sentenceCount(text) + "문장으로 요약해 읽어 드려요"
         )
     }
@@ -3972,16 +4460,21 @@ class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- js bridge
 
-    private inner class Bridge {
+    private inner class Bridge(private val tab: ShieldWebView) {
 
         @JavascriptInterface
         fun onMedia(json: String) {
             if (json.length > 400000) return
-            try {
-                VideoRegistry.addFromJson(json)
-            } catch (t: Throwable) {
+            // v2.0.0 (요청 9): 이 페이지의 세대 번호를 기억해 두고, 처리할 때도 같은 페이지인지 봅니다.
+            val gen = tab.pageGen
+            handler.post {
+                if (tab.pageGen != gen) return@post
+                try {
+                    VideoRegistry.addFromJson(json)
+                } catch (t: Throwable) {
+                }
+                updateDownloadButton()
             }
-            handler.post { updateDownloadButton() }
         }
 
         @JavascriptInterface
@@ -4028,17 +4521,52 @@ class MainActivity : Activity() {
             handler.post { showHomeLongPress(kind, url, title) }
         }
 
+        /** v2.0.0: 링크를 0.5초 꾹 누르면 플로팅 미리보기를 열어 달라고 알려 줍니다. */
+        @JavascriptInterface
+        fun peekStart(url: String, title: String) {
+            if (url.length > 2000 || title.length > 200) return
+            if (!url.startsWith("http")) return
+            handler.post { showPeek(url, title) }
+        }
+
+        /** v2.0.0: 1.3초까지 계속 누르고 있으면 미리보기 대신 그 주소로 바로 갑니다. */
+        @JavascriptInterface
+        fun peekCommit(url: String) {
+            if (url.length > 2000) return
+            if (!url.startsWith("http")) return
+            handler.post { commitPeek(url) }
+        }
+
+        /** v2.0.0: 스크롤처럼 손가락이 움직였을 때 미리보기를 닫습니다. */
+        @JavascriptInterface
+        fun peekCancel() {
+            handler.post { hidePeek() }
+        }
+
         /** The page's video plays from a blob: address (MSE); nothing to download by URL. */
         @JavascriptInterface
         fun onMse() {
-            VideoRegistry.noteMse(pageUrl)
-            handler.post { updateDownloadButton() }
+            val gen = tab.pageGen
+            handler.post {
+                if (tab.pageGen != gen) return@post
+                VideoRegistry.noteMse(pageUrl)
+                updateDownloadButton()
+            }
         }
 
         /** The page's video is an embed (YouTube, Vimeo) that cannot be saved as one file. */
         @JavascriptInterface
         fun onUnsupported(json: String) {
             if (json.length > 20000) return
+            val gen = tab.pageGen
+            handler.post {
+                if (tab.pageGen != gen) return@post
+                applyUnsupported(json)
+                updateDownloadButton()
+            }
+        }
+
+        private fun applyUnsupported(json: String) {
             try {
                 val arr = JSONArray(json)
                 if (arr.length() == 0) return
@@ -4057,7 +4585,6 @@ class MainActivity : Activity() {
                 VideoRegistry.setUnsupported("YouTube 영상", watch)
             } catch (t: Throwable) {
             }
-            handler.post { updateDownloadButton() }
         }
     }
 

@@ -220,6 +220,45 @@ object LockedStore {
         return removed
     }
 
+    /**
+     * 잠근 파일의 이름 바꾸기 (v2.0.0, 요청 12).
+     * 앱 안(filesDir/locked)의 파일 이름과 목록에 적힌 이름을 함께 바꿉니다.
+     * 새 이름에 확장자가 없으면 원래 확장자를 붙이고, 같은 이름이 있으면 뒤에 번호를 붙입니다.
+     */
+    fun rename(context: Context, item: LockedFile, newName: String): String? {
+        val wanted = DownloadsStore.withExtension(item.name, newName)
+        if (wanted.isBlank()) return null
+        if (wanted == item.name) return item.name
+        val source = fileFor(context, item.name)
+        if (!source.exists()) return null
+        val target = uniqueName(context, wanted)
+        val destination = fileFor(context, target)
+        var moved = false
+        try {
+            moved = source.renameTo(destination)
+        } catch (t: Throwable) {
+            moved = false
+        }
+        if (!moved) {
+            // 다른 파일 시스템 상황에 대비해 복사 뒤 지우기로 한 번 더 시도합니다.
+            try {
+                source.inputStream().use { input ->
+                    destination.outputStream().use { out -> input.copyTo(out, 64 * 1024) }
+                }
+                source.delete()
+                moved = true
+            } catch (t: Throwable) {
+                moved = false
+            }
+        }
+        if (!moved) return null
+        val items = list(context).map {
+            if (it.name == item.name) it.copy(name = target, size = destination.length()) else it
+        }
+        save(context, items)
+        return target
+    }
+
     private fun remove(context: Context, name: String) {
         val rest = list(context).filter { it.name != name }
         save(context, rest)

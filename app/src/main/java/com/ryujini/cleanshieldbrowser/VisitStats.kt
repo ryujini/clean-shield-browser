@@ -10,8 +10,8 @@ import org.json.JSONObject
  * 방문 횟수와 페이지 제목을 SharedPreferences("visit_stats" JSON)에 쌓습니다.
  *
  * - 사이트는 루트 도메인 단위로 셉니다: news.example.co.kr 과 m.example.co.kr 은 example.co.kr 하나.
- * - 첫 화면 즐겨찾기(구글·유튜브·네이버·네이버웹툰·티비몬)와 겹치는 사이트는 넣지 않습니다.
- *   사용자가 즐겨찾기에 넣은 사이트도 [top] 에서 빼서 같은 사이트가 두 번 보이지 않게 합니다.
+ * - v2.0.0: 첫 화면 즐겨찾기(구글·유튜브·네이버·네이버웹툰·티비몬)와 사용자가 즐겨찾기에 넣은
+ *   사이트도 그대로 셉니다. 자주 가는 곳이면 TOP 5 에도 함께 보입니다(요청 2).
  * - about:blank·data:·앱의 첫 화면·오류 페이지는 넣지 않습니다.
  */
 class VisitStats(context: Context) {
@@ -28,8 +28,7 @@ class VisitStats(context: Context) {
         val host = AdBlocker.hostOfUrl(url)
         if (host.isBlank() || host == "localhost") return
         val root = AdBlocker.rootDomain(host)
-        if (root.isBlank() || FIXED.contains(root)) return
-        if (AdBlocker.isTvmonHost(url)) return
+        if (root.isBlank()) return
 
         val cleanTitle = (title ?: "").replace(Regex("[\\r\\n\\t]+"), " ")
             .replace(Regex(" {2,}"), " ")
@@ -58,13 +57,11 @@ class VisitStats(context: Context) {
     }
 
     /**
-     * 방문 횟수 많은 순서로 상위 limit 곳.
-     * [exclude] 에 든 루트 도메인(즐겨찾기에 넣은 곳)은 빼고 셉니다.
+     * 방문 횟수 많은 순서로 상위 limit 곳 (v2.0.0).
+     * 즐겨찾기에 넣은 사이트도 빠지지 않고 함께 셉니다.
      */
-    fun top(limit: Int, exclude: Set<String> = emptySet()): List<Entry> {
-        val ready = exclude.map { it.lowercase().removePrefix("www.") }.toHashSet()
-        return list(load()).filter { !ready.contains(it.host) && !ready.contains(AdBlocker.rootDomain(it.host)) }
-            .take(limit)
+    fun top(limit: Int): List<Entry> {
+        return list(load()).take(limit)
     }
 
     /**
@@ -103,7 +100,7 @@ class VisitStats(context: Context) {
         val host = AdBlocker.hostOfUrl(url)
         if (host.isBlank() || host == "localhost") return null
         val root = AdBlocker.rootDomain(host)
-        if (root.isBlank() || FIXED.contains(root)) return null
+        if (root.isBlank()) return null
         return root
     }
 
@@ -144,17 +141,5 @@ class VisitStats(context: Context) {
     companion object {
         private const val KEY = "visit_stats"
         private const val MAX_SITES = 120
-
-        /** 첫 화면 고정 바로가기와 겹치는 사이트. (네이버웹툰은 naver.com 아래라 함께 빠집니다) */
-        private val FIXED = hashSetOf(
-            "google.com",
-            "google.co.kr",
-            "naver.com",
-            "comic.naver.com",
-            "youtube.com",
-            "youtu.be",
-            "tvmon1.com",
-            "tvmon.com"
-        )
     }
 }
