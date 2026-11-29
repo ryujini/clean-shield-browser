@@ -57,7 +57,7 @@ class AiChatDialog(
     private var messages = JSONArray()
     /** 지금 대화의 전체 메시지(저장되는 것). `messages` 는 여기서 최근 20개만 골라 서버로 보냅니다. */
     private var threadMessages = JSONArray()
-    private var modelName = "openai"
+    private var modelName = DEFAULT_MODEL
 
     private var dialog: Dialog? = null
     private var bubbleBox: LinearLayout? = null
@@ -84,6 +84,22 @@ class AiChatDialog(
         .connectTimeout(20, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
         .build()
+
+    /** v2.1.0: 구글 Gemini 는 45초 안에 답이 없으면 다른 모델로 넘어갑니다 (3.8 Flash 가 늦을 때). */
+    private val geminiClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(45, TimeUnit.SECONDS)
+        .build()
+
+    /** CI secret 에서 빌드할 때 넣어 준 Google Gemini 키 (없으면 빈 문자열). */
+    private val geminiKey: String = try {
+        BuildConfig.GEMINI_API_KEY.trim()
+    } catch (t: Throwable) {
+        ""
+    }
+
+    /** 다른 모델이 막히거나 늦을 때 대신 답하는 모델. */
+    private var geminiNotice: String? = null
 
     // ---------------------------------------------------------------- ui
 
@@ -132,11 +148,11 @@ class AiChatDialog(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(6), 0, 0)
         }
-        modelAdapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, ArrayList(listOf(modelLabel("openai"))))
+        modelAdapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, ArrayList(listOf(modelLabel(DEFAULT_MODEL))))
         modelAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         modelSpinner = Spinner(activity).apply {
             adapter = modelAdapter
-            layoutParams = LinearLayout.LayoutParams(dp(132), dp(36))
+            layoutParams = LinearLayout.LayoutParams(dp(150), dp(36))
             background = Skin.rounded(Skin.pill(activity), 12, activity)
             setPadding(dp(6), 0, dp(4), 0)
         }
@@ -348,8 +364,12 @@ class AiChatDialog(
 
     private fun modelLabel(name: String): String {
         return when (name) {
+            "gemini-3.5-flash-lite" -> "Gemini 3.5 Lite"
+            "gemini-3.8-flash" -> "Gemini 3.8 Flash"
+            "gemini-flash-latest" -> "Gemini Flash"
+            "gemma-4-31b-it" -> "Gemma 4 31B"
             "openai" -> "GPT (openai)"
-            "openai-fast" -> "GPT-fast (openai-fast)"
+            "openai-fast" -> "GPT-fast 무료"
             else -> name
         }
     }
@@ -434,7 +454,7 @@ class AiChatDialog(
             })
         }
         messages = lastMessages(threadMessages, 20)
-        if (threadMessages.length() == 0) addBubble(GREETING, fromUser = false)
+        if (threadMessages.length() == 0) addBubble(greeting(), fromUser = false)
         scrollToBottom()
     }
 
@@ -651,7 +671,7 @@ class AiChatDialog(
         }
         saveStore()
         bubbleBox?.removeAllViews()
-        addBubble("새 대화를 시작했어요. 무엇이든 물어보세요.", fromUser = false)
+        addBubble(greeting(), fromUser = false)
         input.setText("")
         toast("대화를 지웠어요")
     }
@@ -686,6 +706,11 @@ class AiChatDialog(
     // ---------------------------------------------------------------- models
 
     private fun loadModels() {
+        // v2.1.0: Gemini 키가 들어 있으면 모델 목록은 정해져 있습니다(인터넷 조회 없이 바로).
+        if (geminiKey.isNotBlank()) {
+            applyModels(GEMINI_MODELS)
+            return
+        }
         Thread {
             val found = ArrayList<String>()
             try {
@@ -725,7 +750,11 @@ class AiChatDialog(
         for (name in list) modelAdapter.add(modelLabel(name))
         modelAdapter.notifyDataSetChanged()
         spinnerReady = true
-        val preferred = if (list.contains("openai")) "openai" else list[0]
+        val preferred = when {
+            list.contains(DEFAULT_MODEL) -> DEFAULT_MODEL
+            list.contains("openai") -> "openai"
+            else -> list[0]
+        }
         modelName = preferred
         val index = list.indexOf(preferred)
         if (index >= 0) modelSpinner.setSelection(index)
@@ -775,23 +804,32 @@ class AiChatDialog(
         Thread {
             var reply: String? = null
             var problem: String? = null
-            try {
-                val request = Request.Builder()
-                    .url("https://text.pollinations.ai/")
-                    .header("Accept", "text/plain")
-                    .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
-                    .build()
-                client.newCall(request).execute().use { response ->
-                    val raw = (response.body?.string() ?: "").trim()
-                    if (response.isSuccessful && raw.isNotEmpty()) {
-                        reply = raw
-                    } else {
-                        problem = explain(response.code, raw)
+            geminiNotice = null
+            if (isGeminiModel(modelName)) {
+                // v2.1.0: 구글 Gemini. 열쇠는 앱에 심어 두었고(빌드 secret), 없으면 무료 API 로 답합니다.
+                val result = askGemini(modelName, messages)
+                reply = result.first
+                problem = result.second
+            } else {
+                try {
+                    val request = Request.Builder()
+                        .url("https://text.pollinations.ai/")
+                        .header("Accept", "text/plain")
+                        .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                        .build()
+                    client.newCall(request).execute().use { response ->
+                        val raw = (response.body?.string() ?: "").trim()
+                        if (response.isSuccessful && raw.isNotEmpty()) {
+                            reply = raw
+                        } else {
+                            problem = explain(response.code, raw)
+                        }
                     }
+                } catch (t: Throwable) {
+                    problem = "인터넷 연결을 확인해 주세요. (" + (t.javaClass.simpleName) + ")"
                 }
-            } catch (t: Throwable) {
-                problem = "인터넷 연결을 확인해 주세요. (" + (t.javaClass.simpleName) + ")"
             }
+            val notice = geminiNotice
             handler.post {
                 try {
                     bubbleBox?.removeView(typing)
@@ -813,6 +851,7 @@ class AiChatDialog(
                     addBubble(failure ?: "답을 받지 못했어요. 잠시 뒤 다시 보내 주세요.", fromUser = false, typing = true)
                     rememberInThread()
                 }
+                if (notice != null) toast(notice)
                 busy = false
                 sendBtn.alpha = 1f
             }
@@ -831,6 +870,149 @@ class AiChatDialog(
             thread.put("updatedAt", System.currentTimeMillis())
             saveStore()
         } catch (t: Throwable) {
+        }
+    }
+
+    // ------------------------------------------------------------ 구글 Gemini (v2.1.0)
+
+    private fun isGeminiModel(name: String): Boolean =
+        name.startsWith("gemini-") || name.startsWith("gemma-")
+
+    private fun greeting(): String =
+        if (geminiKey.isNotBlank()) {
+            "안녕하세요, 지니 AI예요. 구글 Gemini 로 답해 드려요. 무엇이든 물어보세요."
+        } else {
+            GREETING
+        }
+
+    /**
+     * 구글 Gemini 에 물어봅니다 (v2.1.0).
+     *
+     * 고른 모델이 이 열쇠로 막혀 있거나(403·404) 잠시 몰려서(429·5xx) 답을 못 하면,
+     * `gemini-3.5-flash-lite` 로 한 번 더 물어봅니다 (3.8 Flash 가 503·지연일 때 대비).
+     */
+    private fun askGemini(model: String, history: JSONArray): Pair<String?, String?> {
+        val key = geminiKey
+        if (key.isBlank()) {
+            return null to "지니 AI 열쇠가 앱에 들어 있지 않아요. 새 버전을 설치해 주세요."
+        }
+        var attempt = model
+        var lastProblem: String? = null
+        while (true) {
+            val (text, problem, retryable) = geminiOnce(attempt, history, key)
+            if (text != null) return text to null
+            lastProblem = problem
+            if (!retryable || attempt == FALLBACK_MODEL) return null to lastProblem
+            attempt = FALLBACK_MODEL
+            geminiNotice = modelLabel(model) + "가 답하지 못해 " +
+                modelLabel(FALLBACK_MODEL) + "로 답했어요"
+        }
+    }
+
+    /** Gemini 한 번 호출. (답, 문제 설명, 다른 모델로 다시 해 볼 만한지) */
+    private fun geminiOnce(
+        model: String,
+        history: JSONArray,
+        key: String
+    ): Triple<String?, String?, Boolean> {
+        val contents = JSONArray()
+        for (i in 0 until history.length()) {
+            val item = history.optJSONObject(i) ?: continue
+            val text = item.optString("content")
+            if (text.isBlank()) continue
+            val role = if (item.optString("role") == "user") "user" else "model"
+            contents.put(JSONObject().apply {
+                put("role", role)
+                put("parts", JSONArray().put(JSONObject().put("text", text)))
+            })
+        }
+        if (contents.length() == 0) return Triple(null, "물어볼 내용이 없어요.", false)
+
+        val payload = JSONObject().apply {
+            put("systemInstruction", JSONObject().apply {
+                put("parts", JSONArray().put(JSONObject().put("text", SYSTEM_PROMPT)))
+            })
+            put("contents", contents)
+            put("generationConfig", JSONObject().apply {
+                put("temperature", 0.7)
+                put("maxOutputTokens", 2048)
+            })
+        }.toString()
+
+        val url = "https://generativelanguage.googleapis.com/v1beta/models/" + model +
+            ":generateContent?key=" + android.net.Uri.encode(key)
+        try {
+            val request = Request.Builder()
+                .url(url)
+                .header("Content-Type", "application/json")
+                .post(payload.toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            geminiClient.newCall(request).execute().use { response ->
+                val raw = (response.body?.string() ?: "").trim()
+                if (!response.isSuccessful) {
+                    return Triple(
+                        null,
+                        explainGemini(response.code, raw),
+                        RETRY_CODES.contains(response.code)
+                    )
+                }
+                val text = readGeminiText(raw)
+                if (text.isBlank()) {
+                    return Triple(null, "답을 받지 못했어요. 다시 물어봐 주세요.", false)
+                }
+                return Triple(text, null, false)
+            }
+        } catch (t: Throwable) {
+            return Triple(
+                null,
+                "인터넷 연결을 확인해 주세요. (" + t.javaClass.simpleName + ")",
+                true
+            )
+        }
+    }
+
+    /**
+     * 응답 JSON 에서 답 글자만 뽑습니다.
+     * gemma 같은 모델은 `thought: true` 인 생각 조각을 함께 보내므로 그것은 건너뜁니다.
+     */
+    private fun readGeminiText(raw: String): String {
+        try {
+            val root = JSONObject(raw)
+            val parts = root.optJSONArray("candidates")
+                ?.optJSONObject(0)
+                ?.optJSONObject("content")
+                ?.optJSONArray("parts") ?: return ""
+            val out = StringBuilder()
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                if (part.optBoolean("thought")) continue
+                val piece = part.optString("text")
+                if (piece.isBlank()) continue
+                if (out.isNotEmpty()) out.append('\n')
+                out.append(piece.trim())
+            }
+            return out.toString().trim()
+        } catch (t: Throwable) {
+            return ""
+        }
+    }
+
+    /** Gemini 가 돌려준 오류를 한국어로. */
+    private fun explainGemini(code: Int, raw: String): String {
+        val lower = raw.lowercase()
+        return when {
+            lower.contains("api key not valid") || lower.contains("api_key_invalid") ->
+                "지니 AI 열쇠가 인정되지 않았어요. 새 버전을 설치해 주세요."
+            code == 403 || code == 404 ->
+                "지금 고른 모델은 이 열쇠로 쓸 수 없어요. 모델 상자에서 다른 모델을 골라 주세요."
+            code == 429 ->
+                "지금 사용량이 많아요. 조금 뒤 다시 보내 주세요."
+            code >= 500 ->
+                "구글 AI 서버가 잠시 답을 못 하고 있어요. 조금 뒤 다시 보내 주세요."
+            raw.isNotBlank() && raw.length < 200 ->
+                "답을 받지 못했어요: " + raw
+            else ->
+                "답을 받지 못했어요. (오류 " + code + ")"
         }
     }
 
@@ -869,5 +1051,26 @@ class AiChatDialog(
     companion object {
         /** 첫 인사는 짧게. 무료 한도 안내는 실제로 한도에 걸렸을 때만 보여 줍니다 (v1.8.0). */
         private const val GREETING = "안녕하세요, 지니 AI예요. 무엇이든 물어보세요."
+
+        /** v2.1.0: 기본 모델. 이 열쇠로 200 OK 가 확인된 빠른 Gemini. */
+        private const val DEFAULT_MODEL = "gemini-3.5-flash-lite"
+
+        /** 막히거나 늦는 모델 대신 답하는 모델. */
+        private const val FALLBACK_MODEL = "gemini-3.5-flash-lite"
+
+        /** 구글 Gemini 에 늘 붙이는 말. */
+        private const val SYSTEM_PROMPT = "한국어로 친절하고 간결하게 답해 주세요."
+
+        /** 이 열쇠로 확인한 모델들 + 무료 대안(Pollinations). */
+        private val GEMINI_MODELS = listOf(
+            "gemini-3.5-flash-lite",
+            "gemini-3.8-flash",
+            "gemini-flash-latest",
+            "gemma-4-31b-it",
+            "openai-fast"
+        )
+
+        /** 이 코드들은 다른 모델로 한 번 더 해 볼 만합니다. */
+        private val RETRY_CODES = setOf(403, 404, 408, 429, 500, 502, 503, 504)
     }
 }

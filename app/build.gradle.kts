@@ -22,6 +22,15 @@ android {
         versionCode = 12
         versionName = "2.1.0"
 
+        // v2.1.0: 지니 AI 가 쓰는 Google Gemini 키.
+        // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 넣습니다.
+        // 키가 비어 있으면 앱은 예전처럼 무료 Pollinations 로 답합니다.
+        buildConfigField(
+            "String",
+            "GEMINI_API_KEY",
+            "\"" + (System.getenv("GEMINI_API_KEY") ?: "") + "\""
+        )
+
         // Phones only: drop the x86 emulator copies of the ML Kit native libraries.
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
