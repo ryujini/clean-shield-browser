@@ -445,6 +445,11 @@ class AiChatDialog(
     }
 
     private fun startNewThread() {
+        // 답을 기다리는 중에 대화를 바꾸면 그 답이 엉뚱한 대화에 들어가므로 잠시 막습니다.
+        if (busy) {
+            toast("답을 기다리는 중이에요. 답이 온 뒤에 바꿔 주세요")
+            return
+        }
         // 지금 대화는 이미 저장돼 있습니다. 빈 대화를 하나 더 만들어 그쪽으로 옮깁니다.
         val thread = newThread()
         threads.add(0, thread)
@@ -562,6 +567,10 @@ class AiChatDialog(
 
     private fun switchThread(id: String) {
         if (threads.none { it.optString("id") == id }) return
+        if (busy) {
+            toast("답을 기다리는 중이에요. 답이 온 뒤에 바꿔 주세요")
+            return
+        }
         activeId = id
         saveStore()
         renderThread()
@@ -626,6 +635,10 @@ class AiChatDialog(
     }
 
     private fun clearChat() {
+        if (busy) {
+            toast("답을 기다리는 중이에요. 답이 온 뒤에 지워 주세요")
+            return
+        }
         messages = JSONArray()
         threadMessages = JSONArray()
         val thread = currentThread()
