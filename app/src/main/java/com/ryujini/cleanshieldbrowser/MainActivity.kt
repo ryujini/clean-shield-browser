@@ -158,6 +158,9 @@ class MainActivity : Activity() {
     /** 주소창이 마지막으로 포커스를 잃은 시각. EN 버튼이 "방금 주소창에 입력했는지" 판단합니다. */
     private var urlBarFocusLostAt = 0L
 
+    /** 주소창에 포커스한 뒤 사용자가 직접 고쳤는지 (v1.7.0: 안 고쳤으면 누를 때 전체 선택). */
+    private var urlEditedSinceFocus = false
+
     /** 첫 화면 "자주 가는 사이트 TOP 5" 재료. */
     private val visitStats by lazy { VisitStats(this) }
 
@@ -430,7 +433,27 @@ class MainActivity : Activity() {
             background = rounded(pillBg, dp(18))
             setPadding(dp(12), dp(6), dp(12), dp(6))
             layoutParams = LinearLayout.LayoutParams(0, dp(40), 1f)
+            // v1.7.0: 주소창을 누르면 주소 전체가 골라져 바로 새 주소를 칠 수 있게 합니다.
+            setSelectAllOnFocus(true)
         }
+        // 이미 포커스가 있는데 한 번 더 누르면(아직 고치지 않았을 때) 다시 전체 선택합니다.
+        urlBar.setOnClickListener {
+            if (!urlEditedSinceFocus) {
+                try {
+                    urlBar.selectAll()
+                } catch (t: Throwable) {
+                }
+            }
+        }
+        urlBar.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(s: CharSequence?, start: Int, count: Int, after: Int) {}
+            override fun onTextChanged(s: CharSequence?, start: Int, before: Int, count: Int) {
+                // 사용자가 직접 고친 뒤에는 커서를 옮기는 누르기를 방해하지 않습니다.
+                if (urlBar.hasFocus() && (count > 0 || before > 0)) urlEditedSinceFocus = true
+            }
+
+            override fun afterTextChanged(s: android.text.Editable?) {}
+        })
         urlBar.setOnEditorActionListener { _, actionId, event ->
             val enter = event != null && event.keyCode == KeyEvent.KEYCODE_ENTER
             if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE || enter) {
@@ -443,6 +466,7 @@ class MainActivity : Activity() {
         // EN 버튼을 누르면 주소창 포커스가 풀리므로, 언제 빠졌는지 적어 둡니다.
         urlBar.setOnFocusChangeListener { _, hasFocus ->
             if (!hasFocus) urlBarFocusLostAt = System.currentTimeMillis()
+            urlEditedSinceFocus = false
         }
 
         adBadge = TextView(this).apply {
