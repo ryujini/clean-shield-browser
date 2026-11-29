@@ -658,10 +658,14 @@ class VideoPlayerDialog(
         private var pinchX = 0f
         private var pinchY = 0f
 
+        /** 이번 손짓에서 두 손가락 확대를 했는지 (마지막 손가락을 뗄 때 짧은 누르기로 오해하지 않게). */
+        private var pinched = false
+
         private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
                 pinchX = detector.focusX
                 pinchY = detector.focusY
+                pinched = true
                 return true
             }
 
@@ -694,6 +698,7 @@ class VideoPlayerDialog(
                         lastX = ev.x
                         lastY = ev.y
                         maxMove = 0f
+                        pinched = false
                         downOnOverlay = onOverlay?.invoke(ev.x, ev.y) == true
                     }
 
@@ -748,7 +753,8 @@ class VideoPlayerDialog(
                         // 반드시 재생/멈춤으로 이어집니다.
                         val elapsed = ev.eventTime - downAt
                         if (ev.actionMasked == MotionEvent.ACTION_UP && ev.pointerCount == 1 &&
-                            !downOnOverlay && !scaleDetector.isInProgress && elapsed in 0L..249L
+                            !downOnOverlay && !pinched && !scaleDetector.isInProgress &&
+                            elapsed in 0L..249L
                         ) {
                             dragging = false
                             onTap?.invoke()

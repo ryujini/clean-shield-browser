@@ -2065,6 +2065,9 @@ class MainActivity : Activity() {
         private var downY = 0f
         private var maxMove = 0f
 
+        /** 이번 손짓에서 두 손가락 확대를 했는지 (마지막 손가락을 뗄 때 짧은 누르기로 오해하지 않게). */
+        private var pinched = false
+
         private var videoView: View? = null
         private var pill: TextView? = null
         private var pendingFill = false
@@ -2206,6 +2209,7 @@ class MainActivity : Activity() {
             override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
                 pinchX = detector.focusX
                 pinchY = detector.focusY
+                pinched = true
                 return true
             }
 
@@ -2360,6 +2364,7 @@ class MainActivity : Activity() {
                     downY = ev.y
                     downAt = ev.eventTime
                     maxMove = 0f
+                    pinched = false
                     moving = false
                     gestureMode = 0
                     gestureStartX = ev.x
@@ -2427,7 +2432,8 @@ class MainActivity : Activity() {
                     // 배율 단추만 잠깐 다시 보여 줍니다.
                     val elapsed = ev.eventTime - downAt
                     if (ev.actionMasked == MotionEvent.ACTION_UP && ev.pointerCount == 1 &&
-                        !scaleDetector.isInProgress && elapsed in 0L..249L && maxMove < dp(10).toFloat()
+                        !pinched && !scaleDetector.isInProgress &&
+                        elapsed in 0L..249L && maxMove < dp(10).toFloat()
                     ) {
                         showPill()
                     }
