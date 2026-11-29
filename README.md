@@ -8,7 +8,7 @@
 - **🎬 앱 안 재생 창 화면이 안 나오던 문제 수정** — `VideoView`(SurfaceView)에 직접 걸려 있던 `setBackgroundColor(BLACK)` 이 영상 위를 덮어 소리만 나던 것을, **`TextureView` + `MediaPlayer`** 로 바꿔 영상이 정상으로 보이게 했습니다. 검은 배경은 뒤쪽 컨테이너에만 있습니다. 8배 확대·이동(팬)·꽉찬화면은 그대로이고, ±10초·배속(0.75x~2x) 단추를 더했습니다. (`VideoPlayerDialog`)
 - **🛡️ 와이파이/SKT SNI 우회 강화** — WebView(Chromium)의 TLS 1.3 ClientHello(양자내성 `X25519MLKEM768` 포함 시 1,700B+)를 **첫 레코드 끝까지** 읽고, **TLS 레코드 자체를 두 개의 유효한 Handshake 레코드로 나눠** SNI 호스트명 한가운데를 가르는 방식(ByeDPI·유니콘 계열)으로 바꿨습니다. `dohLookup()` 에 IP 직접 DoH(`https://1.1.1.1/dns-query`, `https://8.8.8.8/resolve`)를 백업으로 더했습니다. CI 스모크 테스트(`tools/TlsSplitProbe.java`)가 `jusocon29.com` TLS 분할 핸드셰이크 → HTTP 200 을 확인합니다. (`SniBypassProxy`)
 - **🔊 TTS 요약을 지니 AI(구글 Gemini)로** — 200자보다 긴 본문을 `gemini-3.5-flash-lite` 에 보내 *"특수문자·해시태그·괄호·ㅋㅋ 없이 말로 읽어 주기 자연스러운 한국어 구어체 3~5문장"* 으로 줄인 뒤 **Edge 신경망 여성 음성(SunHi)** 으로 읽습니다. 열쇠가 없거나 오프라인·실패면 기존 `Reader` 기기 안 요약으로 조용히 넘어갑니다. (`AiSummary`, `MainActivity.speakBody`)
-- **🪟 홈으로 나가면 자동 작은 창(PiP)** — 영상 재생 중 홈/다른 앱으로 나가면 `enterPictureInPictureMode` 로 넘어가 계속 봅니다. 웹 전체화면(`FullscreenHolder`)과 앱 안 재생 창(`VideoPlayerDialog`) 모두. 매니페스트에 `supportsPictureInPicture="true"` 와 `configChanges=…|pictureInPicture` 를 더했습니다.
+- **🪟 홈으로 나가면 자동 작은 창(PiP)** — 영상 재생 중 홈/다른 앱으로 나가면 `enterPictureInPictureMode` 로 넘어가 계속 봅니다. 웹 전체화면(`FullscreenHolder`)과 앱 안 재생 창(`VideoPlayerDialog`) 모두. 매니페스트에 `supportsPictureInPicture="true"` 를 더하고, 작은 창으로 바뀔 때 화면을 새로 만들지 않도록 `configChanges` 에 `screenSize`·`smallestScreenSize`·`screenLayout` 을 두었습니다.
 - **⏭️ 오프닝 건너뛰기(+40초)** — 재생 초반 3분 안에 오른쪽 아래에 넷플릭스 스타일 `오프닝 건너뛰기` 단추가 뜨고, 누르면 40초 앞으로 이동한 뒤 바로 사라집니다. 누르지 않아도 15초 뒤 자동으로 사라집니다. 웹 전체화면(`Scripts.FULLSCREEN_VIDEO_STATE`/`SKIP_OPENING_40`)과 앱 안 재생 창 모두.
 
 ## v2.1.1 새 소식 (동영상 화면을 v2.0.0 스타일로 되돌림)
