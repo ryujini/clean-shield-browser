@@ -58,6 +58,9 @@ import androidx.webkit.ProxyController
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewFeature
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
@@ -313,7 +316,7 @@ class MainActivity : Activity() {
         contentHolder.getLocationInWindow(loc)
         val top = loc[1]
         val bottom = top + contentHolder.height
-        val direction = if (layoutDirection == View.LAYOUT_DIRECTION_RTL) -1 else 1
+        val direction = if (resources.configuration.layoutDirection == View.LAYOUT_DIRECTION_RTL) -1 else 1
         when (ev.actionMasked) {
             MotionEvent.ACTION_DOWN -> {
                 swipeActive = false
@@ -835,6 +838,7 @@ class MainActivity : Activity() {
             // 영상 위에 손가락 두 개로 확대(최대 5배)·한 손가락 이동, 그리고 구석의
             // "꽉찬화면" 단추를 얹습니다 (v1.6.0, 요청 2).
             val holder = FullscreenHolder(this@MainActivity)
+            holder.setBackgroundColor(Color.BLACK)
             holder.addView(
                 view,
                 FrameLayout.LayoutParams(
@@ -863,19 +867,85 @@ class MainActivity : Activity() {
         }
     }
 
+    /** 전체 화면에 들어갈 때 저장해 둔 창 색·컷아웃 설정 (v1.7.0). */
+    private var savedNavBarColor = 0
+    private var savedStatusBarColor = 0
+    private var savedCutoutMode = 0
+
+    /**
+     * 전체 화면(영상)으로 들어갑니다 (v1.7.0, 요청 10).
+     *
+     * v1.6.0 까지는 상태바·내비게이션 바 영역을 창이 덮지 않아 오른쪽에 흰 띠가 남았습니다.
+     * 이제는 창이 시스템 바·디스플레이 컷아웃 아래까지 늘어나고, 그 사이 배경을 모두 검게 칠해
+     * 영상이 화면 끝까지 채워집니다. 나올 때는 원래 색과 설정으로 되돌립니다.
+     */
     @Suppress("DEPRECATION")
     private fun enterImmersive() {
-        window.decorView.systemUiVisibility = (
-            View.SYSTEM_UI_FLAG_FULLSCREEN
-                or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
-                or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
-                or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
-            )
+        try {
+            savedNavBarColor = window.navigationBarColor
+            savedStatusBarColor = window.statusBarColor
+            savedCutoutMode = window.attributes.layoutInDisplayCutoutMode
+            window.navigationBarColor = Color.BLACK
+            window.statusBarColor = Color.BLACK
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode =
+                WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES
+            window.attributes = attrs
+            // 창 내용이 시스템 바·컷아웃 영역까지 늘어나게 합니다.
+            WindowCompat.setDecorFitsSystemWindows(window, false)
+            window.decorView.setBackgroundColor(Color.BLACK)
+            root.setBackgroundColor(Color.BLACK)
+            contentHolder.setBackgroundColor(Color.BLACK)
+        } catch (t: Throwable) {
+        }
+        try {
+            window.addFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+        } catch (t: Throwable) {
+        }
+        try {
+            val controller = WindowInsetsControllerCompat(window, window.decorView)
+            controller.systemBarsBehavior =
+                WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+            controller.hide(WindowInsetsCompat.Type.systemBars())
+        } catch (t: Throwable) {
+            // 아주 오래된 WebView/코어에서는 예전 방식으로 내려갑니다.
+            try {
+                window.decorView.systemUiVisibility = (
+                    View.SYSTEM_UI_FLAG_FULLSCREEN
+                        or View.SYSTEM_UI_FLAG_HIDE_NAVIGATION
+                        or View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                        or View.SYSTEM_UI_FLAG_LAYOUT_STABLE
+                    )
+            } catch (t2: Throwable) {
+            }
+        }
     }
 
+    /** 전체 화면에서 나올 때 창 색·배경·컷아웃 설정을 되돌립니다 (v1.7.0). */
     @Suppress("DEPRECATION")
     private fun exitImmersive() {
-        window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+        try {
+            window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
+            window.navigationBarColor = savedNavBarColor
+            window.statusBarColor = savedStatusBarColor
+            val attrs = window.attributes
+            attrs.layoutInDisplayCutoutMode = savedCutoutMode
+            window.attributes = attrs
+            WindowCompat.setDecorFitsSystemWindows(window, true)
+            window.decorView.setBackgroundColor(Color.TRANSPARENT)
+            root.setBackgroundColor(Skin.bg(this))
+            contentHolder.setBackgroundColor(Color.TRANSPARENT)
+        } catch (t: Throwable) {
+        }
+        try {
+            val controller = WindowInsetsControllerCompat(window, window.decorView)
+            controller.show(WindowInsetsCompat.Type.systemBars())
+        } catch (t: Throwable) {
+            try {
+                window.decorView.systemUiVisibility = View.SYSTEM_UI_FLAG_VISIBLE
+            } catch (t2: Throwable) {
+            }
+        }
     }
 
     private fun exitFullscreen() {
@@ -898,7 +968,6 @@ class MainActivity : Activity() {
         customViewCallback = null
         topBar.visibility = View.VISIBLE
         bottomBar.visibility = View.VISIBLE
-        window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         exitImmersive()
         // 확대를 걸어 둔 채 나가면 다음에 또 확대된 채로 보이므로 되돌립니다.
         try {
@@ -982,20 +1051,37 @@ class MainActivity : Activity() {
         }
 
         private fun applyFillZoom() {
-            var ratio = 16f / 9f
             webView.evaluateJavascript(Scripts.VIDEO_ASPECT) { raw ->
                 val text = decodeJsString(raw)
+                var videoW = 0f
+                var videoH = 0f
                 val parts = text.split("x")
                 if (parts.size == 2) {
-                    val w = parts[0].toFloatOrNull() ?: 0f
-                    val h = parts[1].toFloatOrNull() ?: 0f
-                    if (w > 0f && h > 0f) ratio = w / h
+                    videoW = parts[0].toFloatOrNull() ?: 0f
+                    videoH = parts[1].toFloatOrNull() ?: 0f
                 }
-                val screenW = width.toFloat().coerceAtLeast(1f)
-                val screenH = height.toFloat().coerceAtLeast(1f)
-                val shownHeight = minOf(screenH, screenW / ratio)
-                val shownWidth = shownHeight * ratio
-                val fill = maxOf(screenW / shownWidth.coerceAtLeast(1f), screenH / shownHeight.coerceAtLeast(1f))
+                if (videoW <= 0f || videoH <= 0f) {
+                    videoW = 16f
+                    videoH = 9f
+                }
+                val holderW = width.toFloat().coerceAtLeast(1f)
+                val holderH = height.toFloat().coerceAtLeast(1f)
+                val videoRatio = videoW / videoH
+                val holderRatio = holderW / holderH
+                // 영상이 비율을 지키며 화면 안에 들어갈 때의 크기(레터박스 기준).
+                val fittedW: Float
+                val fittedH: Float
+                if (videoRatio >= holderRatio) {
+                    fittedW = holderW
+                    fittedH = holderW / videoRatio
+                } else {
+                    fittedH = holderH
+                    fittedW = holderH * videoRatio
+                }
+                // 화면을 꽉 채우려면 두 방향 중 더 크게 늘려야 하는 쪽을 따릅니다.
+                var fill = maxOf(holderW / fittedW.coerceAtLeast(1f), holderH / fittedH.coerceAtLeast(1f))
+                // 16:9 영상이 20:9 이상 긴 화면에 들어오면 1.25배보다 작게 잡히지 않게 합니다.
+                if (videoRatio in 1.5f..2.0f && holderRatio > 1.9f && fill < 1.25f) fill = 1.25f
                 setZoom(fill.coerceIn(1f, 5f))
             }
         }
@@ -1013,6 +1099,9 @@ class MainActivity : Activity() {
 
         private fun applyTransform() {
             val target = videoView ?: return
+            // 화면 가운데를 기준으로 늘립니다 (v1.7.0, 요청 10).
+            target.pivotX = if (target.width > 0) target.width / 2f else width / 2f
+            target.pivotY = if (target.height > 0) target.height / 2f else height / 2f
             target.scaleX = zoom
             target.scaleY = zoom
             val maxX = ((zoom - 1f) * width) / 2f

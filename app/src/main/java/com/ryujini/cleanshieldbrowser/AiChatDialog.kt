@@ -15,6 +15,7 @@ import android.view.ViewGroup
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.widget.EditText
+import android.widget.ArrayAdapter
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -264,7 +265,7 @@ class AiChatDialog(private val activity: Activity) {
             setLineSpacing(dp(2).toFloat(), 1f)
             background = Skin.rounded(if (fromUser) Skin.ACCENT else Skin.pill(activity), 16, activity)
             setPadding(dp(12), dp(9), dp(12), dp(9))
-            maxWidth = bubbleMax
+            setMaxWidth(bubbleMax)
             if (typing) setTextColor(Skin.muted(activity))
             isTextSelectable = true
             layoutParams = LinearLayout.LayoutParams(
