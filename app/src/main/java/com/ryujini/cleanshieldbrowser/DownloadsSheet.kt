@@ -4,6 +4,8 @@ import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Typeface
 import android.net.Uri
+import android.os.Handler
+import android.os.Looper
 import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
@@ -29,6 +31,7 @@ class DownloadsSheet(
 ) {
 
     private var dialog: AlertDialog? = null
+    private val ui = Handler(Looper.getMainLooper())
     private lateinit var listBox: LinearLayout
     private lateinit var countLabel: TextView
     private var files: List<DownloadedFile> = emptyList()
@@ -303,29 +306,52 @@ class DownloadsSheet(
         doLock(file)
     }
 
+    /**
+     * 잠그기는 파일을 앱 안으로 복사하는 일이라 몇백 MB짜리 영상에서는 시간이 걸립니다.
+     * 화면이 멈추지 않도록 다른 스레드에서 하고, 끝난 뒤에만 화면을 새로 그립니다.
+     */
     private fun doLock(file: DownloadedFile) {
-        val outcome = LockedStore.lock(activity, file)
-        if (!outcome.ok) {
-            toast(outcome.note.ifBlank { "잠그지 못했어요" })
-            return
-        }
-        reload()
-        if (outcome.publicRemaining.isEmpty()) {
-            toast("잠갔어요. '내 파일'과 갤러리에서는 사라집니다")
-        } else {
-            toast("앱 안에 잠갔어요. 원본을 지우려면 안드로이드 확인이 필요해요")
-            onNeedsDeleteApproval(outcome.publicRemaining)
-        }
+        toast("잠그는 중…")
+        Thread {
+            val outcome = try {
+                LockedStore.lock(activity, file)
+            } catch (t: Throwable) {
+                null
+            }
+            ui.post {
+                if (outcome == null || !outcome.ok) {
+                    toast(if (outcome == null) "잠그지 못했어요" else outcome.note.ifBlank { "잠그지 못했어요" })
+                    return@post
+                }
+                reload()
+                if (outcome.publicRemaining.isEmpty()) {
+                    toast("잠갔어요. '내 파일'과 갤러리에서는 사라집니다")
+                } else {
+                    toast("앱 안에 잠갔어요. 원본을 지우려면 안드로이드 확인이 필요해요")
+                    onNeedsDeleteApproval(outcome.publicRemaining)
+                }
+            }
+        }.start()
     }
 
     private fun unlockFile(item: LockedFile) {
         askPin("🔓 잠금 해제", item.name) {
-            if (LockedStore.unlock(activity, item)) {
-                toast("잠금을 풀었어요. Download/CleanShield 폴더에 저장했어요")
-                reload()
-            } else {
-                toast("잠금을 풀지 못했어요")
-            }
+            toast("푸는 중…")
+            Thread {
+                val ok = try {
+                    LockedStore.unlock(activity, item)
+                } catch (t: Throwable) {
+                    false
+                }
+                ui.post {
+                    if (ok) {
+                        toast("잠금을 풀었어요. Download/CleanShield 폴더에 저장했어요")
+                        reload()
+                    } else {
+                        toast("잠금을 풀지 못했어요")
+                    }
+                }
+            }.start()
         }
     }
 
