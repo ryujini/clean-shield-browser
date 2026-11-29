@@ -143,6 +143,19 @@ class MainActivity : Activity() {
     /** 지금 작은 창(PiP) 안에 있는지. */
     private var inPip = false
 
+    /** v2.1.4: PiP 진입을 요청한 시각. onPause 가 먼저 오는 경우를 메우는 데 씁니다. */
+    private var pipRequestAt = 0L
+
+    /** 시스템이 보는 PiP 상태 (onPause 안에서도 믿을 수 있는 값). */
+    private fun isInPipNow(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        return try {
+            isInPictureInPictureMode
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
     // ---------------------------------------------------------------- state
 
     private val handler = Handler(Looper.getMainLooper())
@@ -314,13 +327,18 @@ class MainActivity : Activity() {
         // YouTube background play: WebView.onPause() freezes timers and audio. 화면만
         // 내려가도 소리가 이어지도록 WebView 는 계속 활성 상태로 두고, 앱이 얼지 않도록
         // 전경 서비스를 띄웁니다. 취침 타이머가 도는 동안에도 같은 이유로 살려 둡니다.
-        val keepAlive = (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0
+        // v2.1.4: 작은 창(PiP)으로 나갈 때도 화면이 보이는 동안 영상이 멈추지 않도록
+        // WebView 를 쉬게 하지 않습니다. (PiP 는 onPause 까지만 불립니다)
+        // 시스템이 PiP 상태를 먼저 알려 주기도 하고 onPictureInPictureModeChanged 가
+        // 나중에 오기도 해서, 세 가지를 모두 봅니다.
+        val pipNow = inPip || isInPipNow() || System.currentTimeMillis() - pipRequestAt < 4000L
+        val keepAlive = pipNow || (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0
         if (keepAlive) {
             try {
                 for (tab in tabs) tab.onResume()
             } catch (t: Throwable) {
             }
-            startBackgroundPlayService()
+            if (!pipNow) startBackgroundPlayService()
         } else {
             for (tab in tabs) {
                 try {
@@ -1931,6 +1949,9 @@ class MainActivity : Activity() {
             enterImmersive()
             // v2.1.3: 영상 위치·재생 여부를 1초마다 확인해 오프닝 건너뛰기 단추를 띄웁니다.
             startFullscreenWatch()
+            // v2.1.4: 삼성 제스처 내비게이션에서 위로 밀어 홈으로 나갈 때도 onUserLeaveHint 를
+            // 놓치지 않도록, 전체 화면에 들어오는 순간 Android 12+ 의 자동 PiP 를 켜 둡니다.
+            enablePipAutoEnter(fullscreenVideoAspect)
         }
 
         override fun onHideCustomView() {
@@ -2025,6 +2046,8 @@ class MainActivity : Activity() {
     private fun exitFullscreen() {
         val holder = fullscreenHolder ?: return
         stopFullscreenWatch()
+        // v2.1.4: 전체 화면을 나가면 자동 PiP 도 끕니다 (재생 창이 떠 있으면 그쪽 설정을 지킵니다).
+        if (VideoPlayerDialog.active == null) disablePipAutoEnter()
         val view = customView
         try {
             holder.removeAllViews()
@@ -2111,7 +2134,26 @@ class MainActivity : Activity() {
         fullscreenVideoPlaying = false
         fullscreenVideoAspect = 16f / 9f
         handler.removeCallbacks(fullscreenWatch)
+        // v2.1.4: 드라마 사이트처럼 영상이 iframe 안에 있어 재생 여부를 읽지 못하는 경우가
+        // 있어, 전체 화면에 들어오면 상태와 상관없이 먼저 단추를 띄웁니다(15초 뒤 자동으로 사라짐).
+        showFullscreenSkipForOpening()
         handler.postDelayed(fullscreenWatch, 1200)
+    }
+
+    /** 전체 화면에 들어온 순간 `오프닝 건너뛰기` 를 띄우고 15초 뒤 숨깁니다 (v2.1.4). */
+    private fun showFullscreenSkipForOpening() {
+        val button = fullscreenSkip ?: return
+        if (fullscreenSkipUsed || inPip) return
+        fullscreenSkipShownAt = System.currentTimeMillis()
+        try {
+            button.animate().cancel()
+            button.visibility = View.VISIBLE
+            button.alpha = 0f
+            button.animate().alpha(1f).setDuration(180).start()
+        } catch (t: Throwable) {
+        }
+        handler.removeCallbacks(fullscreenSkipHide)
+        handler.postDelayed(fullscreenSkipHide, 15000L)
     }
 
     private fun stopFullscreenWatch() {
@@ -2142,8 +2184,14 @@ class MainActivity : Activity() {
     private fun updateFullscreenSkip(playing: Boolean, positionSeconds: Int) {
         val button = fullscreenSkip ?: return
         if (inPip) return
-        if (fullscreenSkipUsed || !playing || positionSeconds > 180) {
-            if (button.visibility == View.VISIBLE) hideFullscreenSkip(fullscreenSkipUsed)
+        // 한 번 쓰면 다시 띄우지 않습니다.
+        if (fullscreenSkipUsed) {
+            if (button.visibility == View.VISIBLE) hideFullscreenSkip(true)
+            return
+        }
+        // 오프닝이 이미 지났으면 숨깁니다.
+        if (positionSeconds > 180) {
+            if (button.visibility == View.VISIBLE) hideFullscreenSkip(true)
             return
         }
         if (button.visibility == View.VISIBLE) {
@@ -2154,15 +2202,10 @@ class MainActivity : Activity() {
             }
             return
         }
-        fullscreenSkipShownAt = System.currentTimeMillis()
-        try {
-            button.animate().cancel()
-            button.visibility = View.VISIBLE
-            button.animate().alpha(1f).setDuration(180).start()
-        } catch (t: Throwable) {
-        }
-        handler.removeCallbacks(fullscreenSkipHide)
-        handler.postDelayed(fullscreenSkipHide, 15000L)
+        // v2.1.4: 상태를 읽을 수 있는 사이트에서는 재생이 시작된 뒤에도 (처음 3분 안이면)
+        // 한 번 더 띄웁니다. 15초 타이머는 showFullscreenSkipForOpening 이 걸어 줍니다.
+        if (!playing) return
+        showFullscreenSkipForOpening()
     }
 
     private fun hideFullscreenSkip(remember: Boolean) {
@@ -2187,14 +2230,70 @@ class MainActivity : Activity() {
 
     private val fullscreenSkipHide = Runnable { hideFullscreenSkip(false) }
 
-    /** 오프닝 건너뛰기를 눌렀을 때: 사이트 영상을 40초 앞으로 보내고 단추를 바로 지웁니다. */
+    /**
+     * 오프닝 건너뛰기를 눌렀을 때: 사이트 영상을 40초 앞으로 보내고 단추를 바로 지웁니다.
+     *
+     * v2.1.4: 영상이 cross-origin iframe 안에 있어 페이지 쪽에서 `<video>` 를 손대지 못하면
+     * (SKIP_OPENING_40 이 빈 문자열을 돌려주면) 사이트 플레이어에 방향키·빨리감기 키를 보내
+     * 최대한 점프시킵니다.
+     */
     private fun skipOpeningInFullscreen() {
         fullscreenSkipUsed = true
+        hideFullscreenSkip(true)
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        val fallback = Runnable {
+            if (done.compareAndSet(false, true)) skipOpeningByKeys()
+        }
+        // 페이지가 응답하지 않아도 0.7초 뒤에는 키 폴백을 보냅니다.
+        handler.postDelayed(fallback, 700)
         try {
-            webView.evaluateJavascript(Scripts.SKIP_OPENING_40) { }
+            webView.evaluateJavascript(Scripts.SKIP_OPENING_40) { raw ->
+                val moved = decodeJsString(raw).toIntOrNull() != null
+                if (done.compareAndSet(false, true)) {
+                    handler.removeCallbacks(fallback)
+                    if (!moved) skipOpeningByKeys()
+                }
+            }
+        } catch (t: Throwable) {
+            if (done.compareAndSet(false, true)) {
+                handler.removeCallbacks(fallback)
+                skipOpeningByKeys()
+            }
+        }
+    }
+
+    /**
+     * `<video>` 를 손댈 수 없을 때의 폴백 (v2.1.4):
+     * 전체 화면 뷰·페이지에 `KEYCODE_DPAD_RIGHT` 를 4번, 이어서 `KEYCODE_MEDIA_FAST_FORWARD` 를
+     * 보냅니다. 사이트 플레이어가 키를 받으면 앞으로 건너뛰고, 아니면 아무 일도 일어나지 않습니다.
+     */
+    private fun skipOpeningByKeys() {
+        val targets = ArrayList<View>(3)
+        customView?.let { targets.add(it) }
+        fullscreenHolder?.let { targets.add(it) }
+        targets.add(webView)
+        try {
+            webView.requestFocus()
         } catch (t: Throwable) {
         }
-        hideFullscreenSkip(true)
+        val codes = intArrayOf(
+            KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_DPAD_RIGHT,
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD
+        )
+        for (code in codes) {
+            for (target in targets) {
+                try {
+                    val now = android.os.SystemClock.uptimeMillis()
+                    target.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0))
+                    target.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0))
+                } catch (t: Throwable) {
+                }
+            }
+        }
+        toast("영상을 찾지 못해 플레이어에 빨리감기를 보냈어요")
     }
 
     // ---------------------------------------------------------------- 작은 창(PiP)
@@ -2212,18 +2311,23 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (inPip) return
         val player = VideoPlayerDialog.active
-        val fromPlayer = player != null && player.isPlaying()
-        val fromFullscreen = fullscreenHolder != null && fullscreenVideoPlaying
+        // v2.1.4: 재생 창은 멈춰 있어도(열려 있으면) 작은 창으로 넘어갑니다.
+        val fromPlayer = player != null && (player.isPlaying() || player.isOpen())
+        // v2.1.4: 웹 전체화면은 영상 상태를 읽지 못하는 사이트(iframe)도 있으므로
+        // 재생 여부와 상관없이「전체 화면이면 무조건」작은 창으로 넘어갑니다.
+        val fromFullscreen = fullscreenHolder != null
         if (!fromPlayer && !fromFullscreen) return
         val params = if (fromPlayer) {
             player?.pipParams()
         } else {
-            pipParams(fullscreenVideoAspect)
+            pipParams(fullscreenVideoAspect, true)
         }
         try {
             if (params != null) {
+                pipRequestAt = System.currentTimeMillis()
                 enterPictureInPictureMode(params)
             } else {
+                pipRequestAt = System.currentTimeMillis()
                 enterPictureInPictureMode()
             }
         } catch (t: Throwable) {
@@ -2231,18 +2335,51 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 영상 비율로 PiP 창 비율을 만듭니다 (0.42 ~ 2.39 사이만 허용). */
-    private fun pipParams(aspect: Float): PictureInPictureParams? {
+    /**
+     * 영상 비율로 PiP 창 비율을 만듭니다 (0.42 ~ 2.39 사이만 허용).
+     * [autoEnter] 를 켜면 Android 12+ 에서 홈으로 밀어 나갈 때 시스템이 알아서 PiP 로 넘깁니다.
+     */
+    private fun pipParams(aspect: Float, autoEnter: Boolean = false): PictureInPictureParams? {
         return try {
             val ratio = if (aspect.isFinite() && aspect > 0.01f) aspect else 16f / 9f
             var height = Math.round(16f / ratio)
             if (height < 7) height = 7
             if (height > 38) height = 38
-            PictureInPictureParams.Builder()
+            val builder = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, height))
-                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(autoEnter)
+            }
+            builder.build()
         } catch (t: Throwable) {
             null
+        }
+    }
+
+    /**
+     * Android 12+ 자동 PiP 를 미리 켜 둡니다 (v2.1.4).
+     *
+     * 제스처 내비게이션(삼성 갤럭시 등)에서 위로 밀어 홈으로 나가면 `onUserLeaveHint()` 가
+     * 불리지 않는 경우가 있습니다. 그때도 시스템이 곧바로 작은 창으로 넘겨 줍니다.
+     */
+    private fun enablePipAutoEnter(aspect: Float) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        if (inPip) return
+        val params = pipParams(aspect, true) ?: return
+        try {
+            setPictureInPictureParams(params)
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 자동 PiP 를 끕니다 (v2.1.4) — 전체 화면·재생 창을 닫았을 때. */
+    private fun disablePipAutoEnter() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        if (inPip) return
+        val params = pipParams(fullscreenVideoAspect, false) ?: return
+        try {
+            setPictureInPictureParams(params)
+        } catch (t: Throwable) {
         }
     }
 
@@ -2269,6 +2406,15 @@ class MainActivity : Activity() {
                 handler.removeCallbacks(fullscreenSkipHide)
             } else if (fullscreenHolder == null) {
                 resetBars()
+            }
+            // v2.1.4: 작은 창에서 돌아오면 전체 화면 영상은 자동 PiP 를 다시 켜 두어
+            // 한 번 더 홈으로 나가도 또 작은 창으로 넘어가게 합니다.
+            if (!isInPictureInPictureMode) {
+                if (fullscreenHolder != null) {
+                    enablePipAutoEnter(fullscreenVideoAspect)
+                } else if (VideoPlayerDialog.active == null) {
+                    disablePipAutoEnter()
+                }
             }
         } catch (t: Throwable) {
         }

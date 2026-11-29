@@ -2,6 +2,20 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v2.1.4 새 소식 (웹 전체화면 작은 창 · 오프닝 건너뛰기 수정)
+
+v2.1.3 에서 `jusocon29.com` SNI 우회는 성공했지만, **웹 전체화면**으로 드라마를 보다가 홈으로 나가면 **작은 창(PiP)이 뜨지 않고** `오프닝 건너뛰기` 단추도 뜨지 않았습니다. 원인은 ① 드라마 사이트는 `<video>` 가 **`<iframe>` 안**에 있어 `document.querySelector('video')` 가 `null` 을 돌려주어 `fullscreenVideoPlaying` 이 늘 `false` 였던 것, ② Android 12+ 제스처 내비게이션에서 `onUserLeaveHint()` 가 불리지 않으면 `enterPictureInPictureMode()` 를 부를 기회가 없었던 것입니다.
+
+- **🪟 웹 전체화면 → 작은 창(PiP)이 확실하게**
+  - `tryEnterPictureInPicture()`: `fullscreenHolder != null` 이면 `fullscreenVideoPlaying` 과 상관없이 **무조건 PiP 진입**. `VideoPlayerDialog.active` 도 `isPlaying()` **또는** `isOpen()` 이면 진입.
+  - Android 12(API 31)+ 에서 `PictureInPictureParams.Builder.setAutoEnterEnabled(true)` 를 전체 화면 진입(`onShowCustomView`)·재생 시작(`VideoPlayerDialog`) 시 **미리 등록**하고, 전체 화면을 닫거나(`exitFullscreen`) 재생 창을 닫으면(`dismiss`) `setAutoEnterEnabled(false)` 로 해제합니다. 작은 창에서 돌아오면 다시 켜 둡니다.
+  - 작은 창은 `onPause` 까지만 불리므로, `onPause` 에서 WebView 를 쉬게 하지 않도록 `inPip` 을 예외로 두어 영상이 멈추지 않습니다.
+- **⏭️ `오프닝 건너뛰기` 가 드라마 사이트에서도**
+  - `Scripts.CS_VIDEOS_JS` 를 새로 두고 `FULLSCREEN_VIDEO_STATE`·`SKIP_OPENING_40`·`VIDEO_ASPECT` 가 **같은 출처 iframe 안쪽과 shadowRoot 까지**(최대 4단계) `<video>` 를 찾습니다. cross-origin iframe 은 `contentDocument` 가 `null` 이라 조용히 건너뜁니다.
+  - 상태를 읽지 못해도(`state` 빈 문자열) 웹 전체화면이 열리면 **처음 15초 동안 우측 하단에 단추를 무조건 표시**합니다(`showFullscreenSkipForOpening`).
+  - 단추를 누르면 `SKIP_OPENING_40` 을 실행하고, 영상을 못 찾았으면(빈 문자열) `customView`·`fullscreenHolder`·`webView` 에 `KEYCODE_DPAD_RIGHT` 4회와 `KEYCODE_MEDIA_FAST_FORWARD` 를 보내는 폴백(`skipOpeningByKeys`)을 시도합니다. 응답이 없으면 0.7초 뒤에도 폴백을 보냅니다.
+- 버전: `versionCode = 16`, `versionName = "2.1.4"`. 고정 서명 키(`9d42d778…`)·`GEMINI_API_KEY`(CI secret) 그대로.
+
 ## v2.1.3 새 소식 (6가지)
 
 - **🧚 흰 바탕 핑크벨 아이콘** — 런처 아이콘을 흰 바탕 위의 핑크벨(요정)로 바꿨습니다. 적응형(`mipmap-anydpi-v26/ic_launcher.xml` = 흰 배경 + `mipmap-*/ic_launcher_foreground.png`)과 둥근 아이콘·옛 기기용 아이콘(`mipmap-*/ic_launcher.png`, `ic_launcher_round.png`)을 모두 새로 만들었습니다. (`res/values/colors.xml` 의 `launcher_bg` = `#FFFFFF`)

@@ -950,8 +950,36 @@ window.__csTtsExtract = function(){
         "for(var i=0;i<l.length;i++){try{if(!l[i].paused){l[i].pause();n++;}}catch(e){}}return n;}" +
         "catch(e){return 0;}})();"
 
-    /** 전체 화면 영상의 실제 비율(가로x세로). 꽉 찬 화면 배율을 계산할 때 씁니다. */
-    val VIDEO_ASPECT = "(function(){try{var v=document.querySelector('video');" +
+    /**
+     * 접근할 수 있는 모든 `<video>` 를 모으는 JS 조각 (v2.1.4).
+     *
+     * 드라마·영상 사이트는 재생기를 **같은 사이트의 iframe 안**에 두기도 하고, 플레이어 UI 를
+     * **shadowRoot** 로 감싸기도 해서 `document.querySelector('video')` 만으로는 영상을 찾지
+     * 못했습니다(그래서 전체 화면에서 PiP·오프닝 건너뛰기가 동작하지 않았습니다).
+     * 이 함수는 지금 문서 → iframe(같은 출처) 문서 → shadowRoot 순서로 최대 4단계까지 훑고,
+     * 영상이 하나도 없는 문서에서만 shadowRoot 를 찾습니다. cross-origin iframe 은
+     * `contentDocument` 가 null 이라 조용히 건너뜁니다.
+     */
+    private const val CS_VIDEOS_JS = "function csVideos(){var out=[],docs=[],roots=[];" +
+        "function add(v){for(var i=0;i<out.length;i++){if(out[i]===v)return;}out.push(v);}" +
+        "function scan(root,d){if(!root||d>4||docs.length>40)return;" +
+        "var vs=[];try{vs=root.querySelectorAll('video');}catch(e){vs=[];}" +
+        "for(var i=0;i<vs.length;i++)add(vs[i]);" +
+        "var fr=[];try{fr=root.querySelectorAll('iframe,frame');}catch(e){fr=[];}" +
+        "for(var j=0;j<fr.length;j++){var dd=null;try{dd=fr[j].contentDocument;}catch(e){dd=null;}" +
+        "if(dd&&docs.indexOf(dd)<0){docs.push(dd);scan(dd,d+1);}}" +
+        "if(vs.length)return;" +
+        "var all=[];try{all=root.querySelectorAll('*');}catch(e){all=[];}" +
+        "var n=all.length>3000?3000:all.length;" +
+        "for(var k=0;k<n;k++){var sr=null;try{sr=all[k].shadowRoot;}catch(e){sr=null;}" +
+        "if(sr&&roots.indexOf(sr)<0){roots.push(sr);scan(sr,d+1);}}}" +
+        "scan(document,0);return out;}"
+
+    /** 전체 화면 영상의 실제 비율(가로x세로). 꽉 찬 화면·PiP 비율을 계산할 때 씁니다. */
+    val VIDEO_ASPECT = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();if(!l.length)return '';var v=l[0];" +
+        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&l[i].videoWidth>0){v=l[i];break;}}" +
+        "catch(e){}}" +
         "if(v&&v.videoWidth>0&&v.videoHeight>0)return v.videoWidth+'x'+v.videoHeight;return '';}" +
         "catch(e){return '';}})();"
 
@@ -963,26 +991,32 @@ window.__csTtsExtract = function(){
     // ------------------------------------------------------------------ v2.1.3
 
     /**
-     * 전체 화면 영상의 상태 (v2.1.3, 요청 6).
+     * 전체 화면 영상의 상태 (v2.1.3, 요청 6 / v2.1.4 iframe·shadowRoot 탐색).
      * -> "P:재생초:가로:세로" (재생 중이면 P, 멈춤이면 p). 영상이 없으면 빈 문자열.
+     * cross-origin iframe 안의 영상처럼 읽을 수 없으면 빈 문자열을 돌려줍니다.
      */
-    val FULLSCREEN_VIDEO_STATE = "(function(){try{var l=document.querySelectorAll('video');" +
-        "if(!l.length)return '';var v=null;for(var i=0;i<l.length;i++){" +
-        "if(!l[i].paused&&!l[i].ended){v=l[i];break;}}" +
-        "if(!v){for(var j=0;j<l.length;j++){if(l[j].currentTime>0){v=l[j];break;}}}" +
+    val FULLSCREEN_VIDEO_STATE = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();if(!l.length)return '';var v=null;" +
+        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended){v=l[i];break;}}catch(e){}}" +
+        "if(!v){for(var j=0;j<l.length;j++){try{if(l[j].currentTime>0){v=l[j];break;}}catch(e){}}}" +
         "if(!v)v=l[0];" +
         "return (v.paused||v.ended?'p':'P')+':'+Math.floor(v.currentTime||0)+':'+" +
         "(v.videoWidth||0)+':'+(v.videoHeight||0);}catch(e){return '';}})();"
 
-    /** 오프닝 건너뛰기: 지금 영상을 40초 앞으로 (v2.1.3, 요청 6). */
-    val SKIP_OPENING_40 = "(function(){try{var l=document.querySelectorAll('video');" +
-        "if(!l.length)return '';var v=null;for(var i=0;i<l.length;i++){" +
-        "if(!l[i].paused&&!l[i].ended){v=l[i];break;}}" +
-        "if(!v){for(var j=0;j<l.length;j++){if(l[j].currentTime>0){v=l[j];break;}}}" +
+    /**
+     * 오프닝 건너뛰기: 지금 영상을 40초 앞으로 (v2.1.3, 요청 6 / v2.1.4 iframe·shadowRoot 탐색).
+     * 옮겼으면 옮긴 위치(초)를, 영상을 못 찾았으면 빈 문자열을 돌려줍니다.
+     * (앱은 빈 문자열이면 방향키·빨리감기 키를 사이트에 보내는 쪽으로 넘어갑니다.)
+     */
+    val SKIP_OPENING_40 = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();if(!l.length)return '';var v=null;" +
+        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended){v=l[i];break;}}catch(e){}}" +
+        "if(!v){for(var j=0;j<l.length;j++){try{if(l[j].currentTime>0){v=l[j];break;}}catch(e){}}}" +
         "if(!v)v=l[0];" +
-        "var end=(isFinite(v.duration)&&v.duration>0)?v.duration:(v.currentTime+40);" +
-        "v.currentTime=Math.max(0,Math.min(v.currentTime+40,end-0.5));" +
-        "return String(Math.floor(v.currentTime));}catch(e){return '';}})();"
+        "var cur=v.currentTime||0;" +
+        "var end=(isFinite(v.duration)&&v.duration>0)?v.duration:(cur+40);" +
+        "var t=Math.max(0,Math.min(cur+40,end-0.5));" +
+        "v.currentTime=t;return String(Math.floor(t));}catch(e){return '';}})();"
 
     // ------------------------------------------------------------------ v2.0.0
 

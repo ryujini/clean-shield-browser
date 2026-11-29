@@ -121,6 +121,9 @@ class VideoPlayerDialog(
     private var skipUsed = false
     private var skipShownAt = 0L
 
+    /** v2.1.4: Android 12+ 자동 PiP 를 켜 둔 상태인지. */
+    private var pipAutoEnterOn = false
+
     /** 재생 속도 (v2.1.3). */
     private var speed = 1f
     private var speedIndex = 1
@@ -435,6 +438,8 @@ class VideoPlayerDialog(
                     prepared0.start()
                 } catch (t: Throwable) {
                 }
+                // v2.1.4: 재생이 시작되면 Android 12+ 자동 PiP 를 켜 둡니다.
+                setPipAutoEnter(true)
                 updatePlayButton()
                 ticker.run()
             }
@@ -445,6 +450,8 @@ class VideoPlayerDialog(
                 }
             }
             mp.setOnCompletionListener {
+                // v2.1.4: 영상이 끝나면 자동 PiP 를 끕니다.
+                setPipAutoEnter(false)
                 updatePlayButton()
             }
             mp.setOnErrorListener { _, _, _ ->
@@ -518,6 +525,8 @@ class VideoPlayerDialog(
             if (v.isPlaying) v.pause() else v.start()
         } catch (t: Throwable) {
         }
+        // v2.1.4: 재생할 때만 자동 PiP 를 켭니다.
+        setPipAutoEnter(isPlaying())
         updatePlayButton()
         if (controls?.visibility != View.VISIBLE) {
             controls?.visibility = View.VISIBLE
@@ -536,6 +545,28 @@ class VideoPlayerDialog(
             player?.isPlaying == true
         } catch (t: Throwable) {
             false
+        }
+    }
+
+    /** 재생 창이 화면에 떠 있는지 (v2.1.4 — 멈춰 있어도 PiP 로 넘어가게). */
+    fun isOpen(): Boolean = overlay != null
+
+    /**
+     * Android 12+ 자동 PiP 를 켜거나 끕니다 (v2.1.4).
+     *
+     * 재생이 시작될 때 미리 켜 두면, 제스처 내비게이션에서 위로 밀어 홈으로 나갈 때
+     * `onUserLeaveHint()` 가 불리지 않아도 시스템이 알아서 작은 창으로 넘겨 줍니다.
+     * 재생을 멈추거나 창을 닫으면 꺼 둡니다.
+     */
+    private fun setPipAutoEnter(on: Boolean) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
+        if (pipAutoEnterOn == on) return
+        if (inPip) return
+        val params = pipParams(on) ?: return
+        try {
+            activity.setPictureInPictureParams(params)
+            pipAutoEnterOn = on
+        } catch (t: Throwable) {
         }
     }
 
@@ -667,8 +698,8 @@ class VideoPlayerDialog(
 
     // ---------------------------------------------------------------- 작은 창(PiP)
 
-    /** PiP 로 들어갈 때 쓸 화면 비율과 설정 (v2.1.3, 요청 5). */
-    fun pipParams(): PictureInPictureParams? {
+    /** PiP 로 들어갈 때 쓸 화면 비율과 설정 (v2.1.3, 요청 5 / v2.1.4 자동 진입). */
+    fun pipParams(autoEnter: Boolean = true): PictureInPictureParams? {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
         return try {
             val aspect = if (videoAspect > 0.01f) videoAspect else 16f / 9f
@@ -677,9 +708,12 @@ class VideoPlayerDialog(
             var height = Math.round(width / aspect)
             if (height < 7) height = 7
             if (height > 38) height = 38
-            PictureInPictureParams.Builder()
+            val builder = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(width, height))
-                .build()
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(autoEnter)
+            }
+            builder.build()
         } catch (t: Throwable) {
             null
         }
@@ -994,6 +1028,8 @@ class VideoPlayerDialog(
         if (active === this) active = null
         prepared = false
         releasePlayer()
+        // v2.1.4: 창을 닫으면 자동 PiP 도 끕니다.
+        setPipAutoEnter(false)
         handler.removeCallbacks(ticker)
         handler.removeCallbacks(pillHide)
         handler.removeCallbacks(hideHud)
