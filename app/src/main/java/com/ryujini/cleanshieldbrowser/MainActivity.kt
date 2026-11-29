@@ -1875,7 +1875,7 @@ class MainActivity : Activity() {
             customViewCallback = callback
 
             // 영상 위에 손가락 두 개로 확대(최대 5배)·한 손가락 이동, 그리고 구석의
-            // `⛶ 원본 / 꽉찬화면` · `🔒 잠금` 과 가운데 밝기·소리 게이지를 얹습니다 (v2.1.0).
+            // "꽉찬화면" 단추를 얹습니다 (v1.6.0, 요청 2).
             val holder = FullscreenHolder(this@MainActivity)
             holder.setBackgroundColor(Color.BLACK)
             holder.addView(
@@ -1885,8 +1885,8 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             )
+            holder.addView(zoomPill(holder))
             fullscreenHolder = holder
-            installFullscreenControls(holder)
             contentHolder.addView(
                 holder,
                 FrameLayout.LayoutParams(
@@ -1998,13 +1998,6 @@ class MainActivity : Activity() {
     private fun exitFullscreen() {
         val holder = fullscreenHolder ?: return
         val view = customView
-        // v2.1.0: 꽉찬화면으로 페이지 영상에 걸어 둔 CSS 를 걷어 내고 나갑니다.
-        try {
-            if (holder.isFilled()) {
-                webView.evaluateJavascript(Scripts.VIDEO_COVER_OFF, null)
-            }
-        } catch (t: Throwable) {
-        }
         try {
             holder.removeAllViews()
         } catch (t: Throwable) {
@@ -2041,18 +2034,14 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- fullscreen (v1.6.0 → v2.1.0)
+    // ---------------------------------------------------------------- fullscreen zoom
 
     /**
-     * 전체 화면 영상 (v1.6.0 → v2.1.0 넷플릭스 스타일).
+     * 전체 화면 영상 확대 (v1.6.0, 요청 2).
      *
-     * 손가락 두 개로 1배에서 **5배**까지 확대하고, 확대된 동안에는 한 손가락으로 끌어 옮깁니다.
-     * 화면 왼쪽을 위아래로 끌면 밝기(☀️), 오른쪽을 끌면 소리(🔊)가 바뀌고 세로 막대 게이지로
-     * 보여 줍니다. 구석에는 `⛶ 원본 / 꽉찬화면` 과 `🔒 잠금` 단추가 있습니다.
-     *
-     * `꽉찬화면` 은 화면을 통째로 늘리는 대신 페이지의 <video> 에 `object-fit: cover` 를 걸어
-     * 영상만 화면을 덮게 합니다. 그래서 사이트 재생기의 재생 막대·단추·자막이 화면 밖으로
-     * 밀려나지 않습니다. (영상 요소를 못 찾으면 예전처럼 화면 배율로 채웁니다)
+     * 손가락 두 개로 1배에서 5배까지 확대하고, 확대된 동안에는 한 손가락으로 끌어 옮깁니다.
+     * 사이트 플레이어가 핀치를 가로채는 경우가 있어 구석에 단추도 두었습니다.
+     * 단추는 1배 → 꽉 찬 화면 → 5배 순서로 돕니다.
      */
     private inner class FullscreenHolder(context: Context) : FrameLayout(context) {
 
@@ -2064,38 +2053,31 @@ class MainActivity : Activity() {
         private var lastX = 0f
         private var lastY = 0f
         private var moving = false
+        private var step = 0
         private var videoView: View? = null
-        private var aspectPill: TextView? = null
-        private var lockPill: TextView? = null
-        private var brightGauge: HudGauge? = null
-        private var volumeGauge: HudGauge? = null
-
-        /** `꽉찬화면` 상태인지. 페이지 영상에 CSS(object-fit: cover)를 걸어 채웁니다. */
-        private var fillMode = false
-
-        /** CSS 로 채우지 못해 화면 배율로 채웠을 때의 배율 (밝기·소리 제스처의 한계). */
-        private var fillScale = 1f
-
-        /** 화면 크기가 잡힌 뒤 한 번 더 배율을 계산해야 하는지. */
+        private var pill: TextView? = null
         private var pendingFill = false
 
-        /** 손가락을 잠갔는지 (잠근 동안에는 🔓 단추만 받습니다). */
-        private var locked = false
+        /**
+         * v1.9.0: `꽉찬화면` 배율(1.25~1.35배). 이 배율까지는 한 손가락 위아래로
+         * 왼쪽=밝기, 오른쪽=볼륨을 바꾸고, 이보다 더 확대했을 때만 한 손가락 이동(팬)입니다.
+         */
+        private var fillScale = 1f
 
         /** 두 손가락 중심점의 직전 위치 (v1.7.0: 두 손가락 이동). */
         private var pinchX = 0f
         private var pinchY = 0f
 
+        // v1.8.0: 밝기(화면 왼쪽) · 소리(오른쪽) 상하 제스처.
         /** 0 = 없음, 1 = 왼쪽 밝기, 2 = 오른쪽 소리. */
         private var gestureMode = 0
         private var gestureStartX = 0f
         private var gestureStartY = 0f
         private var gestureBase = 0f
-
+        private var hud: TextView? = null
         private val hudHide = Runnable {
             try {
-                brightGauge?.visibility = View.GONE
-                volumeGauge?.visibility = View.GONE
+                hud?.visibility = View.GONE
             } catch (t: Throwable) {
             }
         }
@@ -2147,17 +2129,29 @@ class MainActivity : Activity() {
             }
         }
 
-        /** 화면 가운데에 잠깐 뜨는 세로 막대 게이지 (☀️ 밝기 65% / 🔊 볼륨 50%). */
-        private fun showGauge(side: Int, value: Float) {
-            val bright = brightGauge ?: return
-            val volume = volumeGauge ?: return
-            if (side == 1) {
-                bright.showGauge(value.coerceIn(0.05f, 1f))
-                volume.visibility = View.GONE
-            } else {
-                volume.showGauge(value.coerceIn(0f, 1f))
-                bright.visibility = View.GONE
+        /** 화면 가운데에 잠깐 뜨는 반투명 안내 (☀️ 밝기 65% / 🔊 볼륨 50%). */
+        private fun showHud(text: String) {
+            val label = hud ?: TextView(context).apply {
+                textSize = 13f
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                background = Skin.rounded(0xCC151B24.toInt(), 18, context)
+                setPadding(dp(16), dp(9), dp(16), dp(9))
+                isClickable = false
+                isFocusable = false
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.CENTER
+                )
+            }.also {
+                hud = it
+                addView(it)
             }
+            label.text = text
+            label.visibility = View.VISIBLE
+            label.alpha = 0.95f
             removeCallbacks(hudHide)
             postDelayed(hudHide, 900)
         }
@@ -2172,6 +2166,7 @@ class MainActivity : Activity() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 setZoom(zoom * detector.scaleFactor)
                 // v1.7.0 (요청 11): 두 손가락을 함께 옴기면 그 움직임만큼 영상을 끌어 옮깁니다.
+                // (손가락 두 개로 확대하면서 동시에 이동하는, 사진 앱과 같은 방식)
                 if (zoom > 1f) {
                     val dx = detector.focusX - pinchX
                     val dy = detector.focusY - pinchY
@@ -2187,17 +2182,11 @@ class MainActivity : Activity() {
             }
         })
 
-        fun bind(content: View, aspect: TextView, lock: TextView, bright: HudGauge, volume: HudGauge) {
-            videoView = content
-            aspectPill = aspect
-            lockPill = lock
-            brightGauge = bright
-            volumeGauge = volume
+        fun bindVideo(view: View, pillView: TextView) {
+            videoView = view
+            pill = pillView
             updateLabel()
         }
-
-        /** 꽉찬화면(CSS)이 걸려 있는지. 전체 화면에서 나갈 때 걷어 내는 데 씁니다. */
-        fun isFilled(): Boolean = fillMode
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             super.onLayout(changed, l, t, r, b)
@@ -2208,41 +2197,26 @@ class MainActivity : Activity() {
             applyTransform()
         }
 
-        /**
-         * ⛶ 원본 ↔ 꽉찬화면.
-         *
-         * 꽉찬화면: 먼저 페이지 영상에 `object-fit: cover` 를 걸어 봅니다(재생기 막대·자막이
-         * 화면 안에 남는 방식). 영상 요소를 못 찾으면 예전처럼 화면 배율로 채웁니다.
-         */
-        fun toggleAspect() {
-            if (fillMode) {
-                fillMode = false
-                fillScale = 1f
-                try {
-                    webView.evaluateJavascript(Scripts.VIDEO_COVER_OFF, null)
-                } catch (t: Throwable) {
-                }
+        fun cycle() {
+            if (zoom > 1.05f) {
+                // 확대된 상태에서 누르면 원래 크기로 돌아갑니다.
+                step = 0
                 setZoom(1f)
-                updateLabel()
                 return
             }
-            try {
-                webView.evaluateJavascript(Scripts.VIDEO_COVER_ON) { raw ->
-                    val applied = decodeJsString(raw) == "ok"
-                    fillMode = true
-                    if (applied) {
-                        fillScale = 1f
-                        setZoom(1f)
+            when (step) {
+                0 -> {
+                    step = 1
+                    if (width < dp(20) || height < dp(20)) {
+                        pendingFill = true
                     } else {
-                        // 화면 배율로 채우는 예전 방식으로 넘어갑니다.
-                        if (width < dp(20) || height < dp(20)) pendingFill = true else applyFillZoom()
+                        applyFillZoom()
                     }
-                    updateLabel()
                 }
-            } catch (t: Throwable) {
-                fillMode = true
-                if (width < dp(20) || height < dp(20)) pendingFill = true else applyFillZoom()
-                updateLabel()
+                else -> {
+                    step = 2
+                    setZoom(5f)
+                }
             }
         }
 
@@ -2264,6 +2238,7 @@ class MainActivity : Activity() {
                 val holderH = height.toFloat().coerceAtLeast(1f)
                 val videoRatio = videoW / videoH
                 val holderRatio = holderW / holderH
+                // 영상이 비율을 지키며 화면 안에 들어갈 때의 크기(레터박스 기준).
                 val fittedW: Float
                 val fittedH: Float
                 if (videoRatio >= holderRatio) {
@@ -2273,21 +2248,24 @@ class MainActivity : Activity() {
                     fittedH = holderH
                     fittedW = holderH * videoRatio
                 }
+                // 화면을 꽉 채우려면 두 방향 중 더 크게 늘려야 하는 쪽을 따릅니다.
                 var fill = maxOf(holderW / fittedW.coerceAtLeast(1f), holderH / fittedH.coerceAtLeast(1f))
+                // 16:9 영상이 20:9 이상 긴 화면에 들어오면 1.25배보다 작게 잡히지 않게 합니다.
                 if (videoRatio in 1.5f..2.0f && holderRatio > 1.9f && fill < 1.25f) fill = 1.25f
                 val target = fill.coerceIn(1f, 5f)
+                // v1.9.0: 지금 화면의 꽉찬화면 배율을 기억해 두고, 밝기·볼륨 제스처의 한계로 씁니다.
                 fillScale = target
                 setZoom(target)
             }
         }
 
-        /** 1배에서 5배까지. */
         fun setZoom(value: Float) {
             zoom = value.coerceIn(1f, 5f)
             if (zoom <= 1.02f) {
                 zoom = 1f
                 transX = 0f
                 transY = 0f
+                step = 0
             }
             applyTransform()
         }
@@ -2309,43 +2287,15 @@ class MainActivity : Activity() {
         }
 
         private fun updateLabel() {
-            aspectPill?.text = when {
-                fillMode -> "⛶ 꽉찬화면"
-                zoom > 1.02f -> "×" + String.format(Locale.KOREA, "%.1f", zoom)
-                else -> "⛶ 원본"
+            val text = when {
+                zoom <= 1.02f -> "⛶ 꽉찬화면"
+                zoom >= 4.9f -> "1x 되돌리기"
+                else -> "×" + String.format(Locale.KOREA, "%.1f", zoom)
             }
-        }
-
-        /** 🔒 잠금: 잘못 눌러 영상이 멈추거나 전체 화면이 풀리지 않게 손가락을 막습니다. */
-        fun setLocked(on: Boolean) {
-            locked = on
-            aspectPill?.visibility = if (on) View.GONE else View.VISIBLE
-            lockPill?.text = if (on) "🔓" else "🔒"
-            if (on) {
-                hudHide.run()
-            } else {
-                updateLabel()
-            }
+            pill?.text = text
         }
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-            // 잠근 동안에는 🔓 단추만 받습니다.
-            if (locked) {
-                val pill = lockPill
-                if (pill != null && pill.visibility == View.VISIBLE) {
-                    val pad = dp(12)
-                    if (ev.x >= pill.left - pad && ev.x <= pill.right + pad &&
-                        ev.y >= pill.top - pad && ev.y <= pill.bottom + pad
-                    ) {
-                        return try {
-                            super.dispatchTouchEvent(ev)
-                        } catch (t: Throwable) {
-                            true
-                        }
-                    }
-                }
-                return true
-            }
             scaleDetector.onTouchEvent(ev)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -2357,8 +2307,9 @@ class MainActivity : Activity() {
                     gestureStartY = ev.y
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    // 확대하지 않은 상태(꽉찬화면 포함)에서 한 손가락을 위아래로 끌면
+                    // v1.8.0: 확대되지 않은 상태에서 한 손가락을 위아래로 끌면
                     // 왼쪽은 밝기, 오른쪽은 소리를 바꿉니다.
+                    // v1.9.0: `꽉찬화면`(1.25~1.35배)까지도 밝기·볼륨이 되도록 기준을 꽉찬화면 배율로 옮겼습니다.
                     if (zoom <= fillScale + 0.05f && !scaleDetector.isInProgress && ev.pointerCount == 1) {
                         val dx = ev.x - gestureStartX
                         val dy = ev.y - gestureStartY
@@ -2371,15 +2322,16 @@ class MainActivity : Activity() {
                             val value = (gestureBase + ratio).coerceIn(0f, 1f)
                             if (gestureMode == 1) {
                                 applyBrightness(value)
-                                showGauge(1, value)
+                                showHud("☀️ 밝기 " + Math.round(value.coerceIn(0.05f, 1f) * 100) + "%")
                             } else {
                                 applyVolume(value)
-                                showGauge(2, value)
+                                showHud("🔊 볼륨 " + Math.round(value * 100) + "%")
                             }
                             return true
                         }
                     }
-                    // 한 손가락 이동(팬)은 더 확대했을 때만 합니다.
+                    // v1.9.0: 한 손가락 이동(팬)은 꽉찬화면보다 더 확대했을 때만 합니다.
+                    // (꽉찬화면 안에서는 두 손가락으로 옮깁니다)
                     if (!scaleDetector.isInProgress && zoom > fillScale + 0.05f) {
                         val dx = ev.x - lastX
                         val dy = ev.y - lastY
@@ -2410,6 +2362,7 @@ class MainActivity : Activity() {
                 }
 
                 MotionEvent.ACTION_POINTER_UP -> {
+                    // 손가락 하나를 떼면 남은 손가락 위치에서 이어서 끌 수 있게 합니다.
                     if (ev.pointerCount > 0) {
                         lastX = ev.getX(0)
                         lastY = ev.getY(0)
@@ -2426,75 +2379,29 @@ class MainActivity : Activity() {
         }
     }
 
-    /**
-     * 전체 화면 구석의 단추와 가운데 게이지를 답니다 (v2.1.0).
-     *  - 오른쪽 아래 `⛶ 원본 / 꽉찬화면`
-     *  - 오른쪽 위 `🔒 잠금`
-     *  - 가운데 `☀️` · `🔊` 세로 막대 게이지
-     */
-    private fun installFullscreenControls(holder: FullscreenHolder) {
-        val aspect = TextView(this).apply {
-            text = "⛶ 원본"
+    private fun zoomPill(holder: FullscreenHolder): TextView {
+        val pill = TextView(this).apply {
+            text = "⛶ 꽉찬화면"
             textSize = 11f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = Skin.rounded(0x73000000, 15, this@MainActivity)
+            background = Skin.rounded(0x66000000, 15, this@MainActivity)
             setPadding(dp(11), dp(6), dp(11), dp(6))
-            alpha = 0.92f
+            alpha = 0.9f
             isClickable = true
-            setOnClickListener { holder.toggleAspect() }
-        }
-        holder.addView(aspect, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.BOTTOM or Gravity.END
-        ).apply {
-            rightMargin = dp(14)
-            bottomMargin = dp(20)
-        })
-
-        val lock = TextView(this).apply {
-            text = "🔒"
-            textSize = 13f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = Skin.rounded(0x73000000, 15, this@MainActivity)
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            alpha = 0.92f
-            isClickable = true
-            setOnClickListener {
-                toast("화면을 잠갔어요 · 🔓 를 누르면 풀려요")
-                holder.setLocked(true)
+            setOnClickListener { holder.cycle() }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                rightMargin = dp(14)
+                bottomMargin = dp(20)
             }
         }
-        holder.addView(lock, FrameLayout.LayoutParams(
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            ViewGroup.LayoutParams.WRAP_CONTENT,
-            Gravity.TOP or Gravity.END
-        ).apply {
-            rightMargin = dp(12)
-            topMargin = dp(12)
-        })
-
-        val bright = HudGauge(this, "☀️").apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            )
-        }
-        val volume = HudGauge(this, "🔊").apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.CENTER
-            )
-        }
-        holder.addView(bright)
-        holder.addView(volume)
-
         val content = customView
-        if (content != null) holder.bind(content, aspect, lock, bright, volume)
+        if (content != null) holder.bindVideo(content, pill)
+        return pill
     }
 
     private fun blockedResponse(): WebResourceResponse {
