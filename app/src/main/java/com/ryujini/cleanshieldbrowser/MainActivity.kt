@@ -469,6 +469,10 @@ class MainActivity : Activity() {
         cookies.setAcceptThirdPartyCookies(webView, true)
         userAgentString = settings.userAgentString ?: ""
 
+        // 첫 화면에서는 길게 누르기가 글자 선택 대신 우리 메뉴를 띄우도록, WebView 의 기본
+        // 길게 누르기(선택·이미지 저장 메뉴)를 첫 화면에서만 막습니다 (v1.6.0).
+        webView.setOnLongClickListener { isHomePage() }
+
         webView.addJavascriptInterface(Bridge(), "CS")
         webView.webViewClient = BrowserClient()
         webView.webChromeClient = ChromeClient()

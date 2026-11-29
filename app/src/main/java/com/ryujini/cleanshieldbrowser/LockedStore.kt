@@ -4,8 +4,6 @@ import android.content.ContentValues
 import android.content.Context
 import android.net.Uri
 import android.os.Environment
-import android.os.Handler
-import android.os.Looper
 import android.provider.MediaStore
 import androidx.core.content.FileProvider
 import org.json.JSONArray
@@ -47,8 +45,6 @@ object LockedStore {
     private const val PIN_HASH = "lock_pin_hash"
     private const val PIN_SALT = "lock_pin_salt"
     private const val LIST_KEY = "locked_files"
-
-    private val main = Handler(Looper.getMainLooper())
 
     private fun prefs(context: Context) =
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
