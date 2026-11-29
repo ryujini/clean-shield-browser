@@ -27,6 +27,57 @@ object Reader {
 
     fun sentenceCount(text: String): Int = sentences(text).size
 
+    /** 짧은 글은 요약하지 않고 그대로 읽는 기준 (v1.6.0). */
+    private const val SHORT_CHARS = 1000
+    private const val SHORT_LINES = 20
+
+    /**
+     * 읽어 주기에 넘길 글 (v1.6.0).
+     *
+     * 판 같은 커뮤니티 글은 길어야 몇백 자입니다. 그런 글을 4~6문장으로 잘라 읽으면 문맥이
+     * 끊겨서 무슨 말인지 알 수 없습니다. 그래서 짧은 글(1,000자 이하, 또는 20줄 이하의 짧은
+     * 줄글)은 정리한 본문을 그대로 읽고, 긴 기사만 예전처럼 추출 요약합니다.
+     */
+    fun forReading(text: String, maxSentences: Int = 5): String {
+        val cleaned = normalize(text)
+        if (cleaned.isEmpty()) return ""
+        if (isShort(cleaned)) return wholeForSpeech(cleaned)
+        return summarize(cleaned, maxSentences)
+    }
+
+    /** 요약하지 않고 읽을 만한 길이인지. */
+    fun isShort(text: String): Boolean {
+        if (text.length <= SHORT_CHARS) return true
+        val lines = text.split(Regex("\\n+")).map { it.trim() }.filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return true
+        if (lines.size > SHORT_LINES) return false
+        val average = lines.sumOf { it.length }.toDouble() / lines.size
+        // 줄은 적은데 한 줄이 아주 길면 기사이므로 요약 대상입니다.
+        return average < 120
+    }
+
+    /** 여러 줄로 된 짧은 글을 읽기 좋게 한 덩어리로 잇습니다(문단 사이만 띄웁니다). */
+    private fun wholeForSpeech(text: String): String {
+        val builder = StringBuilder()
+        for (line in text.split(Regex("\\n+"))) {
+            val piece = line.trim()
+            if (piece.isEmpty()) continue
+            if (builder.isNotEmpty()) builder.append(' ')
+            builder.append(piece)
+            if (builder.length >= 1600) break
+        }
+        return builder.toString().trim()
+    }
+
+    /** 줄바꿈은 살리되 공백·빈 줄을 정리합니다. */
+    private fun normalize(text: String): String {
+        return text
+            .replace("\u00a0", " ")
+            .replace(Regex("[ \\t]+"), " ")
+            .replace(Regex("\\n{3,}"), "\n\n")
+            .trim()
+    }
+
     /** 문장 단위로 나눕니다. 줄바꿈은 문장 경계로 보고, 너무 짧은 토막은 버립니다. */
     fun sentences(text: String): List<String> {
         if (text.isBlank()) return emptyList()
