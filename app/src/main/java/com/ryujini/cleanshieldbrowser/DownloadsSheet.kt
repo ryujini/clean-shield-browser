@@ -193,6 +193,12 @@ class DownloadsSheet(
     // ------------------------------------------------------------- actions
 
     private fun openPublic(file: DownloadedFile) {
+        // v1.9.0: 설치 권한(REQUEST_INSTALL_PACKAGES)을 뺐으므로 앱이 APK 를 직접 설치 화면으로
+        // 넘길 수 없습니다. 폰의 기본 파일 앱(다운로드 폴더)에서 눌러 설치하도록 안내합니다.
+        if (file.name.endsWith(".apk", true)) {
+            showApkGuide(file.name)
+            return
+        }
         if (DownloadsStore.open(activity, file)) return
         Dialogs.show(
             activity,
@@ -203,6 +209,21 @@ class DownloadsSheet(
                 DlgButton("닫기")
             ),
             "이 형식을 열 수 있는 앱을 찾지 못했어요.\n공유로 다른 앱에 보내거나, 시스템 파일 앱에서 열어 보세요."
+        )
+    }
+
+    /** APK 는 앱 안에서 설치하지 않고, 폰의 기본 설치 화면으로 안내합니다 (v1.9.0). */
+    private fun showApkGuide(name: String) {
+        Dialogs.show(
+            activity,
+            name,
+            null,
+            listOf(
+                DlgButton("다운로드 폴더 열기", DlgButton.Role.PRIMARY) { DownloadsFolder.open(activity) },
+                DlgButton("닫기")
+            ),
+            "앱 설치 권한을 뺐기 때문에 지니브라우저가 APK 를 바로 설치하지 않습니다.\n" +
+                "다운로드 폴더나 완료 알림에서 이 파일을 누르면 폰의 기본 설치 화면이 열립니다."
         )
     }
 
