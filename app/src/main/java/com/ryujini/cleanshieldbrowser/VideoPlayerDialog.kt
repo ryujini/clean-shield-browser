@@ -66,7 +66,12 @@ import java.util.Locale
 class VideoPlayerDialog(
     private val activity: Activity,
     private val title: String,
-    private val uri: Uri
+    private val uri: Uri,
+    /**
+     * 창을 닫을 때(✕·재생 실패 포함) 한 번 불립니다 (v2.1.5).
+     * 다운로드 탐색기의 📱 로 폰 영상을 열었을 때, 재생이 끝나면 목록으로 돌아오게 하는 데 씁니다.
+     */
+    private val onClosed: (() -> Unit)? = null
 ) {
 
     companion object {
@@ -121,8 +126,21 @@ class VideoPlayerDialog(
     private var skipUsed = false
     private var skipShownAt = 0L
 
+    /** v2.1.5: 이 영상에서 `오프닝 건너뛰기` 를 한 번이라도 보여 줬는지(세션당 1회). */
+    private var skipSeen = false
+
     /** v2.1.4: Android 12+ 자동 PiP 를 켜 둔 상태인지. */
     private var pipAutoEnterOn = false
+
+    /**
+     * v2.1.5: 폰 저장소에서 고른 동영상(content://...)을 MediaPlayer 가 바로 못 읽을 때
+     * 앱 캐시로 한 번 복사해 재생합니다. 닫을 때 지웁니다.
+     */
+    private var cachedCopy: java.io.File? = null
+    private var copyTried = false
+
+    /** onClosed 를 두 번 부르지 않기 위한 표시 (v2.1.5). */
+    private var closedNotified = false
 
     /** 재생 속도 (v2.1.3). */
     private var speed = 1f
@@ -415,7 +433,14 @@ class VideoPlayerDialog(
                     .build()
             )
             mp.setSurface(Surface(surfaceTexture))
-            mp.setDataSource(activity, uri)
+            // v2.1.5: 파일 경로든 폰에서 고른 content:// 주소든 모두 재생합니다.
+            // (캐시에 복사해 둔 경우에는 그 파일 경로로 엽니다.)
+            val copy = cachedCopy
+            if (copy != null) {
+                mp.setDataSource(copy.absolutePath)
+            } else {
+                mp.setDataSource(activity, uri)
+            }
             mp.setOnPreparedListener { prepared0 ->
                 prepared = true
                 try {
@@ -455,7 +480,15 @@ class VideoPlayerDialog(
                 updatePlayButton()
             }
             mp.setOnErrorListener { _, _, _ ->
-                toast("이 영상은 앱 안에서 재생하지 못했어요. 다른 플레이어로 열어 볼게요")
+                // v2.1.5: content:// 주소를 제공자 쪽에서 바로 못 열어 주는 경우(클라우드·문서 제공자 등)
+                // 앱 캐시로 한 번 복사해 다시 시도합니다.
+                if (!copyTried && uri.scheme.equals("content", true) && cachedCopy == null) {
+                    copyTried = true
+                    releasePlayer()
+                    retryWithCopy()
+                    return@setOnErrorListener true
+                }
+                toast("이 영상은 앱 안에서 재생하지 못했어요")
                 dismiss()
                 true
             }
@@ -465,6 +498,50 @@ class VideoPlayerDialog(
             toast("영상을 열지 못했어요")
             dismiss()
         }
+    }
+
+    /**
+     * content:// 동영상을 앱 캐시로 한 번 복사한 뒤 다시 재생을 준비합니다 (v2.1.5).
+     * 몇백 MB 짜리도 있을 수 있어 다른 스레드에서 복사하고, 끝나면 화면 스레드에서 이어 갑니다.
+     */
+    private fun retryWithCopy() {
+        toast("이 영상을 준비하고 있어요…")
+        Thread {
+            val target = try {
+                val dir = java.io.File(activity.cacheDir, "picked").apply { mkdirs() }
+                val out = java.io.File(dir, "copy_" + System.currentTimeMillis() + ".mp4")
+                val opened = activity.contentResolver.openInputStream(uri)
+                if (opened == null) {
+                    null
+                } else {
+                    opened.use { input ->
+                        out.outputStream().use { sink -> input.copyTo(sink, 128 * 1024) }
+                    }
+                    if (out.length() > 0L) out else {
+                        out.delete()
+                        null
+                    }
+                }
+            } catch (t: Throwable) {
+                null
+            }
+            handler.post {
+                if (overlay == null) {
+                    try {
+                        target?.delete()
+                    } catch (t: Throwable) {
+                    }
+                    return@post
+                }
+                if (target == null) {
+                    toast("이 영상은 앱 안에서 재생하지 못했어요")
+                    dismiss()
+                    return@post
+                }
+                cachedCopy = target
+                prepareIfPossible()
+            }
+        }.start()
     }
 
     private fun releasePlayer() {
@@ -626,16 +703,24 @@ class VideoPlayerDialog(
     // ---------------------------------------------------------------- 오프닝 건너뛰기
 
     /**
-     * 재생 초반(0~3분)에 `오프닝 건너뛰기` 단추를 띄웁니다 (v2.1.3, 요청 6).
-     * 한 번 쓴 뒤에는 다시 뜨지 않고, 누르지 않아도 15초 뒤 스르르 사라집니다.
+     * 재생 초반(0~3분)에 `오프닝 건너뛰기` 단추를 띄웁니다 (v2.1.3 → v2.1.5).
+     *
+     * v2.1.5 (추가 피드백): 한 영상 세션에 **최초 1회만**. 띄우는 순간 skipUsed 를 세워 두므로
+     * 15초가 지나 사라지거나 눌러서 사라진 뒤에는 일시정지·재개해도 다시 뜨지 않고,
+     * 3분을 넘긴 위치에서 시작한 이어보기에서도 뜨지 않습니다.
      */
     private fun updateSkipHint(position: Int) {
         val button = skipBtn ?: return
-        if (skipUsed || inPip) {
+        if (inPip) {
             if (button.visibility == View.VISIBLE) hideSkip()
             return
         }
-        if (position > SKIP_WINDOW_MS) {
+        // 이미 눌렀거나(썼거나) 한 번 보여 주고 사라진 뒤에는 다시 띄우지 않습니다.
+        if (skipUsed || (skipSeen && button.visibility != View.VISIBLE)) {
+            if (button.visibility == View.VISIBLE) hideSkip(true)
+            return
+        }
+        if (position > SKIP_WINDOW_MS || position < 0) {
             if (button.visibility == View.VISIBLE) hideSkip(true)
             return
         }
@@ -650,6 +735,8 @@ class VideoPlayerDialog(
             }
             return
         }
+        // 세션당 한 번만 보여 줍니다.
+        skipSeen = true
         skipShownAt = System.currentTimeMillis()
         button.animate().cancel()
         button.visibility = View.VISIBLE
@@ -1028,6 +1115,12 @@ class VideoPlayerDialog(
         if (active === this) active = null
         prepared = false
         releasePlayer()
+        // v2.1.5: 폰 영상을 임시로 복사해 둔 파일은 닫을 때 지웁니다.
+        try {
+            cachedCopy?.delete()
+        } catch (t: Throwable) {
+        }
+        cachedCopy = null
         // v2.1.4: 창을 닫으면 자동 PiP 도 끕니다.
         setPipAutoEnter(false)
         handler.removeCallbacks(ticker)
@@ -1042,6 +1135,14 @@ class VideoPlayerDialog(
         }
         restoreBrightness()
         exitFullscreenWindow()
+        // v2.1.5: 📱 로 연 폰 영상이 끝나면 다운로드 탐색기로 돌아오게 합니다.
+        if (root != null && !closedNotified) {
+            closedNotified = true
+            try {
+                onClosed?.invoke()
+            } catch (t: Throwable) {
+            }
+        }
     }
 
     private fun clock(millis: Long): String {

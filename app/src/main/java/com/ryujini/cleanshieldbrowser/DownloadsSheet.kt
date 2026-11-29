@@ -2,49 +2,139 @@ package com.ryujini.cleanshieldbrowser
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.graphics.Bitmap
 import android.graphics.Typeface
+import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.text.InputFilter
 import android.text.InputType
 import android.text.TextUtils
+import android.util.LruCache
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.EditText
+import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 
 /**
- * 앱 안 다운로드 목록 (v1.5.0 → v1.6.0).
+ * 앱 안 다운로드 목록 — 파일 탐색기 (v1.5.0 → v2.1.5, 요청 2).
  *
- * 받아 둔 파일을 앱 안에서 바로 열고·공유하고·지웁니다. v1.6.0 에서는 줄을 길게 누르면
- * 4자리 비밀번호로 잠그거나 풀 수 있고, 잠근 파일은 🔒 표시와 함께 이 목록에만 보입니다
- * (공개 Download 폴더에서 빼서 '내 파일'·갤러리에는 나타나지 않습니다).
+ * v2.1.4 까지는 받은 파일을 한 줄씩 죽 늘어놓은 목록이었습니다. v2.1.5 부터는
+ * **일반 보관함**과 **잠금 보관함**을 각각 파일 탐색기처럼 씁니다.
+ *
+ *  - ➕ 새 폴더 · 폴더 들어가기 · ⬆ 상위 폴더/경로(breadcrumb)로 이동
+ *  - ✏️ 파일·폴더 이름 바꾸기, 📁 다른 폴더로 파일(폴더) 옮기기
+ *  - 🔀 정렬 (최신순 · 이름순 · 크기순)
+ *  - 🗑️ 삭제 (폴더를 지우면 안의 파일은 위 폴더로 올라갑니다 — 파일은 지우지 않음)
+ *  - 영상은 첫 장면 **썸네일**, 그 밖의 파일은 종류 아이콘 + 용량·날짜
+ *  - 📱 폰에 저장된 동영상을 골라 앱 안 재생 창([VideoPlayerDialog])으로 바로 재생
+ *
+ * 폴더는 [DownloadLibrary] 에 적어 두는 **갈피**입니다. 실제 파일은 지금처럼 Download 폴더
+ * (잠근 파일은 앱 전용 저장소)에 그대로 있어서, 폴더 정리로 파일이 복사되거나 사라지지 않습니다.
+ * 4자리 비밀번호 잠금은 그대로입니다 — 잠금 보관함을 처음 열 때 비밀번호를 묻습니다.
  */
 class DownloadsSheet(
     private val activity: Activity,
-    private val onNeedsDeleteApproval: (List<Uri>) -> Unit = {}
+    private val onNeedsDeleteApproval: (List<Uri>) -> Unit = {},
+    private val onPickPhoneVideo: (() -> Unit)? = null
 ) {
+
+    private companion object {
+        const val SORT_RECENT = 0
+        const val SORT_NAME = 1
+        const val SORT_SIZE = 2
+    }
 
     private var dialog: AlertDialog? = null
     private val ui = Handler(Looper.getMainLooper())
+
     private lateinit var listBox: LinearLayout
     private lateinit var countLabel: TextView
+    private lateinit var crumbLabel: TextView
+    private lateinit var upButton: TextView
+    private lateinit var sortButton: TextView
+    private var publicTab: TextView? = null
+    private var lockedTab: TextView? = null
+
     private var files: List<DownloadedFile> = emptyList()
     private var locked: List<LockedFile> = emptyList()
+
+    private var vault = DownloadLibrary.VAULT_PUBLIC
+    private var currentPath = ""
+    private var sort = SORT_RECENT
+
+    /** 이 창을 여는 동안 잠금 보관함의 비밀번호를 한 번 넣었는지. 창을 닫으면 다시 잠깁니다. */
+    private var lockedUnlocked = false
+
+    private val thumbs = object : LruCache<String, Bitmap>(64) {}
+    private val thumbPool: ExecutorService = Executors.newFixedThreadPool(2)
+    private val thumbPending = HashSet<String>()
+
+    // ---------------------------------------------------------------- 열기
 
     fun show() {
         val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
 
+        // 위쪽: ⬆ 상위 · 경로(breadcrumb) · 📱 폰 영상
+        val top = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        upButton = chip("⬆ 상위") { goUp() }
+        top.addView(upButton)
+        crumbLabel = TextView(activity).apply {
+            text = "🏠 전체"
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Skin.text(activity))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.START
+            setPadding(Skin.dp(activity, 8), Skin.dp(activity, 8), Skin.dp(activity, 4), Skin.dp(activity, 8))
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            isClickable = true
+            setOnClickListener { showPathJump() }
+        }
+        top.addView(crumbLabel)
+        if (onPickPhoneVideo != null) {
+            top.addView(chip("📱 폰 영상") { onPickPhoneVideo?.invoke() })
+        }
+        body.addView(top)
+
+        // 둘째 줄: ➕ 새 폴더 · 🔀 정렬 · 보관함 탭
+        val tools = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, Skin.dp(activity, 2), 0, Skin.dp(activity, 6))
+        }
+        tools.addView(chip("➕ 새 폴더") { askNewFolder() })
+        sortButton = chip("🔀 최신순") { askSort() }
+        tools.addView(sortButton)
+        body.addView(tools)
+
+        val tabs = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, 0, 0, Skin.dp(activity, 8))
+        }
+        publicTab = tab("📁 일반 보관함") { switchVault(DownloadLibrary.VAULT_PUBLIC) }
+        lockedTab = tab("🔒 잠금 보관함") { switchVault(DownloadLibrary.VAULT_LOCKED) }
+        tabs.addView(publicTab)
+        tabs.addView(lockedTab)
+        body.addView(tabs)
+
         countLabel = TextView(activity).apply {
             text = ""
-            textSize = 12f
+            textSize = 11.5f
             setTextColor(Skin.muted(activity))
-            setPadding(Skin.dp(activity, 2), 0, Skin.dp(activity, 2), Skin.dp(activity, 8))
+            setPadding(Skin.dp(activity, 2), 0, Skin.dp(activity, 2), Skin.dp(activity, 6))
         }
         body.addView(countLabel)
 
@@ -64,10 +154,11 @@ class DownloadsSheet(
 
         dialog = Dialogs.show(
             activity = activity,
-            title = "⬇ 다운로드 목록",
+            title = "⬇ 다운로드 탐색기",
             content = body,
             buttons = listOf(DlgButton("닫기")),
-            maxHeightFraction = 0.78f
+            maxHeightFraction = 0.84f,
+            onDismiss = { dialog = null }
         )
         reload()
     }
@@ -78,8 +169,15 @@ class DownloadsSheet(
         } catch (t: Throwable) {
         }
         dialog = null
+        // 창을 닫으면 잠금 보관함은 다시 잠깁니다.
+        lockedUnlocked = false
+        try {
+            thumbPool.shutdownNow()
+        } catch (t: Throwable) {
+        }
     }
 
+    /** 파일 목록을 다시 읽고 지금 폴더를 다시 그립니다. */
     fun reload() {
         files = try {
             DownloadsStore.list(activity)
@@ -91,40 +189,220 @@ class DownloadsSheet(
         } catch (t: Throwable) {
             emptyList()
         }
-        listBox.removeAllViews()
-        val total = files.size + locked.size
-        countLabel.text = if (total == 0) {
-            "Download 폴더에서 받은 파일을 여기서 바로 열 수 있어요."
+        // 사라진 파일의 갈피는 지웁니다(폴더는 사용자가 지울 때까지 그대로 둡니다).
+        try {
+            DownloadLibrary.prune(
+                activity,
+                DownloadLibrary.VAULT_PUBLIC,
+                files.map { keyOf(it) }.toSet()
+            )
+            DownloadLibrary.prune(
+                activity,
+                DownloadLibrary.VAULT_LOCKED,
+                locked.map { it.name }.toSet()
+            )
+        } catch (t: Throwable) {
+        }
+        render()
+    }
+
+    // ---------------------------------------------------------------- 그리기
+
+    private fun render() {
+        if (!this::listBox.isInitialized) return
+        if (dialog?.isShowing != true) return
+        val snap = DownloadLibrary.snapshot(activity, vault)
+
+        crumbLabel.text = if (currentPath.isEmpty()) {
+            "🏠 전체"
         } else {
-            "파일 " + total + "개 · 누르면 열기, 길게 누르면 잠금·이름 바꾸기·삭제"
+            "🏠 전체 › " + currentPath.split("/").joinToString(" › ")
+        }
+        upButton.visibility = if (currentPath.isEmpty()) View.GONE else View.VISIBLE
+
+        sortButton.text = "🔀 " + sortLabel()
+        renderTabs()
+
+        listBox.removeAllViews()
+
+        val folderRows = snap.children(currentPath)
+        val publicHere = if (vault == DownloadLibrary.VAULT_PUBLIC) {
+            files.filter { snap.folderOf(keyOf(it)) == currentPath }
+        } else {
+            emptyList()
+        }
+        val lockedHere = if (vault == DownloadLibrary.VAULT_LOCKED) {
+            locked.filter { snap.folderOf(it.name) == currentPath }
+        } else {
+            emptyList()
+        }
+
+        val fileRows = ArrayList<Any>()
+        fileRows.addAll(publicHere)
+        fileRows.addAll(lockedHere)
+        sortRows(fileRows)
+
+        val total = folderRows.size + fileRows.size
+        countLabel.text = when {
+            total == 0 -> if (vault == DownloadLibrary.VAULT_LOCKED) {
+                "이 폴더는 비어 있어요. 잠근 파일은 여기에만 보입니다."
+            } else {
+                "이 폴더는 비어 있어요."
+            }
+            else -> "폴더 " + folderRows.size + " · 파일 " + fileRows.size + " · " + sortLabel()
+        }
+
+        if (currentPath.isNotEmpty()) {
+            listBox.addView(upRow())
+        }
+
+        for (child in folderRows) {
+            listBox.addView(divider())
+            listBox.addView(folderRow(child, snap.fileCount(child)))
+        }
+        for (item in fileRows) {
+            listBox.addView(divider())
+            when (item) {
+                is DownloadedFile -> listBox.addView(publicRow(item))
+                is LockedFile -> listBox.addView(lockedRow(item))
+            }
         }
 
         if (total == 0) {
             listBox.addView(TextView(activity).apply {
-                text = "아직 받아 둔 파일이 없어요.\n영상을 내려받으면 이 목록에 나타납니다."
+                text = if (vault == DownloadLibrary.VAULT_LOCKED) {
+                    "아직 잠근 파일이 없어요.\n일반 보관함에서 파일을 길게 눌러 🔒 잠글 수 있어요."
+                } else {
+                    "아직 받아 둔 파일이 없어요.\n영상을 내려받거나, 위의 📱 폰 영상으로 휴대폰 동영상을 바로 열어 보세요."
+                }
                 textSize = 13f
                 setTextColor(Skin.muted(activity))
-                setPadding(Skin.dp(activity, 2), Skin.dp(activity, 6), Skin.dp(activity, 2), Skin.dp(activity, 10))
+                setLineSpacing(Skin.dp(activity, 3).toFloat(), 1f)
+                setPadding(Skin.dp(activity, 2), Skin.dp(activity, 8), Skin.dp(activity, 2), Skin.dp(activity, 12))
             })
-            return
         }
 
-        for (item in locked) {
-            if (listBox.childCount > 0) listBox.addView(divider())
-            listBox.addView(lockedRow(item))
-        }
-        for (file in files) {
-            if (listBox.childCount > 0) listBox.addView(divider())
-            listBox.addView(publicRow(file))
-        }
-        // 잠그기·삭제 뒤에 새로 만든 줄에도 고른 글꼴·글자 크기를 다시 입힙니다.
+        // 새로 만든 줄에도 고른 글꼴·글자 크기를 다시 입힙니다.
         Skin.skin(listBox)
     }
 
-    // ------------------------------------------------------------- rows
+    private fun renderTabs() {
+        styleTab(publicTab, "📁 일반 보관함 " + files.size, vault == DownloadLibrary.VAULT_PUBLIC)
+        styleTab(lockedTab, "🔒 잠금 보관함 " + locked.size, vault == DownloadLibrary.VAULT_LOCKED)
+    }
+
+    private fun styleTab(view: TextView?, label: String, selected: Boolean) {
+        val tab = view ?: return
+        tab.text = label
+        tab.setTextColor(if (selected) android.graphics.Color.WHITE else Skin.muted(activity))
+        tab.background = Skin.rounded(
+            if (selected) Skin.ACCENT else Skin.pill(activity),
+            14,
+            activity
+        )
+        tab.typeface = Typeface.create(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
+    }
+
+    private fun sortRows(rows: MutableList<Any>) {
+        val comparator = when (sort) {
+            SORT_NAME -> Comparator<Any> { a, b ->
+                nameOf(a).lowercase().compareTo(nameOf(b).lowercase())
+            }
+            SORT_SIZE -> Comparator<Any> { a, b -> sizeOf(b).compareTo(sizeOf(a)) }
+            else -> Comparator<Any> { a, b -> timeOf(b).compareTo(timeOf(a)) }
+        }
+        rows.sortWith(comparator)
+    }
+
+    private fun nameOf(item: Any): String = when (item) {
+        is DownloadedFile -> item.name
+        is LockedFile -> item.name
+        else -> ""
+    }
+
+    private fun sizeOf(item: Any): Long = when (item) {
+        is DownloadedFile -> item.size
+        is LockedFile -> item.size
+        else -> 0L
+    }
+
+    private fun timeOf(item: Any): Long = when (item) {
+        is DownloadedFile -> item.modified
+        is LockedFile -> if (item.modified > 0) item.modified else item.addedAt
+        else -> 0L
+    }
+
+    // ---------------------------------------------------------------- 줄
+
+    private fun upRow(): View {
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Skin.dp(activity, 2), Skin.dp(activity, 11), Skin.dp(activity, 2), Skin.dp(activity, 11))
+            isClickable = true
+        }
+        row.addView(iconBox("⬆"))
+        row.addView(TextView(activity).apply {
+            text = if (DownloadLibrary.parentOf(currentPath).isEmpty()) {
+                "⬆ 전체로"
+            } else {
+                "⬆ " + DownloadLibrary.nameOf(DownloadLibrary.parentOf(currentPath)) + " 폴더로"
+            }
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Skin.muted(activity))
+            setPadding(Skin.dp(activity, 10), 0, 0, 0)
+        })
+        row.setOnClickListener { goUp() }
+        return row
+    }
+
+    private fun folderRow(path: String, count: Int): View {
+        val row = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(Skin.dp(activity, 2), Skin.dp(activity, 10), Skin.dp(activity, 2), Skin.dp(activity, 10))
+            isClickable = true
+        }
+        row.addView(iconBox("📁"))
+        val texts = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(Skin.dp(activity, 10), 0, 0, 0)
+        }
+        texts.addView(TextView(activity).apply {
+            text = DownloadLibrary.nameOf(path)
+            textSize = 13.5f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Skin.text(activity))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        })
+        texts.addView(TextView(activity).apply {
+            text = "폴더 · 파일 " + count + "개"
+            textSize = 11.5f
+            setTextColor(Skin.muted(activity))
+        })
+        row.addView(texts)
+        row.addView(moreButton { folderMenu(path) })
+        row.setOnClickListener { enterFolder(path) }
+        row.setOnLongClickListener {
+            folderMenu(path)
+            true
+        }
+        return row
+    }
 
     private fun publicRow(file: DownloadedFile): View {
-        val row = rowShell(file.name, false, subtitleOf(file))
+        val row = fileRowShell(
+            name = file.name,
+            subtitle = DownloadsStore.formatSize(file.size) +
+                DownloadsStore.formatDate(file.modified).let { if (it.isBlank()) "" else " · " + it },
+            uri = file.uri,
+            video = isVideo(file.name, file.mime),
+            lockedMark = false,
+            onMore = { menuForPublic(file) }
+        )
         row.setOnClickListener { openPublic(file) }
         row.setOnLongClickListener {
             menuForPublic(file)
@@ -134,7 +412,16 @@ class DownloadsSheet(
     }
 
     private fun lockedRow(item: LockedFile): View {
-        val row = rowShell(item.name, true, subtitleOf(item))
+        val when_ = DownloadsStore.formatDate(if (item.modified > 0) item.modified else item.addedAt)
+        val row = fileRowShell(
+            name = item.name,
+            subtitle = DownloadsStore.formatSize(item.size) +
+                (if (when_.isBlank()) "" else " · " + when_) + " · 비밀번호 잠김",
+            uri = LockedStore.asDownloadedFile(activity, item)?.uri,
+            video = isVideo(item.name, item.mime),
+            lockedMark = true,
+            onMore = { menuForLocked(item) }
+        )
         row.setOnClickListener { openLocked(item) }
         row.setOnLongClickListener {
             menuForLocked(item)
@@ -143,19 +430,28 @@ class DownloadsSheet(
         return row
     }
 
-    private fun rowShell(name: String, isLocked: Boolean, subtitle: String): LinearLayout {
+    private fun fileRowShell(
+        name: String,
+        subtitle: String,
+        uri: Uri?,
+        video: Boolean,
+        lockedMark: Boolean,
+        onMore: () -> Unit
+    ): LinearLayout {
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(Skin.dp(activity, 2), Skin.dp(activity, 11), Skin.dp(activity, 2), Skin.dp(activity, 11))
+            setPadding(Skin.dp(activity, 2), Skin.dp(activity, 9), Skin.dp(activity, 2), Skin.dp(activity, 9))
             isClickable = true
         }
+        row.addView(fileIcon(name, uri, video))
         val texts = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setPadding(Skin.dp(activity, 10), 0, 0, 0)
         }
         texts.addView(TextView(activity).apply {
-            text = (if (isLocked) "🔒 " else "") + name
+            text = (if (lockedMark) "🔒 " else "") + name
             textSize = 13.5f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Skin.text(activity))
@@ -167,37 +463,353 @@ class DownloadsSheet(
             textSize = 11.5f
             setTextColor(Skin.muted(activity))
         })
-        val more = TextView(activity).apply {
+        row.addView(texts)
+        row.addView(moreButton(onMore))
+        return row
+    }
+
+    /** 영상이면 첫 장면 썸네일, 아니면(또는 못 읽으면) 종류 아이콘. */
+    private fun fileIcon(name: String, uri: Uri?, video: Boolean): View {
+        val size = Skin.dp(activity, 44)
+        val box = FrameLayout(activity).apply {
+            layoutParams = LinearLayout.LayoutParams(size, size)
+            background = Skin.rounded(Skin.pill(activity), 12, activity)
+        }
+        val fallback = TextView(activity).apply {
+            text = iconFor(name)
+            textSize = 19f
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+        }
+        box.addView(fallback)
+        if (video && uri != null) {
+            val image = ImageView(activity).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                scaleType = ImageView.ScaleType.CENTER_CROP
+            }
+            box.addView(image)
+            loadThumb(name + "|" + uri, uri, image)
+        }
+        return box
+    }
+
+    private fun iconBox(emoji: String): View {
+        val size = Skin.dp(activity, 44)
+        return TextView(activity).apply {
+            text = emoji
+            textSize = 19f
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(size, size)
+            background = Skin.rounded(Skin.pill(activity), 12, activity)
+        }
+    }
+
+    private fun moreButton(action: () -> Unit): TextView {
+        return TextView(activity).apply {
             text = "⋯"
             textSize = 17f
             setTextColor(Skin.muted(activity))
             gravity = Gravity.CENTER
-            setPadding(Skin.dp(activity, 10), Skin.dp(activity, 4), Skin.dp(activity, 8), Skin.dp(activity, 4))
+            setPadding(Skin.dp(activity, 12), Skin.dp(activity, 6), Skin.dp(activity, 8), Skin.dp(activity, 6))
+            isClickable = true
+            setOnClickListener { action() }
         }
-        row.addView(texts)
-        row.addView(more)
-        return row
     }
 
-    private fun subtitleOf(file: DownloadedFile): String {
-        val when_ = DownloadsStore.formatDate(file.modified)
-        return DownloadsStore.formatSize(file.size) + (if (when_.isBlank()) "" else " · " + when_)
+    private fun iconFor(name: String): String {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return when {
+            ext in setOf("mp4", "mkv", "webm", "mov", "m4v", "3gp", "ts", "m2ts", "avi", "flv", "wmv", "mpg", "mpeg", "ogv") -> "🎬"
+            ext in setOf("jpg", "jpeg", "png", "gif", "webp", "bmp", "heic") -> "🖼"
+            ext in setOf("mp3", "m4a", "aac", "wav", "ogg", "flac") -> "🎵"
+            ext in setOf("pdf") -> "📄"
+            ext in setOf("zip", "rar", "7z", "tar", "gz") -> "📦"
+            ext in setOf("apk") -> "📱"
+            ext in setOf("doc", "docx", "hwp", "hwpx", "txt", "rtf") -> "📝"
+            ext in setOf("xls", "xlsx", "csv") -> "📊"
+            ext in setOf("ppt", "pptx") -> "📽"
+            else -> "📄"
+        }
     }
 
-    private fun subtitleOf(item: LockedFile): String {
-        val when_ = DownloadsStore.formatDate(if (item.modified > 0) item.modified else item.addedAt)
-        return DownloadsStore.formatSize(item.size) + (if (when_.isBlank()) "" else " · " + when_) +
-            " · 비밀번호 잠김"
+    private fun isVideo(name: String, mime: String): Boolean =
+        VideoPlayerDialog.isVideoFile(name) || mime.startsWith("video/", ignoreCase = true)
+
+    // ---------------------------------------------------------------- 썸네일
+
+    private fun loadThumb(key: String, uri: Uri, target: ImageView) {
+        val cached = thumbs.get(key)
+        if (cached != null) {
+            target.setImageBitmap(cached)
+            return
+        }
+        target.tag = key
+        if (thumbPending.contains(key)) return
+        thumbPending.add(key)
+        try {
+            thumbPool.execute {
+                val bitmap = makeThumb(uri)
+                ui.post {
+                    thumbPending.remove(key)
+                    if (bitmap != null) {
+                        thumbs.put(key, bitmap)
+                        if (target.tag == key) target.setImageBitmap(bitmap)
+                    }
+                }
+            }
+        } catch (t: Throwable) {
+            thumbPending.remove(key)
+        }
     }
 
-    // ------------------------------------------------------------- actions
+    private fun makeThumb(uri: Uri): Bitmap? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(activity, uri)
+            val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+                ?: retriever.frameAtTime
+            frame?.let { squareThumb(it) }
+        } catch (t: Throwable) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (t: Throwable) {
+            }
+        }
+    }
+
+    private fun squareThumb(source: Bitmap): Bitmap? {
+        return try {
+            val side = Math.min(source.width, source.height)
+            if (side <= 0) return null
+            val x = (source.width - side) / 2
+            val y = (source.height - side) / 2
+            val square = Bitmap.createBitmap(source, x, y, side, side)
+            val target = Skin.dp(activity, 44) * 2
+            val scaled = Bitmap.createScaledBitmap(square, target, target, true)
+            if (scaled !== square) square.recycle()
+            if (source !== square) source.recycle()
+            scaled
+        } catch (t: Throwable) {
+            null
+        }
+    }
+
+    // ---------------------------------------------------------------- 이동·폴더
+
+    private fun enterFolder(path: String) {
+        currentPath = path
+        render()
+    }
+
+    private fun goUp() {
+        val parent = DownloadLibrary.parentOf(currentPath)
+        if (parent == currentPath) return
+        currentPath = parent
+        render()
+    }
+
+    private fun switchVault(target: String) {
+        if (vault == target) return
+        if (target == DownloadLibrary.VAULT_LOCKED && !lockedUnlocked && LockedStore.hasPin(activity)) {
+            askPin("🔒 잠금 보관함", "잠근 파일을 보려면") {
+                lockedUnlocked = true
+                vault = target
+                currentPath = ""
+                render()
+            }
+            return
+        }
+        if (target == DownloadLibrary.VAULT_LOCKED) lockedUnlocked = true
+        vault = target
+        currentPath = ""
+        render()
+    }
+
+    /** 경로를 눌렀을 때: 위쪽 폴더 중 하나로 곧장 갑니다. */
+    private fun showPathJump() {
+        if (currentPath.isEmpty()) {
+            toast("지금은 맨 위 폴더예요")
+            return
+        }
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        items.add("🏠 전체" to { currentPath = ""; render() })
+        var acc = ""
+        for (part in currentPath.split("/")) {
+            acc = if (acc.isEmpty()) part else acc + "/" + part
+            val target = acc
+            items.add("📁 " + part to { currentPath = target; render() })
+        }
+        var menu: AlertDialog? = null
+        menu = actionMenu("이동할 폴더", items) { menu?.dismiss() }
+    }
+
+    private fun askNewFolder(then: ((String) -> Unit)? = null) {
+        askName("➕ 새 폴더", "") { name ->
+            val created = DownloadLibrary.createFolder(activity, vault, currentPath, name)
+            if (created == null) {
+                toast("같은 이름의 폴더가 이미 있어요")
+                return@askName
+            }
+            toast("'" + DownloadLibrary.nameOf(created) + "' 폴더를 만들었어요")
+            render()
+            then?.invoke(created)
+        }
+    }
+
+    private fun askSort() {
+        val options = listOf(
+            "🕐 최신순" to SORT_RECENT,
+            "🔤 이름순" to SORT_NAME,
+            "💾 크기순" to SORT_SIZE
+        )
+        var menu: AlertDialog? = null
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        for ((label, value) in options) {
+            val mark = if (sort == value) "✓ " else "  "
+            val action: () -> Unit = {
+                sort = value
+                render()
+            }
+            items.add(Pair(mark + label, action))
+        }
+        menu = actionMenu("🔀 정렬", items) { menu?.dismiss() }
+    }
+
+    private fun folderMenu(path: String) {
+        var menu: AlertDialog? = null
+        val items = listOf(
+            "📂 열기" to { enterFolder(path) },
+            "✏️ 이름 바꾸기" to { renameFolderFlow(path) },
+            "📁 다른 폴더로 이동" to { moveFolderFlow(path) },
+            "🗑️ 폴더 지우기" to { confirmDeleteFolder(path) }
+        )
+        menu = actionMenu(DownloadLibrary.nameOf(path), items) { menu?.dismiss() }
+    }
+
+    private fun renameFolderFlow(path: String) {
+        askName("✏️ 폴더 이름 바꾸기", DownloadLibrary.nameOf(path)) { name ->
+            val moved = DownloadLibrary.renameFolder(activity, vault, path, name)
+            if (moved == null) {
+                toast("이름을 바꾸지 못했어요")
+            } else {
+                toast("이름을 바꿨어요")
+                // 그 폴더 안을 보고 있었다면 그대로 새 이름 안에 머뭅니다.
+                currentPath = when {
+                    currentPath == path -> moved
+                    currentPath.startsWith("$path/") -> moved + currentPath.removePrefix(path)
+                    else -> currentPath
+                }
+                render()
+            }
+        }
+    }
+
+    private fun moveFolderFlow(path: String) {
+        pickFolder("📁 '" + DownloadLibrary.nameOf(path) + "' 을(를) 어디로 옮길까요?", path) { target ->
+            if (DownloadLibrary.moveFolder(activity, vault, path, target)) {
+                toast(
+                    if (target.isEmpty()) "맨 위로 옮겼어요"
+                    else "'" + DownloadLibrary.nameOf(target) + "' 폴더로 옮겼어요"
+                )
+                render()
+            } else {
+                toast("그 폴더 안으로는 옮길 수 없어요")
+            }
+        }
+    }
+
+    private fun confirmDeleteFolder(path: String) {
+        val snap = DownloadLibrary.snapshot(activity, vault)
+        val count = snap.placements.values.count { it == path || it.startsWith("$path/") }
+        Dialogs.show(
+            activity,
+            "폴더 지우기",
+            null,
+            listOf(
+                DlgButton("폴더 지우기", DlgButton.Role.DANGER) {
+                    DownloadLibrary.deleteFolder(activity, vault, path)
+                    toast(
+                        if (count > 0) "폴더를 지웠어요. 파일 " + count + "개는 위 폴더로 옮겼어요"
+                        else "폴더를 지웠어요"
+                    )
+                    if (currentPath == path || currentPath.startsWith("$path/")) {
+                        currentPath = DownloadLibrary.parentOf(path)
+                    }
+                    render()
+                },
+                DlgButton("취소")
+            ),
+            DownloadLibrary.nameOf(path) + " 폴더를 지울까요?\n" +
+                (if (count > 0) "안에 있던 파일 " + count + "개는 지우지 않고 바로 위 폴더로 옮깁니다." else "빈 폴더입니다.")
+        )
+    }
+
+    /** 폴더 하나를 고르는 창. 맨 위(전체)와 각 폴더, 그리고 새 폴더 만들기를 함께 보여 줍니다. */
+    private fun pickFolder(title: String, exclude: String, onPick: (String) -> Unit) {
+        val snap = DownloadLibrary.snapshot(activity, vault)
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        var menu: AlertDialog? = null
+
+        fun row(label: String, action: () -> Unit) {
+            box.addView(TextView(activity).apply {
+                text = label
+                textSize = 14f
+                setTextColor(Skin.text(activity))
+                setPadding(Skin.dp(activity, 4), Skin.dp(activity, 12), Skin.dp(activity, 4), Skin.dp(activity, 12))
+                isClickable = true
+                setOnClickListener {
+                    try {
+                        menu?.dismiss()
+                    } catch (t: Throwable) {
+                    }
+                    action()
+                }
+            })
+        }
+
+        row("🏠 전체 (맨 위)") { onPick("") }
+        for ((path, depth) in DownloadLibrary.tree(snap, exclude)) {
+            row("　".repeat(depth) + "📁 " + DownloadLibrary.nameOf(path)) { onPick(path) }
+        }
+        box.addView(divider())
+        row("➕ 새 폴더 만들기") {
+            askNewFolder { created -> onPick(created) }
+        }
+
+        menu = Dialogs.show(
+            activity,
+            title,
+            box,
+            listOf(DlgButton("취소")),
+            maxHeightFraction = 0.66f
+        )
+    }
+
+    private fun moveFileFlow(key: String, name: String) {
+        pickFolder("📁 '$name' 을(를) 어디로 옮길까요?", "") { target ->
+            DownloadLibrary.moveFile(activity, vault, key, target)
+            toast(
+                if (target.isEmpty()) "맨 위로 옮겼어요"
+                else "'" + DownloadLibrary.nameOf(target) + "' 폴더로 옮겼어요"
+            )
+            render()
+        }
+    }
+
+    // ---------------------------------------------------------------- 동작
+
+    private fun keyOf(file: DownloadedFile): String = file.name.lowercase() + "|" + file.size
 
     private fun openPublic(file: DownloadedFile) {
         // v2.0.0 (요청 6): 영상 파일은 폰의 다른 앱 대신 지니브라우저 안 재생 창에서 엽니다.
         // v2.1.0: 확장자를 몰라도 .ts·.avi 처럼 파일이 video/* 로 잡혔으면 앱 안에서 재생합니다.
-        if (VideoPlayerDialog.isVideoFile(file.name) ||
-            file.mime.startsWith("video/", ignoreCase = true)
-        ) {
+        if (isVideo(file.name, file.mime)) {
             openVideo(file.name, file.uri)
             return
         }
@@ -257,10 +869,11 @@ class DownloadsSheet(
     private fun menuForPublic(file: DownloadedFile) {
         var menu: AlertDialog? = null
         val items = listOf(
-            "🔒 4자리 비밀번호로 잠금" to { lockFile(file) },
             "📂 열기" to { openPublic(file) },
             "📤 공유" to { sharePublic(file) },
+            "📁 이동" to { moveFileFlow(keyOf(file), file.name) },
             "✏️ 이름 바꾸기" to { renamePublic(file) },
+            "🔒 4자리 비밀번호로 잠금" to { lockFile(file) },
             "🗑️ 삭제" to { confirmDeletePublic(file) }
         )
         menu = actionMenu(file.name, items) { menu?.dismiss() }
@@ -269,21 +882,30 @@ class DownloadsSheet(
     private fun menuForLocked(item: LockedFile) {
         var menu: AlertDialog? = null
         val items = listOf(
-            "🔓 잠금 해제" to { unlockFile(item) },
-            "📂 비밀번호 입력하고 열기" to { openLocked(item) },
-            "📤 비밀번호 입력하고 공유" to { shareLocked(item) },
+            "📂 열기" to { openLocked(item) },
+            "📤 공유" to { shareLocked(item) },
+            "📁 이동" to { moveFileFlow(item.name, item.name) },
             "✏️ 이름 바꾸기" to { renameLocked(item) },
+            "🔓 잠금 해제" to { unlockFile(item) },
             "🗑️ 삭제" to { confirmDeleteLocked(item) }
         )
         menu = actionMenu(item.name, items) { menu?.dismiss() }
     }
 
-    // ------------------------------------------------------------- rename (v2.0.0)
+    // ---------------------------------------------------------------- 이름 바꾸기
 
     /** 공개 파일 이름 바꾸기 (요청 12). 다른 앱이 만든 파일은 안드로이드가 막습니다. */
     private fun renamePublic(file: DownloadedFile) {
         askRename(file.name) { name ->
+            val oldKey = keyOf(file)
             if (DownloadsStore.rename(activity, file, name)) {
+                val wanted = DownloadsStore.withExtension(file.name, name)
+                DownloadLibrary.rekey(
+                    activity,
+                    DownloadLibrary.VAULT_PUBLIC,
+                    oldKey,
+                    wanted.lowercase() + "|" + file.size
+                )
                 toast("이름을 바꿨어요")
                 reload()
             } else {
@@ -297,11 +919,17 @@ class DownloadsSheet(
         }
     }
 
-    /** 잠근 파일 이름 바꾸기 (요청 12). 앱 안 파일과 잠금 목록을 함께 바꿉니다. */
+    /** 잠근 파일 이름 바꾸기 (요청 12). 앱 안 파일과 잠금 목록·폴더 갈피를 함께 바꿉니다. */
     private fun renameLocked(item: LockedFile) {
         askRename(item.name) { name ->
             val changed = LockedStore.rename(activity, item, name)
             if (changed != null) {
+                DownloadLibrary.rekey(
+                    activity,
+                    DownloadLibrary.VAULT_LOCKED,
+                    item.name,
+                    changed
+                )
                 toast("이름을 바꿨어요")
                 reload()
             } else {
@@ -312,12 +940,22 @@ class DownloadsSheet(
 
     /** 새 이름을 받는 작은 입력창. 확장자를 빼면 알려 주고 원래 것을 붙입니다. */
     private fun askRename(currentName: String, onApply: (String) -> Unit) {
+        askName("✏️ 이름 바꾸기", currentName, "확장자(.mp4 등)를 빼면 원래 것을 붙입니다.", onApply)
+    }
+
+    private fun askName(
+        title: String,
+        current: String,
+        note: String = "",
+        onApply: (String) -> Unit
+    ) {
         val input = EditText(activity).apply {
-            setText(currentName)
+            setText(current)
             textSize = 15f
             setTextColor(Skin.text(activity))
             setHintTextColor(Skin.muted(activity))
             setSingleLine(true)
+            setHint(if (current.isEmpty()) "이름" else "")
             background = Skin.stroked(Skin.pill(activity), Skin.divider(activity), 14, activity)
             setPadding(
                 Skin.dp(activity, 12), Skin.dp(activity, 11),
@@ -325,27 +963,30 @@ class DownloadsSheet(
             )
         }
         try {
-            val base = currentName.substringBeforeLast('.', currentName)
-            input.setSelection(0, base.length)
+            if (current.isNotEmpty()) {
+                val base = current.substringBeforeLast('.', current)
+                val end = if (title.contains("이름 바꾸기")) base.length else current.length
+                input.setSelection(0, end)
+            }
         } catch (t: Throwable) {
         }
         val dialog = Dialogs.show(
             activity,
-            "✏️ 이름 바꾸기",
+            title,
             input,
             listOf(
-                DlgButton("바꾸기", DlgButton.Role.PRIMARY) {
+                DlgButton("확인", DlgButton.Role.PRIMARY) {
                     val name = input.text?.toString()?.trim() ?: ""
-                    if (name.isBlank()) toast("새 이름을 넣어 주세요") else onApply(name)
+                    if (name.isBlank()) toast("이름을 넣어 주세요") else onApply(name)
                 },
                 DlgButton("취소")
             ),
-            "확장자(.mp4 등)를 빼면 원래 것을 붙입니다.\n지금 이름: " + currentName
+            if (note.isBlank()) null else note
         )
         focusInput(input, dialog)
     }
 
-    /** 줄을 길게 눌렀을 때 뜨는 동작 목록. 알약 버튼 대신 줄 목록으로 보여 줍니다. */
+    /** 줄을 길게 눌렀거나 ⋯ 를 눌렀을 때 뜨는 동작 목록. */
     private fun actionMenu(
         title: String,
         items: List<Pair<String, () -> Unit>>,
@@ -372,7 +1013,7 @@ class DownloadsSheet(
             title,
             box,
             listOf(DlgButton("닫기")),
-            maxHeightFraction = 0.6f
+            maxHeightFraction = 0.66f
         )
     }
 
@@ -384,6 +1025,15 @@ class DownloadsSheet(
             listOf(
                 DlgButton("삭제", DlgButton.Role.DANGER) {
                     if (DownloadsStore.delete(activity, file)) {
+                        try {
+                            DownloadLibrary.moveFile(
+                                activity,
+                                DownloadLibrary.VAULT_PUBLIC,
+                                keyOf(file),
+                                ""
+                            )
+                        } catch (t: Throwable) {
+                        }
                         toast("지웠어요")
                         reload()
                     } else {
@@ -401,17 +1051,26 @@ class DownloadsSheet(
     }
 
     private fun confirmDeleteLocked(item: LockedFile) {
-        askPin("🗑️ 삭제", item.name) {
-            if (LockedStore.delete(activity, item)) {
-                toast("지웠어요")
-                reload()
-            } else {
-                toast("지우지 못했어요")
-            }
-        }
+        Dialogs.show(
+            activity,
+            "파일 삭제",
+            null,
+            listOf(
+                DlgButton("삭제", DlgButton.Role.DANGER) {
+                    if (LockedStore.delete(activity, item)) {
+                        toast("지웠어요")
+                        reload()
+                    } else {
+                        toast("지우지 못했어요")
+                    }
+                },
+                DlgButton("취소")
+            ),
+            item.name + "\n\n잠근 파일을 지울까요? 되돌릴 수 없어요."
+        )
     }
 
-    // ------------------------------------------------------------- lock / unlock
+    // ---------------------------------------------------------------- 잠금 / 풀기
 
     private fun lockFile(file: DownloadedFile) {
         if (!LockedStore.hasPin(activity)) {
@@ -450,65 +1109,56 @@ class DownloadsSheet(
     }
 
     private fun unlockFile(item: LockedFile) {
-        askPin("🔓 잠금 해제", item.name) {
-            toast("푸는 중…")
-            Thread {
-                val ok = try {
-                    LockedStore.unlock(activity, item)
-                } catch (t: Throwable) {
-                    false
+        toast("푸는 중…")
+        Thread {
+            val ok = try {
+                LockedStore.unlock(activity, item)
+            } catch (t: Throwable) {
+                false
+            }
+            ui.post {
+                if (ok) {
+                    toast("잠금을 풀었어요. Download/CleanShield 폴더에 저장했어요")
+                    reload()
+                } else {
+                    toast("잠금을 풀지 못했어요")
                 }
-                ui.post {
-                    if (ok) {
-                        toast("잠금을 풀었어요. Download/CleanShield 폴더에 저장했어요")
-                        reload()
-                    } else {
-                        toast("잠금을 풀지 못했어요")
-                    }
-                }
-            }.start()
-        }
+            }
+        }.start()
     }
 
     private fun openLocked(item: LockedFile) {
-        askPin("📂 열기", item.name) {
-            val file = LockedStore.asDownloadedFile(activity, item)
-            if (file == null) {
-                toast("파일을 찾지 못했어요")
-                reload()
-                return@askPin
-            }
-            // v2.0.0 (요청 6): 잠근 영상도 Download 폴더로 옮기지 않고 바로 앱 안에서 재생합니다.
-            // v2.1.0: .ts·.avi 처럼 video/* 로 잡힌 파일도 앱 안 재생 창으로 엽니다.
-            if (VideoPlayerDialog.isVideoFile(item.name) ||
-                item.mime.startsWith("video/", ignoreCase = true)
-            ) {
-                openVideo(item.name, file.uri)
-                return@askPin
-            }
-            if (!DownloadsStore.open(activity, file)) {
-                Dialogs.show(
-                    activity,
-                    item.name,
-                    null,
-                    listOf(
-                        DlgButton("공유") { sharePublic(file) },
-                        DlgButton("닫기")
-                    ),
-                    "이 형식을 열 수 있는 앱을 찾지 못했어요.\n공유로 다른 앱에 보내 보세요."
-                )
-            }
+        val file = LockedStore.asDownloadedFile(activity, item)
+        if (file == null) {
+            toast("파일을 찾지 못했어요")
+            reload()
+            return
+        }
+        // v2.0.0 (요청 6): 잠근 영상도 Download 폴더로 옮기지 않고 바로 앱 안에서 재생합니다.
+        if (isVideo(item.name, item.mime)) {
+            openVideo(item.name, file.uri)
+            return
+        }
+        if (!DownloadsStore.open(activity, file)) {
+            Dialogs.show(
+                activity,
+                item.name,
+                null,
+                listOf(
+                    DlgButton("공유") { sharePublic(file) },
+                    DlgButton("닫기")
+                ),
+                "이 형식을 열 수 있는 앱을 찾지 못했어요.\n공유로 다른 앱에 보내 보세요."
+            )
         }
     }
 
     private fun shareLocked(item: LockedFile) {
-        askPin("📤 공유", item.name) {
-            val file = LockedStore.asDownloadedFile(activity, item)
-            if (file == null) toast("파일을 찾지 못했어요") else sharePublic(file)
-        }
+        val file = LockedStore.asDownloadedFile(activity, item)
+        if (file == null) toast("파일을 찾지 못했어요") else sharePublic(file)
     }
 
-    // ------------------------------------------------------------- PIN
+    // ---------------------------------------------------------------- PIN
 
     /** 4자리 비밀번호를 물어보고, 맞으면 action 을 부릅니다. */
     private fun askPin(title: String, subtitle: String, action: () -> Unit) {
@@ -607,7 +1257,48 @@ class DownloadsSheet(
         }
     }
 
-    // ------------------------------------------------------------- misc
+    // ---------------------------------------------------------------- 잔손질
+
+    private fun chip(label: String, action: () -> Unit): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Skin.text(activity))
+            gravity = Gravity.CENTER
+            background = Skin.rounded(Skin.pill(activity), 13, activity)
+            setPadding(Skin.dp(activity, 10), Skin.dp(activity, 6), Skin.dp(activity, 10), Skin.dp(activity, 6))
+            isClickable = true
+            setOnClickListener { action() }
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                rightMargin = Skin.dp(activity, 6)
+            }
+        }
+    }
+
+    private fun tab(label: String, action: () -> Unit): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 12.5f
+            setTextColor(Skin.muted(activity))
+            gravity = Gravity.CENTER
+            background = Skin.rounded(Skin.pill(activity), 14, activity)
+            setPadding(Skin.dp(activity, 8), Skin.dp(activity, 8), Skin.dp(activity, 8), Skin.dp(activity, 8))
+            isClickable = true
+            setOnClickListener { action() }
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                rightMargin = Skin.dp(activity, 6)
+            }
+        }
+    }
+
+    private fun sortLabel(): String = when (sort) {
+        SORT_NAME -> "이름순"
+        SORT_SIZE -> "크기순"
+        else -> "최신순"
+    }
 
     private fun divider(): View = View(activity).apply {
         setBackgroundColor(Skin.divider(activity))
