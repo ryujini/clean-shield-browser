@@ -131,7 +131,7 @@ a.util{display:block;text-align:center;background:$rankBg;color:$rankFg;border-r
   ${BUNNY}
   <h1>지니브라우저</h1>
   <span class="sp"></span>
-  <a class="ai" href="https://duck.ai">✨ AI</a>
+  <a class="ai" href="#" onclick="try{window.CS.openAiChat();}catch(e){};return false;">✨ AI</a>
 </div>
 <p class="sub">광고·팝업·강제 이동을 막고, 영상은 저장하고, 페이지는 한 번에 한국어로.</p>
 
@@ -146,7 +146,7 @@ $trends
 
 <div class="tip">주소창에 주소나 검색어를 넣어 보세요. 영상이 있는 페이지에서 위 <b>⬇</b> 가 켜지면 눌러 저장하고,
 아래 <b>🌐한</b> 은 영어·일본어 페이지를 한국어로 바꿉니다. <b>🏠</b> 는 이 첫 화면으로, <b>EN</b> 은 한글을 영어로 바꾸는 버튼입니다.
-🛡 설정에서 <b>다크모드·글꼴·글자 크기·취침 타이머</b>를 바꿀 수 있어요.</div>
+🛡 설정에서 <b>다크모드·글꼴·글자 크기·취침 타이머·새 버전 확인</b>을 바꿀 수 있어요.</div>
 </div>
 ${longPressScript()}
 </body></html>

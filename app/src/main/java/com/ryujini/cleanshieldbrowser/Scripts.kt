@@ -552,15 +552,39 @@ window.__csTtsExtract = function(){
     '[data-section^="TalkComment"],[data-section^="TalkCategoryBest"],[data-section^="TalkHallOfFame"],' +
     '[data-section^="TalkAdSlot"],[data-section^="TalkPopular"],[data-section^="TalkNewBefl"],' +
     '[data-section^="TalkEmpathyNews"],[data-section^="TalkNewsPlus"],[data-section^="TalkReactionBar"],' +
-    '[data-section^="TalkHeader"],[data-section^="TalkServiceLinks"],' +
+    '[data-section^="TalkHeader"],[data-section^="TalkServiceLinks"],[data-section^="TalkArticleBody-tags"],' +
     '.ad,.ads,.advert,.advertisement,[class*="advert"],[id*="advert"],[class*="banner"],[class*="share"],' +
     '[class*="related"],[class*="comment"],[id*="comment"],[class*="cmt"],[class*="best"],[class*="recommend"],' +
-    '[class*="reply"],[id*="reply"],[class*="recom"],[class*="like-it"],[class*="tag-list"]';
+    '[class*="reply"],[id*="reply"],[class*="recom"],[class*="like-it"],[class*="tag-list"],' +
+    '.tag,.tags,.tag_list,.tag-wrap,.tagArea,.keyword,.keywords,.hash_tag,.hashtag,' +
+    '[class*="tag"],[class*="keyword"],' +
+    '[class*="tag"] a[href*="tag"],[class*="tag"] a[href*="search"],' +
+    '[class*="keyword"] a[href*="search"],[id*="tag"] a[href*="search"]';
 
   function clean(t){
     if(!t) return '';
     return t.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ')
       .replace(/\n{3,}/g, '\n\n').replace(/^\s+|\s+$/g, '');
+  }
+
+  /**
+   * 본문 끝에 늘어선 "#단어 #단어" 해시태그 줄/토큰을 지웁니다 (v1.7.0).
+   * 판 글은 태그가 본문 글자에 섞여 오는 경우가 있어, 글자 자체에서도 걷어 냅니다.
+   */
+  function stripTags(t){
+    if(!t) return '';
+    var out = [];
+    var lines = t.split('\n');
+    for(var i = 0; i < lines.length; i++){
+      var line = lines[i].replace(/^\s+|\s+$/g, '');
+      if(!line){ out.push(''); continue; }
+      var rest = line.replace(/(^|\s)#[^\s#]{1,30}/g, ' ');
+      rest = rest.replace(/^\s+|\s+$/g, '');
+      // 태그만 있던 줄은 통째로 빼고, 본문에 섞인 태그는 그 토큰만 지웁니다.
+      if(!rest) continue;
+      out.push(rest);
+    }
+    return out.join('\n');
   }
 
   function textOf(el){
@@ -602,6 +626,9 @@ window.__csTtsExtract = function(){
       var t = textOf(list[i]);
       if(t.length > best.length) best = t;
     }
+    // 판의 새 화면 구조(TalkArticleBody 계열)를 찾았으면 그게 본문입니다. 짧은 글일 때 아래의
+    // 'article' 까지 내려가면 공유 버튼·추천 목록까지 함께 읽게 되므로 여기서 멈춥니다 (v1.7.0).
+    if(s < 2 && best.length >= 30) break;
     // 판처럼 확실한 본문을 찾았으면 그 아래 규칙은 볼 필요가 없습니다.
     if(best.length >= 120) break;
   }
@@ -635,6 +662,7 @@ window.__csTtsExtract = function(){
   }
 
   if(!best || best.length < 30) return '';
+  best = stripTags(best);
   var title = titleOf();
   if(title && best.indexOf(title) !== 0) best = title + '\n' + best;
   return best.slice(0, 14000);
@@ -851,7 +879,9 @@ window.__csTtsExtract = function(){
      */
     fun fontCss(fontUrl: String): String {
         if (fontUrl.isBlank()) return ""
-        return "@font-face{font-family:'JiniFont';src:url('" + fontUrl + "') format('truetype');" +
+        // v1.7.0: .otf 글꼴(프리텐다드)은 opentype 으로 알려 줘야 브라우저가 읽습니다.
+        val format = if (fontUrl.contains(".otf")) "opentype" else "truetype"
+        return "@font-face{font-family:'JiniFont';src:url('" + fontUrl + "') format('" + format + "');" +
             "font-display:swap}" +
             "body,body *:not(i):not(em):not(code):not(pre):not(kbd):not(svg):not(svg *):not([class*=\"xi-\"])" +
             ":not([class*=\"fa-\"]):not([class*=\"fa_\"]):not([class*=\"icon\"]):not([class*=\"glyph\"])" +

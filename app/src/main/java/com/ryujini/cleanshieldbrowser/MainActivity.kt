@@ -48,6 +48,8 @@ import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.ScrollView
+import android.widget.Spinner
+import android.widget.ArrayAdapter
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
@@ -60,6 +62,8 @@ import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
 import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
@@ -120,6 +124,16 @@ class MainActivity : Activity() {
     /** 통신사 SNI 차단을 피해 로컬 프록시로 연결할지 (기본 켜짐). */
     private var sniBypassOn = true
 
+    /** 화면 양 끝에서 옆으로 밀어 뒤로·앞으로 가기 (v1.7.0, 기본 켜짐). */
+    private var swipeBackOn = true
+
+    /** 지금 진행 중인 에지 스와이프: 1 = 뒤로, 2 = 앞으로, 0 = 없음. */
+    private var swipeDir = 0
+    private var swipeStartX = 0f
+    private var swipeStartY = 0f
+    private var swipeActive = false
+    private var swipePill: TextView? = null
+
     /** 127.0.0.1 에서 도는 SNI 우회 프록시. 꺼져 있으면 null. */
     private var sniProxy: SniBypassProxy? = null
     private var proxyActive = false
@@ -176,6 +190,7 @@ class MainActivity : Activity() {
         backgroundPlayOn = prefs.getBoolean("bgplay", true)
         httpsFirstOn = prefs.getBoolean("httpsfirst", true)
         sniBypassOn = prefs.getBoolean("snibypass", true)
+        swipeBackOn = prefs.getBoolean("swipeback", true)
         prefs.getStringSet("allowed_hosts", null)?.let { allowedHosts.addAll(it) }
 
         window.statusBarColor = barBg
@@ -190,9 +205,12 @@ class MainActivity : Activity() {
         handler.post(sleepTicker)
         loadTrendingIfNeeded()
 
-        if (savedInstanceState != null) {
+        if (savedInstanceState != null && !reloadHomeOnCreate) {
             webView.restoreState(savedInstanceState)
         } else {
+            // 테마·글꼴·글자 크기를 바꾸러 화면을 새로 만들었고 그때 첫 화면을 보고 있었다면,
+            // 예전 HTML 이 되살아나지 않게 새 설정으로 첫 화면을 다시 그립니다 (v1.7.0).
+            reloadHomeOnCreate = false
             webView.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
         }
 
@@ -264,6 +282,121 @@ class MainActivity : Activity() {
             webView.goBack()
         } else {
             super.onBackPressed()
+        }
+    }
+
+    // ---------------------------------------------------------------- edge swipe (v1.7.0)
+
+    /**
+     * 화면 양 끝에서 옆으로 미는 제스처.
+     * 왼쪽 끝에서 오른쪽으로 밀면 뒤로, 오른쪽 끝에서 왼쪽으로 밀면 앞으로 갑니다.
+     * 페이지 쪽으로 터치는 그대로 넘겨 주고(소비하지 않음), 움직임만 지켜보다가
+     * 충분히 밀렸을 때 반투명 ◀ · ▶ 표시를 띄우고 손을 떼면 이동합니다.
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        try {
+            if (swipeBackOn) watchEdgeSwipe(ev)
+        } catch (t: Throwable) {
+        }
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun watchEdgeSwipe(ev: MotionEvent) {
+        if (fullscreenHolder != null) return
+        if (!this::contentHolder.isInitialized) return
+        val edge = dp(56)
+        val trigger = dp(40)
+        val loc = IntArray(2)
+        contentHolder.getLocationInWindow(loc)
+        val top = loc[1]
+        val bottom = top + contentHolder.height
+        val direction = if (layoutDirection == View.LAYOUT_DIRECTION_RTL) -1 else 1
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                swipeActive = false
+                swipeDir = 0
+                if (ev.y < top || ev.y > bottom) return
+                val x = ev.x
+                val width = contentHolder.width
+                if (x <= edge && webView.canGoBack()) {
+                    swipeDir = 1
+                    swipeStartX = x
+                    swipeStartY = ev.y
+                } else if (x >= width - edge && webView.canGoForward()) {
+                    swipeDir = 2
+                    swipeStartX = x
+                    swipeStartY = ev.y
+                }
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (swipeDir == 0) return
+                val dx = (ev.x - swipeStartX) * direction
+                val dy = ev.y - swipeStartY
+                if (!swipeActive && Math.abs(dy) > Math.abs(dx)) {
+                    // 위아래로 끄는 손짓(스크롤)이면 그냥 넘깁니다.
+                    swipeDir = 0
+                    return
+                }
+                val far = if (swipeDir == 1) dx > trigger else dx < -trigger
+                if (far) {
+                    swipeActive = true
+                    showSwipePill(swipeDir)
+                } else if (swipeActive) {
+                    hideSwipePill()
+                    swipeActive = false
+                }
+            }
+
+            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                val fired = swipeActive
+                val made = swipeDir
+                hideSwipePill()
+                swipeActive = false
+                swipeDir = 0
+                if (!fired) return
+                try {
+                    if (made == 1 && webView.canGoBack()) webView.goBack()
+                    if (made == 2 && webView.canGoForward()) webView.goForward()
+                } catch (t: Throwable) {
+                }
+            }
+        }
+    }
+
+    private fun showSwipePill(direction: Int) {
+        if (swipePill != null) return
+        val pill = TextView(this).apply {
+            text = if (direction == 1) "◀" else "▶"
+            textSize = 19f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            background = Skin.rounded(0x99151B24.toInt(), 22, this@MainActivity)
+            isClickable = false
+            isFocusable = false
+            alpha = 0.9f
+            layoutParams = FrameLayout.LayoutParams(
+                dp(44), dp(76),
+                (if (direction == 1) Gravity.START else Gravity.END) or Gravity.CENTER_VERTICAL
+            ).apply {
+                leftMargin = dp(6)
+                rightMargin = dp(6)
+            }
+        }
+        swipePill = pill
+        try {
+            contentHolder.addView(pill)
+        } catch (t: Throwable) {
+            swipePill = null
+        }
+    }
+
+    private fun hideSwipePill() {
+        val pill = swipePill ?: return
+        swipePill = null
+        try {
+            contentHolder.removeView(pill)
+        } catch (t: Throwable) {
         }
     }
 
@@ -522,11 +655,23 @@ class MainActivity : Activity() {
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             if (request == null) return null
             val url = request.url?.toString() ?: return null
-            // 글꼴 파일은 앱 안 assets 에서 https 주소로 내줍니다(웹페이지 @font-face 용).
-            try {
-                val asset = assetLoader.shouldInterceptRequest(request.url)
-                if (asset != null) return asset
+            val method = try {
+                request.method ?: "GET"
             } catch (t: Throwable) {
+                "GET"
+            }
+            // 글꼴 파일은 앱 안 assets / filesDir 에서 https 주소로 내줍니다(웹페이지 @font-face 용).
+            // v1.7.0: 외부 사이트(m.pann.nate.com 등)가 이 글꼴을 받아 쓰려면 응답에
+            // Access-Control-Allow-Origin 이 있어야 합니다. 없으면 Chromium 이 글꼴을 버립니다.
+            if (url.startsWith(ASSET_ORIGIN)) {
+                if (method.equals("OPTIONS", true)) return corsEmptyResponse()
+                val downloaded = downloadedFontResponse(url)
+                if (downloaded != null) return downloaded
+                try {
+                    val asset = assetLoader.shouldInterceptRequest(request.url)
+                    if (asset != null) return withCors(asset)
+                } catch (t: Throwable) {
+                }
             }
             // yadongkorea21 계열의 자체 광고: 목록을 빈 배열로 돌려주고 배너 그림을 막습니다.
             if (adBlockOn && AdBlocker.isYadongAdsJson(url)) {
@@ -547,8 +692,7 @@ class MainActivity : Activity() {
             }
             if (adBlockOn && VideoRegistry.detectNetwork(url)) {
                 handler.post { updateDownloadButton() }
-            }
-            // Playlists that carry no ".m3u8" in their address are checked by content.
+            }            // Playlists that carry no ".m3u8" in their address are checked by content.
             StreamProbe.maybeProbe(
                 request,
                 pageUrl,
@@ -943,6 +1087,64 @@ class MainActivity : Activity() {
     private fun emptyAdsResponse(): WebResourceResponse {
         val body = "{\"ok\":true,\"banners\":[]}".toByteArray(Charsets.UTF_8)
         return WebResourceResponse("application/json", "utf-8", ByteArrayInputStream(body))
+    }
+
+    // ---------------------------------------------------------------- fonts over https
+
+    /** 글꼴 응답에 붙이는 CORS 허용 헤더 (v1.7.0). */
+    private fun corsHeaders(): Map<String, String> {
+        return mapOf(
+            "Access-Control-Allow-Origin" to "*",
+            "Access-Control-Allow-Methods" to "GET, OPTIONS",
+            "Access-Control-Allow-Headers" to "*",
+            "Cross-Origin-Resource-Policy" to "cross-origin",
+            "Cache-Control" to "public, max-age=86400"
+        )
+    }
+
+    /**
+     * 웹페이지의 @font-face 요청에 CORS 헤더를 붙입니다.
+     * 없으면 Chromium 이 "다른 출처라서" 글꼴을 버려서, 판 같은 외부 사이트에 글꼴이 안 먹혔습니다.
+     */
+    private fun withCors(response: WebResourceResponse): WebResourceResponse {
+        return try {
+            response.responseHeaders = corsHeaders()
+            response
+        } catch (t: Throwable) {
+            response
+        }
+    }
+
+    /** @font-face 사전 요청(OPTIONS)에 돌려주는 빈 응답. */
+    private fun corsEmptyResponse(): WebResourceResponse {
+        return WebResourceResponse(
+            "text/plain",
+            "utf-8",
+            204,
+            "No Content",
+            corsHeaders(),
+            ByteArrayInputStream(ByteArray(0))
+        )
+    }
+
+    /**
+     * 사용자가 골라 내려받은 글꼴(filesDir/fonts)을 https 주소로 내줍니다 (v1.7.0).
+     * 주소는 https://appassets.androidplatform.net/assets/downloaded/<파일이름> 입니다.
+     */
+    private fun downloadedFontResponse(url: String): WebResourceResponse? {
+        val prefix = ASSET_ORIGIN + "downloaded/"
+        if (!url.startsWith(prefix)) return null
+        var name = url.removePrefix(prefix)
+        name = name.substringBefore('?').substringBefore('#')
+        if (name.isBlank() || name.contains('/') || name.contains("..")) return null
+        val file = File(Skin.fontDir(this), name)
+        if (!file.isFile || file.length() == 0L) return null
+        return try {
+            val mime = if (name.endsWith(".otf", true)) "font/otf" else "font/ttf"
+            WebResourceResponse(mime, null, 200, "OK", corsHeaders(), FileInputStream(file))
+        } catch (t: Throwable) {
+            null
+        }
     }
 
     /**
@@ -1397,9 +1599,7 @@ class MainActivity : Activity() {
 
     /** 홈 HTML 에 넣을 글꼴 정의. 기본 글꼴이면 빈 문자열입니다. */
     private fun homeFontFace(): String {
-        val asset = Skin.fontAsset(this) ?: return ""
-        return "@font-face{font-family:'JiniFont';src:url('" + ASSET_ORIGIN + asset +
-            "') format('truetype');font-display:swap}"
+        return Skin.webFontFace(this, ASSET_ORIGIN)
     }
 
     // ---------------------------------------------------------------- favorites
@@ -1712,6 +1912,8 @@ class MainActivity : Activity() {
         themeSwitch.setOnCheckedChangeListener { _, on ->
             Skin.setDark(this, on)
             reopenSettingsOnCreate = true
+            // 첫 화면을 보고 있었다면, 예전 HTML 이 되살아나지 않게 새로 그리게 합니다 (v1.7.0).
+            if (isHomePage()) reloadHomeOnCreate = true
             recreate()
         }
         box.addView(themeSwitch)
@@ -1722,9 +1924,63 @@ class MainActivity : Activity() {
             setPadding(dp(2), 0, dp(2), dp(10))
         })
 
-        val sleepRow = settingRow("⏱ 취침 타이머", sleepRowLabel()) {
-            showSleepPicker()
+        val sleepRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
         }
+        sleepRow.addView(TextView(this).apply {
+            text = "⏱ 취침 타이머"
+            textSize = 15f
+            setTextColor(ink)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        // 남은 시간은 선택 상자 옆에서 1초마다 줄어드는 글자로 보여 줍니다 (v1.7.0).
+        val sleepCountdown = TextView(this).apply {
+            text = sleepRowLabel()
+            textSize = 12f
+            setTextColor(accent)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(4), 0, dp(8), 0)
+        }
+        sleepRow.addView(sleepCountdown)
+        sleepLabel = sleepCountdown
+
+        val sleepMinutes = listOf(0, 1, 2, 5, 10, 15, 20, 30, 60)
+        val sleepNames = listOf("끄기", "1분", "2분", "5분", "10분", "15분", "20분", "30분", "1시간")
+        val sleepAdapter = SkinSpinnerAdapter(this, sleepNames)
+        val sleepSpinner = Spinner(this).apply {
+            adapter = sleepAdapter
+            background = Skin.rounded(pillBg, 12, this@MainActivity)
+            layoutParams = LinearLayout.LayoutParams(dp(94), dp(38)).apply { }
+        }
+        // 지금 걸린 타이머와 가장 가까운 항목을 골라 둡니다.
+        var selectedIndex = 0
+        val leftMinutes = if (sleepUntil() <= 0) 0 else Math.round(sleepRemainingMs() / 60_000.0).toInt()
+        if (leftMinutes > 0) {
+            var bestGap = Int.MAX_VALUE
+            for (i in sleepMinutes.indices) {
+                val gap = Math.abs(sleepMinutes[i] - leftMinutes)
+                if (gap < bestGap) {
+                    bestGap = gap
+                    selectedIndex = i
+                }
+            }
+        }
+        sleepSpinner.setSelection(selectedIndex)
+        var sleepReady = false
+        sleepSpinner.onItemSelectedListener = object : android.widget.AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: android.widget.AdapterView<*>?, view: View?, position: Int, id: Long) {
+                if (!sleepReady) return
+                val minutes = sleepMinutes.getOrNull(position) ?: return
+                setSleepTimer(minutes)
+                sleepCountdown.text = sleepRowLabel()
+            }
+
+            override fun onNothingSelected(parent: android.widget.AdapterView<*>?) {}
+        }
+        sleepReady = true
+        sleepRow.addView(sleepSpinner)
         box.addView(sleepRow)
         box.addView(TextView(this).apply {
             text = "정한 시간이 지나면 영상·소리를 멈추고 백그라운드 재생도 끝냅니다."
@@ -1735,6 +1991,35 @@ class MainActivity : Activity() {
 
         box.addView(settingRow("🔤 글꼴", Skin.fontLabel(this)) { showFontPicker() })
         box.addView(settingRow("🔠 글자 크기", Skin.scaleLabel(this)) { showScalePicker() })
+
+        // --- v1.7.0: 좌우 스와이프로 뒤로·앞으로
+        addSwitch(
+            "↔ 좌우 스와이프 뒤로·앞으로",
+            swipeBackOn,
+            "화면 왼쪽 끝에서 밀면 뒤로, 오른쪽 끝에서 밀면 앞으로 갑니다"
+        ) { on ->
+            swipeBackOn = on
+            save("swipeback", on)
+        }
+
+        // --- v1.7.0: 새 버전 확인 · 설치
+        val updateStatus = TextView(this).apply {
+            text = "지금 버전 v" + BuildConfig.VERSION_NAME + " · 눌러서 GitHub 의 최신 릴리스를 확인합니다"
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setPadding(dp(2), 0, dp(2), dp(6))
+        }
+        val updateBtn = TextView(this).apply {
+            text = "🔄 새 버전 확인"
+            textSize = 14f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(accent)
+            setPadding(0, dp(14), 0, dp(2))
+            isClickable = true
+            setOnClickListener { checkForUpdate(updateStatus) }
+        }
+        box.addView(updateBtn)
+        box.addView(updateStatus)
 
         val stats = TextView(this).apply {
             text = "이번 실행에서 막은 광고·팝업·이동: " + blockedTotal.get() + "건"
@@ -1797,7 +2082,7 @@ class MainActivity : Activity() {
         box.addView(allowedInfo)
         box.addView(version)
 
-        sleepLabel = sleepRow.tag as? TextView
+        sleepLabel = sleepCountdown
         Dialogs.show(
             this,
             "🛡 지니브라우저 설정",
@@ -1834,8 +2119,60 @@ class MainActivity : Activity() {
         return row
     }
 
-    // ---------------------------------------------------------------- sleep timer
+    /**
+     * 🔄 새 버전 확인 (v1.7.0).
+     * GitHub 의 최신 릴리스 태그와 지금 버전을 견주어, 새 버전이 있으면 내려받아 설치합니다.
+     */
+    private fun checkForUpdate(status: TextView) {
+        status.setTextColor(inkSoft)
+        status.text = "GitHub 에서 최신 버전을 확인하고 있어요…"
+        Updater.fetchLatest { info, error ->
+            if (info == null) {
+                status.setTextColor(Skin.DANGER)
+                status.text = error ?: "최신 버전을 확인하지 못했어요"
+                return@fetchLatest
+            }
+            val current = BuildConfig.VERSION_NAME
+            if (!Updater.isNewer(info.version, current)) {
+                status.setTextColor(inkSoft)
+                status.text = "지금이 최신 버전이에요 (v" + current + ")"
+                toast("이미 최신 버전이에요 (v" + current + ")")
+                return@fetchLatest
+            }
+            status.setTextColor(accent)
+            status.text = "새 버전 v" + info.version + " 이 있어요"
+            val notes = info.notes.trim()
+            val message = if (notes.isBlank()) {
+                "지금 버전 v" + current + " → 새 버전 v" + info.version + "\n\n" +
+                    "내려받아 설치하면 설정·즐겨찾기는 그대로 남습니다."
+            } else {
+                "지금 버전 v" + current + " → 새 버전 v" + info.version + "\n\n" + notes.take(600)
+            }
+            Dialogs.show(
+                this,
+                "🔄 새 버전 v" + info.version,
+                null,
+                listOf(
+                    DlgButton("나중에"),
+                    DlgButton(
+                        if (info.apkUrl.isNullOrBlank()) "릴리스 열기" else "내려받기",
+                        DlgButton.Role.PRIMARY
+                    ) {
+                        status.setTextColor(inkSoft)
+                        Updater.downloadAndInstall(this, info, status) { url ->
+                            try {
+                                webView.loadUrl(url)
+                            } catch (t: Throwable) {
+                            }
+                        }
+                    }
+                ),
+                message
+            )
+        }
+    }
 
+    // ---------------------------------------------------------------- sleep timer
     private var sleepLabel: TextView? = null
 
     private fun sleepUntil(): Long = prefs.getLong("sleep_until", 0L)
@@ -1944,11 +2281,16 @@ class MainActivity : Activity() {
         var picker: AlertDialog? = null
         val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         for (item in Skin.FONTS) {
-            val key = item.first
-            val label = item.second
+            val key = item.key
             val selected = Skin.fontKey(this) == key
+            val got = item.downloadable && Skin.downloadedFontFile(this, item) != null
+            val mark = when {
+                got -> "  ✓ 받음"
+                item.downloadable -> "  ⬇ 받기"
+                else -> ""
+            }
             box.addView(TextView(this).apply {
-                text = (if (selected) "✓ " else "   ") + label
+                text = (if (selected) "✓ " else "   ") + item.label + mark
                 textSize = 15f
                 setTextColor(if (selected) accent else ink)
                 setTypeface(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
@@ -1959,9 +2301,7 @@ class MainActivity : Activity() {
                         picker?.dismiss()
                     } catch (t: Throwable) {
                     }
-                    Skin.setFontKey(this@MainActivity, key)
-                    reopenSettingsOnCreate = true
-                    recreate()
+                    chooseFont(item)
                 }
             })
         }
@@ -1970,9 +2310,38 @@ class MainActivity : Activity() {
             "🔤 글꼴",
             box,
             listOf(DlgButton("닫기")),
-            "앱 화면과 웹페이지 글씨에 함께 적용됩니다. 아이콘 글꼴은 그대로 둡니다.",
-            maxHeightFraction = 0.5f
+            "앱 화면과 웹페이지 글씨에 함께 적용됩니다. ⬇ 표시된 글꼴은 처음 고를 때만 내려받고, " +
+                "그 뒤로는 인터넷 없이 씁니다. 아이콘 글꼴은 그대로 둡니다.",
+            maxHeightFraction = 0.62f
         )
+    }
+
+    /**
+     * 고른 글꼴을 적용합니다 (v1.7.0).
+     * 앱에 들어 있지 않은 글꼴이면 한 번 내려받아 저장한 뒤 적용하고, 실패하면 원래 글꼴을 둡니다.
+     */
+    private fun chooseFont(def: Skin.FontDef) {
+        if (!def.downloadable || Skin.downloadedFontFile(this, def) != null) {
+            applyFontKey(def.key)
+            return
+        }
+        toast(def.label + " 글꼴을 내려받는 중이에요…")
+        FontStore.download(this, def) { ok, error ->
+            if (ok) {
+                toast(def.label + " 글꼴을 받았어요")
+                applyFontKey(def.key)
+            } else {
+                toast(error ?: "글꼴을 받지 못했어요")
+            }
+        }
+    }
+
+    /** 글꼴을 저장하고 화면을 다시 만듭니다. 첫 화면을 보고 있었다면 새 글꼴로 다시 그립니다. */
+    private fun applyFontKey(key: String) {
+        Skin.setFontKey(this, key)
+        reopenSettingsOnCreate = true
+        if (isHomePage()) reloadHomeOnCreate = true
+        recreate()
     }
 
     private fun showScalePicker() {
@@ -1996,6 +2365,7 @@ class MainActivity : Activity() {
                     }
                     Skin.setScalePercent(this@MainActivity, percent)
                     reopenSettingsOnCreate = true
+                    if (isHomePage()) reloadHomeOnCreate = true
                     recreate()
                 }
             })
@@ -2787,6 +3157,18 @@ class MainActivity : Activity() {
             handler.post { showDownloadsList() }
         }
 
+        /** 홈의 ✨ AI 를 누르면 앱 안 AI 채팅 창을 엽니다 (v1.7.0). */
+        @JavascriptInterface
+        fun openAiChat() {
+            handler.post {
+                try {
+                    AiChatDialog(this@MainActivity).show()
+                } catch (t: Throwable) {
+                    toast("AI 창을 열지 못했어요")
+                }
+            }
+        }
+
         /** A page anchor pointing at an ad gateway was blocked / unwrapped. */
         @JavascriptInterface
         fun overlayBlocked(count: Int) {
@@ -2865,6 +3247,9 @@ class MainActivity : Activity() {
 
         /** 테마·글꼴·크기를 바꿔 화면을 다시 만들 때 설정 창을 이어서 열지. */
         private var reopenSettingsOnCreate = false
+
+        /** 화면을 다시 만들 때 예전 웹뷰 상태(: 옛 첫 화면 HTML) 대신 새 첫 화면을 그릴지 (v1.7.0). */
+        private var reloadHomeOnCreate = false
 
         /** 첫 화면 기본 즐겨찾기 (v1.6.0: 티비몬 추가). */
         private val DEFAULT_FAVS = listOf(

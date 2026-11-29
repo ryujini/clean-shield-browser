@@ -3,6 +3,14 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
+// v1.7.0: 고정 서명 키.
+// CI(GitHub Actions)가 secret 에서 풀어 놓은 keystore 경로를 SIGNING_KEY_FILE 로 넘겨 줍니다.
+// 같은 키로 계속 서명하면 새 버전을 지우지 않고 덮어 설치할 수 있습니다.
+val signingKeyFile: File? = System.getenv("SIGNING_KEY_FILE")
+    ?.let { File(it) }
+    ?.takeIf { it.isFile }
+val hasSigningKey = signingKeyFile != null
+
 android {
     namespace = "com.ryujini.cleanshieldbrowser"
     compileSdk = 34
@@ -11,12 +19,25 @@ android {
         applicationId = "com.ryujini.cleanshieldbrowser"
         minSdk = 29
         targetSdk = 34
-        versionCode = 7
-        versionName = "1.6.0"
+        versionCode = 8
+        versionName = "1.7.0"
 
         // Phones only: drop the x86 emulator copies of the ML Kit native libraries.
         ndk {
             abiFilters += listOf("arm64-v8a", "armeabi-v7a")
+        }
+    }
+
+    signingConfigs {
+        if (hasSigningKey) {
+            create("release") {
+                storeFile = signingKeyFile
+                storePassword = System.getenv("SIGNING_STORE_PASS")
+                keyAlias = System.getenv("SIGNING_ALIAS")
+                keyPassword = System.getenv("SIGNING_KEY_PASS")
+                // 이 키는 PKCS12 형식입니다(확장자가 .jks 면 JKS).
+                storeType = if (signingKeyFile!!.name.endsWith(".jks")) "JKS" else "PKCS12"
+            }
         }
     }
 
@@ -27,6 +48,12 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            // 키가 준비되지 않은 로컬 빌드에서는 예전처럼 debug 키로 서명합니다.
+            signingConfig = if (hasSigningKey) {
+                signingConfigs.getByName("release")
+            } else {
+                signingConfigs.getByName("debug")
+            }
         }
     }
 

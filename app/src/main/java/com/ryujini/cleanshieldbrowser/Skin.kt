@@ -13,6 +13,7 @@ import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import android.widget.ArrayAdapter
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
@@ -37,14 +38,110 @@ object Skin {
     const val FONT_MYEONGJO = "myeongjo"
     const val FONT_ROUND = "round"
 
-    /** 글꼴 선택 목록: (저장 값, 화면에 보이는 이름, assets 안 파일) */
+    /**
+     * 글꼴 하나 (v1.7.0).
+     *
+     * [asset] 은 앱에 들어 있는 글꼴 파일, [url] 은 처음 고를 때 한 번만 내려받는 글꼴 주소입니다.
+     * 내려받은 글꼴은 filesDir/fonts/[fileName] 에 저장해 두고 그 뒤로는 인터넷 없이 씁니다.
+     * (앱 용량을 늘리지 않으려고 4종만 앱에 넣고, 나머지 12종은 고를 때 받습니다.)
+     */
+    data class FontDef(
+        val key: String,
+        val label: String,
+        val asset: String? = null,
+        val url: String? = null,
+        val fileName: String? = null
+    ) {
+        val downloadable: Boolean get() = url != null && fileName != null
+    }
+
+    /** 글꼴 선택 목록 (v1.7.0: 앱 내장 4종 + 내려받는 무료 한글 글꼴 12종). */
     val FONTS = listOf(
-        Triple(FONT_SYSTEM, "기본", null as String?),
-        Triple(FONT_NANUM, "나눔고딕", "fonts/NanumGothic.ttf"),
-        Triple(FONT_CODING, "나눔고딕코딩", "fonts/NanumGothicCoding.ttf"),
-        Triple(FONT_MYEONGJO, "나눔명조", "fonts/NanumMyeongjo.ttf"),
-        Triple(FONT_ROUND, "둥근고딕", "fonts/NanumSquareRound.ttf")
+        FontDef(FONT_SYSTEM, "기본"),
+        FontDef(FONT_NANUM, "나눔고딕", asset = "fonts/NanumGothic.ttf"),
+        FontDef(FONT_CODING, "나눔고딕코딩", asset = "fonts/NanumGothicCoding.ttf"),
+        FontDef(FONT_MYEONGJO, "나눔명조", asset = "fonts/NanumMyeongjo.ttf"),
+        FontDef(FONT_ROUND, "둥근고딕", asset = "fonts/NanumSquareRound.ttf"),
+        FontDef(
+            "jua", "주아체 (배민)",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/jua/Jua-Regular.ttf",
+            fileName = "jua.ttf"
+        ),
+        FontDef(
+            "dohyeon", "도현체 (배민)",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/dohyeon/DoHyeon-Regular.ttf",
+            fileName = "dohyeon.ttf"
+        ),
+        FontDef(
+            "maruburi", "마루부리",
+            url = "https://hangeul.pstatic.net/hangeul_static/webfont/MaruBuri/MaruBuri-Regular.ttf",
+            fileName = "maruburi.ttf"
+        ),
+        FontDef(
+            "gowunbatang", "고운바탕",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/gowunbatang/GowunBatang-Regular.ttf",
+            fileName = "gowunbatang.ttf"
+        ),
+        FontDef(
+            "gowundodum", "고운돋움",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/gowundodum/GowunDodum-Regular.ttf",
+            fileName = "gowundodum.ttf"
+        ),
+        FontDef(
+            "pretendard", "프리텐다드",
+            url = "https://cdn.jsdelivr.net/gh/orioncactus/pretendard@v1.3.9/packages/pretendard/dist/public/static/Pretendard-Regular.otf",
+            fileName = "pretendard.otf"
+        ),
+        FontDef(
+            "blackhan", "검은고딕",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/blackhansans/BlackHanSans-Regular.ttf",
+            fileName = "blackhan.ttf"
+        ),
+        FontDef(
+            "gaegu", "개구체",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/gaegu/Gaegu-Regular.ttf",
+            fileName = "gaegu.ttf"
+        ),
+        FontDef(
+            "songmyung", "송명",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/songmyung/SongMyung-Regular.ttf",
+            fileName = "songmyung.ttf"
+        ),
+        FontDef(
+            "dongle", "동글",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/dongle/Dongle-Regular.ttf",
+            fileName = "dongle.ttf"
+        ),
+        FontDef(
+            "gugi", "구기",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/gugi/Gugi-Regular.ttf",
+            fileName = "gugi.ttf"
+        ),
+        FontDef(
+            "nanumpen", "나눔손글씨 펜",
+            url = "https://raw.githubusercontent.com/google/fonts/main/ofl/nanumpenscript/NanumPenScript-Regular.ttf",
+            fileName = "nanumpen.ttf"
+        )
     )
+
+    /** 저장 값으로 글꼴 하나를 찾습니다. 없으면 기본. */
+    fun fontDef(key: String): FontDef {
+        for (item in FONTS) {
+            if (item.key == key) return item
+        }
+        return FONTS[0]
+    }
+
+    /** 내려받은 글꼴이 놓이는 폴더 (앱 전용, 지우면 다시 받습니다). */
+    fun fontDir(context: Context): java.io.File =
+        java.io.File(context.filesDir, "fonts").apply { if (!exists()) mkdirs() }
+
+    /** 내려받은 글꼴 파일. 아직 받지 않았으면 null. */
+    fun downloadedFontFile(context: Context, def: FontDef = fontDef(fontKey(context))): java.io.File? {
+        val name = def.fileName ?: return null
+        val file = java.io.File(fontDir(context), name)
+        return if (file.isFile && file.length() > 0L) file else null
+    }
 
     /** 글자 크기 선택 목록: (저장 값 %, 이름) */
     val SCALES = listOf(
@@ -110,23 +207,28 @@ body{background:#0f1218 !important}
         prefs(context).edit().putString(KEY_FONT, key).apply()
     }
 
+    /**
+     * 웹페이지에 내줄 글꼴 경로 (v1.7.0).
+     * 앱 내장 글꼴은 "fonts/...", 내려받은 글꼴은 "downloaded/..." 로 돌려주고, 둘 다
+     * ASSET_ORIGIN 뒤에 붙여 https 주소로 웹페이지에 내보냅니다(shouldInterceptRequest).
+     */
     fun fontAsset(context: Context): String? {
-        val key = fontKey(context)
-        for (item in FONTS) {
-            if (item.first == key) return item.third
-        }
-        return null
+        val def = fontDef(fontKey(context))
+        if (def.asset != null) return def.asset
+        val file = downloadedFontFile(context, def) ?: return null
+        return "downloaded/" + file.name
     }
 
-    fun fontLabel(context: Context): String {
-        val key = fontKey(context)
-        for (item in FONTS) {
-            if (item.first == key) return item.second
-        }
-        return "기본"
-    }
+    fun fontLabel(context: Context): String = fontDef(fontKey(context)).label
 
     fun hasCustomFont(context: Context): Boolean = fontAsset(context) != null
+
+    /** 지금 고른 글꼴이 아직 내려받지 않은 내려받기 글꼴이면 그 정의를 돌려줍니다. */
+    fun fontToDownload(context: Context): FontDef? {
+        val def = fontDef(fontKey(context))
+        if (!def.downloadable) return null
+        return if (downloadedFontFile(context, def) == null) def else null
+    }
 
     fun scalePercent(context: Context): Int {
         val value = prefs(context).getInt(KEY_SCALE, 100)
@@ -155,15 +257,27 @@ body{background:#0f1218 !important}
     private val typefaceCache = HashMap<String, Typeface>()
 
     fun typeface(context: Context): Typeface {
+        val def = fontDef(fontKey(context))
         val asset = fontAsset(context) ?: return Typeface.DEFAULT
         typefaceCache[asset]?.let { return it }
         val loaded = try {
-            Typeface.createFromAsset(context.assets, asset)
+            if (def.asset != null) {
+                Typeface.createFromAsset(context.assets, def.asset)
+            } else {
+                // 내려받은 글꼴은 앱 저장소의 파일에서 읽습니다.
+                val file = downloadedFontFile(context, def)
+                if (file == null) Typeface.DEFAULT else Typeface.createFromFile(file)
+            }
         } catch (t: Throwable) {
             Typeface.DEFAULT
         }
         typefaceCache[asset] = loaded
         return loaded
+    }
+
+    /** 글꼴을 새로 받았거나 지웠을 때 기억해 둔 서체를 비웁니다. */
+    fun clearTypefaceCache() {
+        typefaceCache.clear()
     }
 
     /**
@@ -236,8 +350,9 @@ body{background:#0f1218 !important}
 
     fun webFontFace(context: Context, baseUrl: String): String {
         val asset = fontAsset(context) ?: return ""
+        val format = if (asset.endsWith(".otf", true)) "opentype" else "truetype"
         return "@font-face{font-family:'JiniFont';src:url('" + baseUrl + asset +
-            "') format('truetype');font-display:swap}"
+            "') format('" + format + "');font-display:swap}"
     }
 }
 
@@ -246,6 +361,39 @@ class MaxHeightScroll(context: Context, private val maxHeightPx: Int) : ScrollVi
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
         val capped = View.MeasureSpec.makeMeasureSpec(maxHeightPx, View.MeasureSpec.AT_MOST)
         super.onMeasure(widthMeasureSpec, capped)
+    }
+}
+
+/**
+ * 설정 창의 콤보 박스(Spinner) 글자를 앱 테마 색·글자 크기로 그립니다 (v1.7.0).
+ * 안드로이드 기본 Spinner 는 글자가 검정 고정이라 다크모드에서 보이지 않았습니다.
+ */
+class SkinSpinnerAdapter(context: Context, items: List<String>) :
+    ArrayAdapter<String>(context, android.R.layout.simple_spinner_item, ArrayList(items)) {
+
+    private val ctx: Context = context
+
+    init {
+        setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+    }
+
+    override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
+        val view = super.getView(position, convertView, parent) as TextView
+        view.setTextColor(Skin.text(ctx))
+        view.textSize = 13f
+        view.maxLines = 1
+        view.ellipsize = TextUtils.TruncateAt.END
+        view.setPadding(Skin.dp(ctx, 8), 0, Skin.dp(ctx, 4), 0)
+        return view
+    }
+
+    override fun getDropDownView(position: Int, convertView: View?, parent: ViewGroup): View {
+        val view = super.getDropDownView(position, convertView, parent) as TextView
+        view.setTextColor(Skin.text(ctx))
+        view.textSize = 14f
+        view.setBackgroundColor(Skin.card(ctx))
+        view.setPadding(Skin.dp(ctx, 14), Skin.dp(ctx, 11), Skin.dp(ctx, 14), Skin.dp(ctx, 11))
+        return view
     }
 }
 
