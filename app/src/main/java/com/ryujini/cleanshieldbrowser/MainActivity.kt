@@ -1005,9 +1005,32 @@ class MainActivity : Activity() {
         private var pill: TextView? = null
         private var pendingFill = false
 
+        /** 두 손가락 중심점의 직전 위치 (v1.7.0: 두 손가락 이동). */
+        private var pinchX = 0f
+        private var pinchY = 0f
+
         private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
+                pinchX = detector.focusX
+                pinchY = detector.focusY
+                return true
+            }
+
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 setZoom(zoom * detector.scaleFactor)
+                // v1.7.0 (요청 11): 두 손가락을 함께 옴기면 그 움직임만큼 영상을 끌어 옮깁니다.
+                // (손가락 두 개로 확대하면서 동시에 이동하는, 사진 앱과 같은 방식)
+                if (zoom > 1f) {
+                    val dx = detector.focusX - pinchX
+                    val dy = detector.focusY - pinchY
+                    if (dx != 0f || dy != 0f) {
+                        transX += dx
+                        transY += dy
+                        applyTransform()
+                    }
+                }
+                pinchX = detector.focusX
+                pinchY = detector.focusY
                 return true
             }
         })
@@ -1152,6 +1175,16 @@ class MainActivity : Activity() {
                         moving = false
                         return true
                     }
+                }
+
+                MotionEvent.ACTION_POINTER_UP -> {
+                    // 손가락 하나를 떼면 남은 손가락 위치에서 이어서 끌 수 있게 합니다.
+                    if (ev.pointerCount > 0) {
+                        lastX = ev.getX(0)
+                        lastY = ev.getY(0)
+                    }
+                    pinchX = ev.x
+                    pinchY = ev.y
                 }
             }
             return try {

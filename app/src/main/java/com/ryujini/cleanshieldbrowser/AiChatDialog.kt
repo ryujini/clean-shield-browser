@@ -267,7 +267,7 @@ class AiChatDialog(private val activity: Activity) {
             setPadding(dp(12), dp(9), dp(12), dp(9))
             setMaxWidth(bubbleMax)
             if (typing) setTextColor(Skin.muted(activity))
-            isTextSelectable = true
+            setTextIsSelectable(true)
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
