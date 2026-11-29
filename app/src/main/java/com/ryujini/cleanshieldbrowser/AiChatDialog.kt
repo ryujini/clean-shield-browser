@@ -55,6 +55,8 @@ class AiChatDialog(
 
     private val handler = Handler(Looper.getMainLooper())
     private var messages = JSONArray()
+    /** 지금 대화의 전체 메시지(저장되는 것). `messages` 는 여기서 최근 20개만 골라 서버로 보냅니다. */
+    private var threadMessages = JSONArray()
     private var modelName = "openai"
 
     private var dialog: Dialog? = null
@@ -415,6 +417,7 @@ class AiChatDialog(
     private fun renderThread() {
         bubbleBox?.removeAllViews()
         messages = JSONArray()
+        threadMessages = JSONArray()
         val thread = currentThread()
         val array = thread?.optJSONArray("messages") ?: JSONArray()
         for (i in 0 until array.length()) {
@@ -423,13 +426,22 @@ class AiChatDialog(
             if (content.isBlank()) continue
             val role = item.optString("role")
             addBubble(content, fromUser = role == "user")
-            messages.put(JSONObject().apply {
+            threadMessages.put(JSONObject().apply {
                 put("role", role)
                 put("content", content)
             })
         }
-        if (messages.length() == 0) addBubble(GREETING, fromUser = false)
+        messages = lastMessages(threadMessages, 20)
+        if (threadMessages.length() == 0) addBubble(GREETING, fromUser = false)
         scrollToBottom()
+    }
+
+    /** 배열에서 마지막 limit 개만 담은 새 배열. */
+    private fun lastMessages(source: JSONArray, limit: Int): JSONArray {
+        val kept = JSONArray()
+        val from = maxOf(0, source.length() - limit)
+        for (i in from until source.length()) kept.put(source.opt(i))
+        return kept
     }
 
     private fun startNewThread() {
@@ -615,6 +627,7 @@ class AiChatDialog(
 
     private fun clearChat() {
         messages = JSONArray()
+        threadMessages = JSONArray()
         val thread = currentThread()
         if (thread != null) {
             thread.put("messages", JSONArray())
@@ -717,10 +730,12 @@ class AiChatDialog(
             return
         }
         addBubble(text, fromUser = true)
-        messages.put(JSONObject().apply {
+        val userMessage = JSONObject().apply {
             put("role", "user")
             put("content", text)
-        })
+        }
+        messages.put(userMessage)
+        threadMessages.put(userMessage)
         val thread = currentThread()
         if (thread != null) {
             try {
@@ -771,10 +786,12 @@ class AiChatDialog(
                 val failure = problem
                 if (answer != null) {
                     addBubble(answer, fromUser = false)
-                    messages.put(JSONObject().apply {
+                    val replyMessage = JSONObject().apply {
                         put("role", "assistant")
                         put("content", answer)
-                    })
+                    }
+                    messages.put(replyMessage)
+                    threadMessages.put(replyMessage)
                     trimHistory()
                     rememberInThread()
                 } else {
@@ -791,8 +808,8 @@ class AiChatDialog(
     private fun rememberInThread() {
         val thread = currentThread() ?: return
         val array = JSONArray()
-        for (i in 0 until messages.length()) {
-            messages.optJSONObject(i)?.let { array.put(it) }
+        for (i in 0 until threadMessages.length()) {
+            threadMessages.optJSONObject(i)?.let { array.put(it) }
         }
         try {
             thread.put("messages", array)
@@ -824,10 +841,7 @@ class AiChatDialog(
     /** 대화가 너무 길어지면 비용·지연이 커지므로 최근 20개만 서버로 보냅니다. */
     private fun trimHistory() {
         if (messages.length() <= 20) return
-        val kept = JSONArray()
-        val from = messages.length() - 20
-        for (i in from until messages.length()) kept.put(messages.opt(i))
-        messages = kept
+        messages = lastMessages(messages, 20)
     }
 
     private fun toast(message: String) {
