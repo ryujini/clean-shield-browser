@@ -89,7 +89,6 @@ class AiChatDialog(
 
     fun show() {
         val screenW = activity.resources.displayMetrics.widthPixels
-        val screenH = activity.resources.displayMetrics.heightPixels
 
         loadStore()
 
@@ -252,24 +251,64 @@ class AiChatDialog(
         d.window?.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
         // v1.8.0: 태블릿에서 창이 화면 끝까지 늘어나지 않게 폭을 560dp 까지로 제한합니다.
         val chatWidth = minOf((screenW * 0.94f).toInt(), dp(560)).coerceAtLeast(dp(280))
-        d.window?.setLayout(chatWidth, minOf(screenH * 92 / 100, screenH - dp(30)))
+        // v2.0.0 (요청 3): 높이는 화면을 꽉 채우고(MATCH_PARENT), 키보드가 올라오면 그 높이만큼
+        // 카드 아래를 띄워 입력줄·전송 단추가 반드시 키보드 위에 놓이게 합니다.
+        d.window?.setLayout(chatWidth, ViewGroup.LayoutParams.MATCH_PARENT)
         d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
-        d.setOnDismissListener { saveStore() }
         d.show()
         dialog = d
 
-        // v1.8.0: 키보드가 올라오면 그 높이만큼 카드 아래를 띄워 입력칸·전송이 가려지지 않게 합니다.
+        // 키보드 높이를 두 경로로 재서 더 큰 값을 씁니다.
+        //  (1) ime 인셋: 최신 WebView/코어가 알려 주는 키보드 높이
+        //  (2) decorView 의 보이는 영역: 창이 줄어들지 않는 기기에서도 키보드 높이를 정확히 잽니다
         val basePadBottom = dp(10)
+        val basePadTop = dp(12)
+        var keyboardHeight = 0
+        fun applyKeyboard(px: Int) {
+            val want = basePadBottom + px
+            if (card.paddingBottom != want) {
+                card.setPadding(dp(14), basePadTop, dp(14), want)
+                if (px > 0) scrollToBottom()
+            }
+        }
         ViewCompat.setOnApplyWindowInsetsListener(outer) { _, insets ->
             val ime = insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
-            val want = basePadBottom + ime
-            if (card.paddingBottom != want) {
-                card.setPadding(dp(14), dp(12), dp(14), want)
-                if (ime > 0) scrollToBottom()
+            if (ime != keyboardHeight) {
+                keyboardHeight = ime
+                applyKeyboard(ime)
             }
             insets
         }
         ViewCompat.requestApplyInsets(outer)
+
+        val decor = d.window?.decorView
+        val keyboardWatcher = android.view.ViewTreeObserver.OnGlobalLayoutListener {
+            try {
+                val target = decor
+                if (target != null) {
+                    val rect = android.graphics.Rect()
+                    target.getWindowVisibleDisplayFrame(rect)
+                    val hidden = target.height - rect.bottom
+                    val ime = if (hidden > dp(60)) hidden else 0
+                    if (ime != keyboardHeight) {
+                        keyboardHeight = ime
+                        applyKeyboard(ime)
+                    }
+                }
+            } catch (t: Throwable) {
+            }
+        }
+        try {
+            decor?.viewTreeObserver?.addOnGlobalLayoutListener(keyboardWatcher)
+        } catch (t: Throwable) {
+        }
+        d.setOnDismissListener {
+            try {
+                decor?.viewTreeObserver?.removeOnGlobalLayoutListener(keyboardWatcher)
+            } catch (t: Throwable) {
+            }
+            saveStore()
+        }
 
         Skin.skin(outer)
         renderThread()
