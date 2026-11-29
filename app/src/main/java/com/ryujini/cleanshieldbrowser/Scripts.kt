@@ -963,13 +963,15 @@ window.__csTtsExtract = function(){
     // ------------------------------------------------------------------ v2.0.0
 
     /**
-     * 링크를 꾹 누르면 뜨는 플로팅 미리보기(Peek) — 페이지 쪽 절반 (v2.0.0, 요청 8).
+     * 링크를 꾹 누르면 뜨는 플로팅 미리보기(Peek) — 페이지 쪽 절반 (v2.1.0, 요청 2·3).
      *
-     * 손가락을 누르고 있으면
-     *  - 0.5초에 window.CS.peekStart(url, title) 로 앱에 미리보기 창을 열어 달라고 하고,
-     *  - 1.3초까지 계속 누르고 있으면 window.CS.peekCommit(url) 로 그 주소를 바로 엽니다.
-     * 중간에 손을 떼면 미리보기 창은 열어 둔 채(앱의 닫기·바깥 누르기로 닫음) 두고,
-     * 20px 넘게 움직이면 스크롤로 보고 미리보기를 닫습니다.
+     * 손가락을 링크 위에 올려 두면
+     *  - touchstart: window.CS.peekArmed() 로 "지금 링크를 누르고 있다"고 알려 줍니다.
+     *    (앱이 그동안 WebView 의 기본 길게 누르기 = 글자 선택을 막습니다)
+     *  - 0.5초: window.CS.peekStart(url, title) → 앱이 화면 가운데에 미리보기 카드를 띄웁니다.
+     *  - 3.0초까지 계속 누르고 있으면 window.CS.peekCommit(url) → 카드를 닫고 그 주소로 갑니다.
+     *  - 손을 떼거나(touchend/touchcancel) 20px 넘게 움직이면 window.CS.peekCancel() →
+     *    카드가 곧바로 사라집니다 (v2.0.0 처럼 남겨 두지 않습니다).
      * 길게 누른 뒤에 오는 짧은 클릭은 한 번 막아, 링크가 그대로 열리지 않게 합니다.
      */
     val PEEK = """
@@ -977,7 +979,7 @@ window.__csTtsExtract = function(){
   try{
     if(window.__csPeekReady) return;
     window.__csPeekReady = true;
-    var START = 500, COMMIT = 1300;
+    var START = 500, COMMIT = 3000, MOVE = 20;
     var t1 = null, t2 = null, el = null, x0 = 0, y0 = 0, shown = false, fired = false;
 
     function clearTimers(){
@@ -985,17 +987,29 @@ window.__csTtsExtract = function(){
       if(t2){ clearTimeout(t2); t2 = null; }
     }
     function anchorOf(t){
-      while(t && t.tagName !== 'A'){ t = t.parentElement; }
+      while(t && t.tagName && t.tagName !== 'A'){ t = t.parentElement; }
       return (t && t.tagName === 'A') ? t : null;
     }
     function isWeb(u){ return /^https?:/i.test(u || ''); }
-    function bridge(name, a, b){
-      try{ if(window.CS && window.CS[name]) window.CS[name](a, b || ''); }catch(e){}
+    // @JavascriptInterface 는 인수 개수가 정확히 맞아야 부를 수 있습니다.
+    function call0(name){
+      try{ if(window.CS && window.CS[name]) window.CS[name](); }catch(e){}
+    }
+    function call1(name, a){
+      try{ if(window.CS && window.CS[name]) window.CS[name](a); }catch(e){}
+    }
+    function call2(name, a, b){
+      try{ if(window.CS && window.CS[name]) window.CS[name](a, b); }catch(e){}
+    }
+    function reset(){
+      clearTimers();
+      el = null;
+      shown = false;
+      call0('peekDisarm');
     }
     function cancel(){
-      clearTimers();
-      if(shown) bridge('peekCancel');
-      shown = false; el = null;
+      if(shown) call0('peekCancel');
+      reset();
     }
 
     document.addEventListener('touchstart', function(e){
@@ -1010,18 +1024,20 @@ window.__csTtsExtract = function(){
       var touch = e.touches && e.touches[0];
       x0 = touch ? touch.clientX : 0;
       y0 = touch ? touch.clientY : 0;
+      call0('peekArmed');
       var title = (a.getAttribute('data-title') || a.textContent || '')
         .replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '').slice(0, 120);
       t1 = setTimeout(function(){
         t1 = null;
         if(!el) return;
         shown = true; fired = true;
-        bridge('peekStart', u, title);
+        call2('peekStart', u, title);
       }, START);
       t2 = setTimeout(function(){
         t2 = null;
         if(!el) return;
-        bridge('peekCommit', u);
+        shown = false;
+        call1('peekCommit', u);
         el = null;
       }, COMMIT);
     }, {passive:true});
@@ -1031,13 +1047,14 @@ window.__csTtsExtract = function(){
       var touch = e.touches && e.touches[0];
       if(!touch) return;
       var dx = touch.clientX - x0, dy = touch.clientY - y0;
-      if(dx * dx + dy * dy > 400) cancel();
+      if(dx * dx + dy * dy > MOVE * MOVE) cancel();
     }, {passive:true});
 
     ['touchend','touchcancel'].forEach(function(type){
       document.addEventListener(type, function(){
-        clearTimers();
-        el = null;
+        // 손을 떼면 미리보기를 곧바로 닫습니다 (카드를 남겨 두지 않습니다).
+        if(shown) call0('peekCancel');
+        reset();
       }, {passive:true});
     });
 
@@ -1048,6 +1065,76 @@ window.__csTtsExtract = function(){
       e.stopPropagation();
     }, true);
   }catch(e){}
+})();
+""".trimIndent()
+
+    /**
+     * 미리보기가 떠 있는 동안 원본 화면을 흐리게 (v2.1.0, 요청 3).
+     * Android 12 이상은 WebView 에 직접 블러(RenderEffect)를 걸고, Android 10~11 은 이 CSS 를 씁니다.
+     */
+    val PEEK_BLUR_ON = "(function(){try{var id='__cs_peek_blur';" +
+        "var css='html,body{-webkit-filter:blur(8px) !important;filter:blur(8px) !important;}';" +
+        "var st=document.getElementById(id);" +
+        "if(!st){st=document.createElement('style');st.id=id;" +
+        "(document.head||document.documentElement).appendChild(st);}" +
+        "if(st.textContent!==css)st.textContent=css;}catch(e){}})();"
+
+    /** 미리보기가 닫히면 블러를 곧바로 걷어 냅니다. */
+    val PEEK_BLUR_OFF = "(function(){try{var st=document.getElementById('__cs_peek_blur');" +
+        "if(st&&st.parentNode)st.parentNode.removeChild(st);}catch(e){}})();"
+
+    /**
+     * 전체 화면 영상의 `꽉찬화면` (v2.1.0, 요청 4-A).
+     *
+     * 화면을 통째로 늘리는 대신 <video> 요소 자체에 object-fit: cover 를 걸어, 영상이 비율을
+     * 지킨 채 화면을 덮게 합니다. 그래서 사이트 재생기의 재생 막대·단추·자막은 화면 안에
+     * 그대로 남습니다. 영상 요소를 찾지 못하면 'none' 을 돌려, 앱이 예전처럼 화면 배율로
+     * 채우는 방식으로 넘어갑니다.
+     */
+    val VIDEO_COVER_ON = """
+(function(){
+  try{
+    var v = null, best = 0;
+    var list = document.querySelectorAll('video');
+    for(var i = 0; i < list.length; i++){
+      var r = list[i].getBoundingClientRect();
+      var area = r.width * r.height;
+      if(area >= best){ best = area; v = list[i]; }
+    }
+    if(!v || best <= 0) return 'none';
+    if(v.__csOldStyle === undefined) v.__csOldStyle = v.getAttribute('style') || '';
+    v.style.setProperty('object-fit', 'cover', 'important');
+    v.style.setProperty('width', '100vw', 'important');
+    v.style.setProperty('height', '100vh', 'important');
+    v.style.setProperty('max-width', 'none', 'important');
+    v.style.setProperty('max-height', 'none', 'important');
+    v.style.setProperty('overflow', 'hidden', 'important');
+    window.__csCoverVideo = v;
+    var st = window.getComputedStyle(v);
+    if(!st || st.objectFit !== 'cover') return 'none';
+    return 'ok';
+  }catch(e){ return 'none'; }
+})();
+""".trimIndent()
+
+    /** `원본` 으로 돌아갈 때: <video> 에 걸었던 스타일을 원래대로 되돌립니다. */
+    val VIDEO_COVER_OFF = """
+(function(){
+  try{
+    var v = window.__csCoverVideo;
+    if(!v){ var list = document.querySelectorAll('video'); v = list.length ? list[0] : null; }
+    if(!v) return 'none';
+    if(v.__csOldStyle !== undefined){
+      if(v.__csOldStyle) v.setAttribute('style', v.__csOldStyle);
+      else v.removeAttribute('style');
+      v.__csOldStyle = undefined;
+    }else{
+      var props = ['object-fit', 'width', 'height', 'max-width', 'max-height', 'overflow'];
+      for(var i = 0; i < props.length; i++) v.style.removeProperty(props[i]);
+    }
+    window.__csCoverVideo = null;
+    return 'ok';
+  }catch(e){ return 'none'; }
 })();
 """.trimIndent()
 }

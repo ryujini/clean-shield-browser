@@ -1,6 +1,7 @@
 package com.ryujini.cleanshieldbrowser
 
 import android.Manifest
+import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
@@ -11,6 +12,8 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.RenderEffect
+import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.net.Uri
@@ -53,6 +56,7 @@ import android.widget.ArrayAdapter
 import android.widget.Switch
 import android.widget.TextView
 import android.widget.Toast
+import android.view.animation.LinearInterpolator
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
 import androidx.webkit.WebSettingsCompat
@@ -157,10 +161,17 @@ class MainActivity : Activity() {
     private var sniProxy: SniBypassProxy? = null
     private var proxyActive = false
 
-    /** v2.0.0: 링크를 꾹 눌렀을 때 뜨는 플로팅 미리보기(Peek). */
+    /** v2.0.0 → v2.1.0: 링크를 꾹 눌렀을 때 뜨는 플로팅 미리보기(Peek). */
     private var peekPanel: View? = null
     private var peekWeb: WebView? = null
-    private var peekProgress: ProgressBar? = null
+    private var peekTimer: ValueAnimator? = null
+    private var peekBlurView: WebView? = null
+
+    /** 페이지가 "지금 링크를 누르고 있다"고 알려 온 상태 (그동안 WebView 기본 길게 누르기를 막습니다). */
+    @Volatile
+    private var peekHoldActive = false
+    @Volatile
+    private var peekHoldAt = 0L
 
     /** v2.0.0: 스크롤할 때 주소창·하단 바를 숨겼는지와, 그 판단에 쓰는 누적 거리(px). */
     private var barsHidden = false
@@ -644,78 +655,81 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- link peek (v2.0.0)
+    // ---------------------------------------------------------------- link peek (v2.0.0 → v2.1.0)
 
     /**
-     * 링크를 꾹 누르면 뜨는 플로팅 미리보기 창 (요청 8).
+     * 링크를 0.5초 꾹 누르면 뜨는 플로팅 미리보기 카드 (v2.1.0, 요청 2·3).
      *
-     * 화면의 82% 폭 · 65% 높이의 둥근 카드에 그 주소를 미리 읽어 보여 주고, 아래에
-     * [이동] [새 탭] [닫기] 단추를 둡니다. 바깥을 누르면 닫힙니다.
-     * 페이지 쪽 스크립트(Scripts.PEEK)가 0.5초에 이 창을 열고, 1.3초까지 계속 누르고 있으면
-     * [commitPeek] 으로 바로 그 주소를 엽니다.
+     * 화면의 84% 폭 · 62% 높이 둥근 카드에 그 주소를 미리 읽어 보여 주고, 맨 위 가는 막대가
+     * 3초 동안 차오릅니다. 단추는 없습니다.
+     *  - 계속 누르고 있으면 3.0초에 그 주소로 이동 ([commitPeek])
+     *  - 손을 떼거나 움직이면 즉시 닫힘 ([hidePeek])
+     * 카드는 손가락을 가로채지 않습니다(dispatchTouchEvent → false). 그래야 WebView 가 계속
+     * 같은 손가락을 받아 touchend 를 페이지 스크립트에 알려 줄 수 있습니다.
+     * 미리보기가 떠 있는 동안 뒤의 원본 화면은 흐려지고 어두운 막이 깔립니다.
      */
-    private fun showPeek(url: String, title: String) {
+    private fun showPeek(url: String, title: String, source: WebView?) {
         if (isFinishing || isDestroyed) return
         if (!this::contentHolder.isInitialized) return
         if (url.isBlank() || !url.startsWith("http")) return
         hidePeek()
 
-        val panel = LinearLayout(this).apply {
+        val cardWidth = (contentHolder.width.takeIf { it > 0 }
+            ?: resources.displayMetrics.widthPixels) * 84 / 100
+        val cardHeight = (contentHolder.height.takeIf { it > 0 }
+            ?: resources.displayMetrics.heightPixels) * 62 / 100
+
+        val card = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            background = Skin.rounded(Skin.dialogBg(this@MainActivity), 20, this@MainActivity)
-            elevation = dp(10).toFloat()
+            background = Skin.rounded(0xFF12161D.toInt(), 20, this@MainActivity)
+            elevation = dp(12).toFloat()
             clipToOutline = true
         }
 
+        // 3초 타이머 막대 (카드 맨 위 가는 선). 3초 동안 왼쪽에서 오른쪽으로 찹니다.
+        val timer = View(this).apply {
+            setBackgroundColor(accent)
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(3))
+            pivotX = 0f
+            scaleX = 0f
+        }
+        card.addView(timer)
+
         val header = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(13), dp(9), dp(4), dp(4))
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(14), dp(10), dp(14), dp(8))
         }
         header.addView(TextView(this).apply {
-            text = title.ifBlank { compactUrl(url) }.take(64)
+            text = title.ifBlank { compactUrl(url) }.take(70)
             textSize = 12.5f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(ink)
+            setTextColor(Color.WHITE)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         })
         header.addView(TextView(this).apply {
-            text = "✕"
-            textSize = 14f
-            setTextColor(muted)
-            setPadding(dp(10), dp(4), dp(10), dp(4))
-            isClickable = true
-            setOnClickListener { hidePeek() }
-        })
-        panel.addView(header)
-
-        panel.addView(TextView(this).apply {
             text = compactUrl(url).take(90)
             textSize = 10.5f
-            setTextColor(muted)
+            setTextColor(0xFF9AA6B6.toInt())
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.MIDDLE
-            setPadding(dp(13), 0, dp(13), dp(5))
+            setPadding(0, dp(2), 0, 0)
         })
-
-        val progress = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
-            max = 100
-            progress = 8
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(2))
-        }
-        panel.addView(progress)
+        card.addView(header)
 
         val frame = FrameLayout(this).apply {
-            setBackgroundColor(if (Skin.dark(this@MainActivity)) 0xFF0F1218.toInt() else Color.WHITE)
+            setBackgroundColor(0xFF0F1218.toInt())
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f)
         }
-        val preview = WebView(this).apply {
+        val preview = object : WebView(this@MainActivity) {
+            // 미리보기는 보여 주기만 합니다. 손가락을 받지 않아야 아래 페이지가 계속 같은
+            // 손가락(touchend)을 받아 "3초 유지 / 손 떼면 닫힘" 을 알 수 있습니다.
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean = false
+        }.apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(if (Skin.dark(this@MainActivity)) 0xFF0F1218.toInt() else Color.WHITE)
+            setBackgroundColor(0xFF0F1218.toInt())
         }
         try {
             val settings = preview.settings
@@ -730,10 +744,7 @@ class MainActivity : Activity() {
         }
         preview.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                try {
-                    progress.progress = newProgress
-                } catch (t: Throwable) {
-                }
+                // 카드 위 타이머 막대는 3초 유지 시간을 보여 주므로, 페이지 진행률은 쓰지 않습니다.
             }
         }
         preview.webViewClient = object : WebViewClient() {
@@ -744,67 +755,92 @@ class MainActivity : Activity() {
             override fun shouldOverrideUrlLoading(view: WebView?, target: String?): Boolean = true
         }
         frame.addView(preview)
-        panel.addView(frame)
+        card.addView(frame)
 
-        val actions = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.END or Gravity.CENTER_VERTICAL
-            setPadding(dp(9), dp(8), dp(9), dp(4))
+        card.addView(TextView(this).apply {
+            text = "계속 누르고 있으면 열려요 · 손을 떼면 닫혀요"
+            textSize = 10.5f
+            setTextColor(0xFF9AA6B6.toInt())
+            gravity = Gravity.CENTER
+            setPadding(0, dp(7), 0, dp(9))
+        })
+
+        // 카드와 막 모두 손가락을 받지 않습니다 (아래 WebView 가 계속 손가락을 받도록).
+        val layer = object : FrameLayout(this@MainActivity) {
+            override fun dispatchTouchEvent(ev: MotionEvent): Boolean = false
         }
-        actions.addView(peekButton("이동", DlgButton.Role.PRIMARY) {
-            commitPeek(url)
-        })
-        actions.addView(peekButton("새 탭", DlgButton.Role.SECONDARY) {
-            hidePeek()
-            openNewTab(url)
-        })
-        actions.addView(peekButton("닫기", DlgButton.Role.SECONDARY) {
-            hidePeek()
-        })
-        panel.addView(actions)
-
-        val layer = FrameLayout(this)
         layer.addView(View(this).apply {
-            setBackgroundColor(0x66101418)
-            isClickable = true
-            setOnClickListener { hidePeek() }
-        }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
-        val width = (contentHolder.width.takeIf { it > 0 } ?: resources.displayMetrics.widthPixels) * 82 / 100
-        val height = (contentHolder.height.takeIf { it > 0 } ?: resources.displayMetrics.heightPixels) * 65 / 100
-        layer.addView(panel, FrameLayout.LayoutParams(width, height, Gravity.CENTER))
+            setBackgroundColor(0xB3000000.toInt())
+            isClickable = false
+        }, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+        ))
+        layer.addView(card, FrameLayout.LayoutParams(cardWidth, cardHeight, Gravity.CENTER))
         contentHolder.addView(layer, FrameLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
         ))
         peekPanel = layer
         peekWeb = preview
-        peekProgress = progress
-        Skin.skin(panel)
+        Skin.skin(card)
+
+        // 원본 화면을 흐리게 (Android 12+ RenderEffect / 10~11 CSS) + 어두운 막.
+        setPeekBlur(true, source)
+
+        try {
+            peekTimer = ValueAnimator.ofFloat(0f, 1f).apply {
+                duration = 3000L
+                interpolator = LinearInterpolator()
+                addUpdateListener { timer.scaleX = it.animatedValue as Float }
+                start()
+            }
+        } catch (t: Throwable) {
+        }
+
         try {
             preview.loadUrl(url)
         } catch (t: Throwable) {
         }
     }
 
-    private fun peekButton(label: String, role: DlgButton.Role, onClick: () -> Unit): TextView {
-        val fill = if (role == DlgButton.Role.PRIMARY) accent else pillBg
-        val color = if (role == DlgButton.Role.PRIMARY) Color.WHITE else ink
-        return TextView(this).apply {
-            text = label
-            textSize = 12.5f
-            gravity = Gravity.CENTER
-            setTextColor(color)
-            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            background = rounded(fill, dp(12))
-            setPadding(dp(14), dp(8), dp(14), dp(8))
-            isClickable = true
-            layoutParams = LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { leftMargin = dp(5) }
-            setOnClickListener { onClick() }
+    /**
+     * 미리보기가 떠 있는 동안 뒤의 원본 화면만 흐리게 합니다 (요청 3).
+     *
+     * Android 12(S) 이상은 WebView 에 직접 블러(RenderEffect)를 걸고, Android 10~11 에서는
+     * 페이지에 CSS filter 를 넣습니다. 미리보기가 닫히는 즉시 걷어 냅니다.
+     */
+    private fun setPeekBlur(on: Boolean, source: WebView?) {
+        val target = source ?: activeTabOrNull() ?: return
+        if (on) peekBlurView = target
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            // Android 12+: 창 안의 WebView 자체를 흐리게 합니다.
+            try {
+                val effect = if (on) {
+                    RenderEffect.createBlurEffect(20f, 20f, Shader.TileMode.CLAMP)
+                } else {
+                    null
+                }
+                target.setRenderEffect(effect)
+            } catch (t: Throwable) {
+            }
+        } else {
+            // Android 10~11: 페이지에 CSS filter 를 넣습니다.
+            try {
+                target.evaluateJavascript(
+                    if (on) Scripts.PEEK_BLUR_ON else Scripts.PEEK_BLUR_OFF, null
+                )
+            } catch (t: Throwable) {
+            }
+        }
+        if (!on) {
+            // 어떤 안드로이드 버전에서든 남아 있을 수 있는 CSS 블러를 함께 걷어 냅니다.
+            try {
+                target.evaluateJavascript(Scripts.PEEK_BLUR_OFF, null)
+            } catch (t: Throwable) {
+            }
         }
     }
 
-    /** 미리보기에서 [이동]을 눌렀거나 1.3초를 넘게 누르고 있을 때: 그 주소를 지금 탭에서 엽니다. */
+    /** 3.0초를 넘게 누르고 있었을 때: 미리보기를 닫고 그 주소를 지금 탭에서 엽니다. */
     private fun commitPeek(url: String) {
         hidePeek()
         if (url.isBlank()) return
@@ -819,12 +855,19 @@ class MainActivity : Activity() {
         webView.loadUrl(url)
     }
 
+    /** 미리보기를 곧바로 닫고 블러·막을 걷어 냅니다 (손을 떼면 바로 불립니다). */
     private fun hidePeek() {
         val panel = peekPanel ?: return
         peekPanel = null
+        try {
+            peekTimer?.cancel()
+        } catch (t: Throwable) {
+        }
+        peekTimer = null
         val preview = peekWeb
         peekWeb = null
-        peekProgress = null
+        val blurView = peekBlurView
+        peekBlurView = null
         try {
             contentHolder.removeView(panel)
         } catch (t: Throwable) {
@@ -834,6 +877,7 @@ class MainActivity : Activity() {
             preview?.destroy()
         } catch (t: Throwable) {
         }
+        setPeekBlur(false, blurView)
     }
 
     // ---------------------------------------------------------------- scroll bars (v2.0.0)
@@ -1225,9 +1269,12 @@ class MainActivity : Activity() {
 
         // 첫 화면에서는 길게 누르기가 글자 선택 대신 우리 메뉴를 띄우도록, WebView 의 기본
         // 길게 누르기(선택·이미지 저장 메뉴)를 첫 화면에서만 막습니다 (v1.6.0).
+        // v2.1.0: 링크를 꾹 누르고 있는 동안(peekArmed)에는 실제 웹페이지에서도 막아,
+        //         글자 선택 도구가 미리보기 카드 위에 뜨지 않게 합니다.
         target.setOnLongClickListener {
             val url = target.url ?: ""
-            url.isBlank() || url.startsWith(START_ORIGIN) || url.startsWith("data:")
+            url.isBlank() || url.startsWith(START_ORIGIN) || url.startsWith("data:") ||
+                (peekHoldActive && System.currentTimeMillis() - peekHoldAt < 6000)
         }
 
         target.addJavascriptInterface(Bridge(target), "CS")
@@ -1828,7 +1875,7 @@ class MainActivity : Activity() {
             customViewCallback = callback
 
             // 영상 위에 손가락 두 개로 확대(최대 5배)·한 손가락 이동, 그리고 구석의
-            // "꽉찬화면" 단추를 얹습니다 (v1.6.0, 요청 2).
+            // `⛶ 원본 / 꽉찬화면` · `🔒 잠금` 과 가운데 밝기·소리 게이지를 얹습니다 (v2.1.0).
             val holder = FullscreenHolder(this@MainActivity)
             holder.setBackgroundColor(Color.BLACK)
             holder.addView(
@@ -1838,8 +1885,8 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             )
-            holder.addView(zoomPill(holder))
             fullscreenHolder = holder
+            installFullscreenControls(holder)
             contentHolder.addView(
                 holder,
                 FrameLayout.LayoutParams(
@@ -1951,6 +1998,13 @@ class MainActivity : Activity() {
     private fun exitFullscreen() {
         val holder = fullscreenHolder ?: return
         val view = customView
+        // v2.1.0: 꽉찬화면으로 페이지 영상에 걸어 둔 CSS 를 걷어 내고 나갑니다.
+        try {
+            if (holder.isFilled()) {
+                webView.evaluateJavascript(Scripts.VIDEO_COVER_OFF, null)
+            }
+        } catch (t: Throwable) {
+        }
         try {
             holder.removeAllViews()
         } catch (t: Throwable) {
@@ -1987,14 +2041,18 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- fullscreen zoom
+    // ---------------------------------------------------------------- fullscreen (v1.6.0 → v2.1.0)
 
     /**
-     * 전체 화면 영상 확대 (v1.6.0, 요청 2).
+     * 전체 화면 영상 (v1.6.0 → v2.1.0 넷플릭스 스타일).
      *
-     * 손가락 두 개로 1배에서 5배까지 확대하고, 확대된 동안에는 한 손가락으로 끌어 옮깁니다.
-     * 사이트 플레이어가 핀치를 가로채는 경우가 있어 구석에 단추도 두었습니다.
-     * 단추는 1배 → 꽉 찬 화면 → 5배 순서로 돕니다.
+     * 손가락 두 개로 1배에서 **5배**까지 확대하고, 확대된 동안에는 한 손가락으로 끌어 옮깁니다.
+     * 화면 왼쪽을 위아래로 끌면 밝기(☀️), 오른쪽을 끌면 소리(🔊)가 바뀌고 세로 막대 게이지로
+     * 보여 줍니다. 구석에는 `⛶ 원본 / 꽉찬화면` 과 `🔒 잠금` 단추가 있습니다.
+     *
+     * `꽉찬화면` 은 화면을 통째로 늘리는 대신 페이지의 <video> 에 `object-fit: cover` 를 걸어
+     * 영상만 화면을 덮게 합니다. 그래서 사이트 재생기의 재생 막대·단추·자막이 화면 밖으로
+     * 밀려나지 않습니다. (영상 요소를 못 찾으면 예전처럼 화면 배율로 채웁니다)
      */
     private inner class FullscreenHolder(context: Context) : FrameLayout(context) {
 
@@ -2006,31 +2064,38 @@ class MainActivity : Activity() {
         private var lastX = 0f
         private var lastY = 0f
         private var moving = false
-        private var step = 0
         private var videoView: View? = null
-        private var pill: TextView? = null
+        private var aspectPill: TextView? = null
+        private var lockPill: TextView? = null
+        private var brightGauge: HudGauge? = null
+        private var volumeGauge: HudGauge? = null
+
+        /** `꽉찬화면` 상태인지. 페이지 영상에 CSS(object-fit: cover)를 걸어 채웁니다. */
+        private var fillMode = false
+
+        /** CSS 로 채우지 못해 화면 배율로 채웠을 때의 배율 (밝기·소리 제스처의 한계). */
+        private var fillScale = 1f
+
+        /** 화면 크기가 잡힌 뒤 한 번 더 배율을 계산해야 하는지. */
         private var pendingFill = false
 
-        /**
-         * v1.9.0: `꽉찬화면` 배율(1.25~1.35배). 이 배율까지는 한 손가락 위아래로
-         * 왼쪽=밝기, 오른쪽=볼륨을 바꾸고, 이보다 더 확대했을 때만 한 손가락 이동(팬)입니다.
-         */
-        private var fillScale = 1f
+        /** 손가락을 잠갔는지 (잠근 동안에는 🔓 단추만 받습니다). */
+        private var locked = false
 
         /** 두 손가락 중심점의 직전 위치 (v1.7.0: 두 손가락 이동). */
         private var pinchX = 0f
         private var pinchY = 0f
 
-        // v1.8.0: 밝기(화면 왼쪽) · 소리(오른쪽) 상하 제스처.
         /** 0 = 없음, 1 = 왼쪽 밝기, 2 = 오른쪽 소리. */
         private var gestureMode = 0
         private var gestureStartX = 0f
         private var gestureStartY = 0f
         private var gestureBase = 0f
-        private var hud: TextView? = null
+
         private val hudHide = Runnable {
             try {
-                hud?.visibility = View.GONE
+                brightGauge?.visibility = View.GONE
+                volumeGauge?.visibility = View.GONE
             } catch (t: Throwable) {
             }
         }
@@ -2082,29 +2147,17 @@ class MainActivity : Activity() {
             }
         }
 
-        /** 화면 가운데에 잠깐 뜨는 반투명 안내 (☀️ 밝기 65% / 🔊 볼륨 50%). */
-        private fun showHud(text: String) {
-            val label = hud ?: TextView(context).apply {
-                textSize = 13f
-                setTextColor(Color.WHITE)
-                gravity = Gravity.CENTER
-                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-                background = Skin.rounded(0xCC151B24.toInt(), 18, context)
-                setPadding(dp(16), dp(9), dp(16), dp(9))
-                isClickable = false
-                isFocusable = false
-                layoutParams = FrameLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT,
-                    Gravity.CENTER
-                )
-            }.also {
-                hud = it
-                addView(it)
+        /** 화면 가운데에 잠깐 뜨는 세로 막대 게이지 (☀️ 밝기 65% / 🔊 볼륨 50%). */
+        private fun showGauge(side: Int, value: Float) {
+            val bright = brightGauge ?: return
+            val volume = volumeGauge ?: return
+            if (side == 1) {
+                bright.showGauge(value.coerceIn(0.05f, 1f))
+                volume.visibility = View.GONE
+            } else {
+                volume.showGauge(value.coerceIn(0f, 1f))
+                bright.visibility = View.GONE
             }
-            label.text = text
-            label.visibility = View.VISIBLE
-            label.alpha = 0.95f
             removeCallbacks(hudHide)
             postDelayed(hudHide, 900)
         }
@@ -2119,7 +2172,6 @@ class MainActivity : Activity() {
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 setZoom(zoom * detector.scaleFactor)
                 // v1.7.0 (요청 11): 두 손가락을 함께 옴기면 그 움직임만큼 영상을 끌어 옮깁니다.
-                // (손가락 두 개로 확대하면서 동시에 이동하는, 사진 앱과 같은 방식)
                 if (zoom > 1f) {
                     val dx = detector.focusX - pinchX
                     val dy = detector.focusY - pinchY
@@ -2135,11 +2187,17 @@ class MainActivity : Activity() {
             }
         })
 
-        fun bindVideo(view: View, pillView: TextView) {
-            videoView = view
-            pill = pillView
+        fun bind(content: View, aspect: TextView, lock: TextView, bright: HudGauge, volume: HudGauge) {
+            videoView = content
+            aspectPill = aspect
+            lockPill = lock
+            brightGauge = bright
+            volumeGauge = volume
             updateLabel()
         }
+
+        /** 꽉찬화면(CSS)이 걸려 있는지. 전체 화면에서 나갈 때 걷어 내는 데 씁니다. */
+        fun isFilled(): Boolean = fillMode
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             super.onLayout(changed, l, t, r, b)
@@ -2150,26 +2208,41 @@ class MainActivity : Activity() {
             applyTransform()
         }
 
-        fun cycle() {
-            if (zoom > 1.05f) {
-                // 확대된 상태에서 누르면 원래 크기로 돌아갑니다.
-                step = 0
+        /**
+         * ⛶ 원본 ↔ 꽉찬화면.
+         *
+         * 꽉찬화면: 먼저 페이지 영상에 `object-fit: cover` 를 걸어 봅니다(재생기 막대·자막이
+         * 화면 안에 남는 방식). 영상 요소를 못 찾으면 예전처럼 화면 배율로 채웁니다.
+         */
+        fun toggleAspect() {
+            if (fillMode) {
+                fillMode = false
+                fillScale = 1f
+                try {
+                    webView.evaluateJavascript(Scripts.VIDEO_COVER_OFF, null)
+                } catch (t: Throwable) {
+                }
                 setZoom(1f)
+                updateLabel()
                 return
             }
-            when (step) {
-                0 -> {
-                    step = 1
-                    if (width < dp(20) || height < dp(20)) {
-                        pendingFill = true
+            try {
+                webView.evaluateJavascript(Scripts.VIDEO_COVER_ON) { raw ->
+                    val applied = decodeJsString(raw) == "ok"
+                    fillMode = true
+                    if (applied) {
+                        fillScale = 1f
+                        setZoom(1f)
                     } else {
-                        applyFillZoom()
+                        // 화면 배율로 채우는 예전 방식으로 넘어갑니다.
+                        if (width < dp(20) || height < dp(20)) pendingFill = true else applyFillZoom()
                     }
+                    updateLabel()
                 }
-                else -> {
-                    step = 2
-                    setZoom(5f)
-                }
+            } catch (t: Throwable) {
+                fillMode = true
+                if (width < dp(20) || height < dp(20)) pendingFill = true else applyFillZoom()
+                updateLabel()
             }
         }
 
@@ -2191,7 +2264,6 @@ class MainActivity : Activity() {
                 val holderH = height.toFloat().coerceAtLeast(1f)
                 val videoRatio = videoW / videoH
                 val holderRatio = holderW / holderH
-                // 영상이 비율을 지키며 화면 안에 들어갈 때의 크기(레터박스 기준).
                 val fittedW: Float
                 val fittedH: Float
                 if (videoRatio >= holderRatio) {
@@ -2201,24 +2273,21 @@ class MainActivity : Activity() {
                     fittedH = holderH
                     fittedW = holderH * videoRatio
                 }
-                // 화면을 꽉 채우려면 두 방향 중 더 크게 늘려야 하는 쪽을 따릅니다.
                 var fill = maxOf(holderW / fittedW.coerceAtLeast(1f), holderH / fittedH.coerceAtLeast(1f))
-                // 16:9 영상이 20:9 이상 긴 화면에 들어오면 1.25배보다 작게 잡히지 않게 합니다.
                 if (videoRatio in 1.5f..2.0f && holderRatio > 1.9f && fill < 1.25f) fill = 1.25f
                 val target = fill.coerceIn(1f, 5f)
-                // v1.9.0: 지금 화면의 꽉찬화면 배율을 기억해 두고, 밝기·볼륨 제스처의 한계로 씁니다.
                 fillScale = target
                 setZoom(target)
             }
         }
 
+        /** 1배에서 5배까지. */
         fun setZoom(value: Float) {
             zoom = value.coerceIn(1f, 5f)
             if (zoom <= 1.02f) {
                 zoom = 1f
                 transX = 0f
                 transY = 0f
-                step = 0
             }
             applyTransform()
         }
@@ -2240,15 +2309,43 @@ class MainActivity : Activity() {
         }
 
         private fun updateLabel() {
-            val text = when {
-                zoom <= 1.02f -> "⛶ 꽉찬화면"
-                zoom >= 4.9f -> "1x 되돌리기"
-                else -> "×" + String.format(Locale.KOREA, "%.1f", zoom)
+            aspectPill?.text = when {
+                fillMode -> "⛶ 꽉찬화면"
+                zoom > 1.02f -> "×" + String.format(Locale.KOREA, "%.1f", zoom)
+                else -> "⛶ 원본"
             }
-            pill?.text = text
+        }
+
+        /** 🔒 잠금: 잘못 눌러 영상이 멈추거나 전체 화면이 풀리지 않게 손가락을 막습니다. */
+        fun setLocked(on: Boolean) {
+            locked = on
+            aspectPill?.visibility = if (on) View.GONE else View.VISIBLE
+            lockPill?.text = if (on) "🔓" else "🔒"
+            if (on) {
+                hudHide.run()
+            } else {
+                updateLabel()
+            }
         }
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            // 잠근 동안에는 🔓 단추만 받습니다.
+            if (locked) {
+                val pill = lockPill
+                if (pill != null && pill.visibility == View.VISIBLE) {
+                    val pad = dp(12)
+                    if (ev.x >= pill.left - pad && ev.x <= pill.right + pad &&
+                        ev.y >= pill.top - pad && ev.y <= pill.bottom + pad
+                    ) {
+                        return try {
+                            super.dispatchTouchEvent(ev)
+                        } catch (t: Throwable) {
+                            true
+                        }
+                    }
+                }
+                return true
+            }
             scaleDetector.onTouchEvent(ev)
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
@@ -2260,9 +2357,8 @@ class MainActivity : Activity() {
                     gestureStartY = ev.y
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    // v1.8.0: 확대되지 않은 상태에서 한 손가락을 위아래로 끌면
+                    // 확대하지 않은 상태(꽉찬화면 포함)에서 한 손가락을 위아래로 끌면
                     // 왼쪽은 밝기, 오른쪽은 소리를 바꿉니다.
-                    // v1.9.0: `꽉찬화면`(1.25~1.35배)까지도 밝기·볼륨이 되도록 기준을 꽉찬화면 배율로 옮겼습니다.
                     if (zoom <= fillScale + 0.05f && !scaleDetector.isInProgress && ev.pointerCount == 1) {
                         val dx = ev.x - gestureStartX
                         val dy = ev.y - gestureStartY
@@ -2275,16 +2371,15 @@ class MainActivity : Activity() {
                             val value = (gestureBase + ratio).coerceIn(0f, 1f)
                             if (gestureMode == 1) {
                                 applyBrightness(value)
-                                showHud("☀️ 밝기 " + Math.round(value.coerceIn(0.05f, 1f) * 100) + "%")
+                                showGauge(1, value)
                             } else {
                                 applyVolume(value)
-                                showHud("🔊 볼륨 " + Math.round(value * 100) + "%")
+                                showGauge(2, value)
                             }
                             return true
                         }
                     }
-                    // v1.9.0: 한 손가락 이동(팬)은 꽉찬화면보다 더 확대했을 때만 합니다.
-                    // (꽉찬화면 안에서는 두 손가락으로 옮깁니다)
+                    // 한 손가락 이동(팬)은 더 확대했을 때만 합니다.
                     if (!scaleDetector.isInProgress && zoom > fillScale + 0.05f) {
                         val dx = ev.x - lastX
                         val dy = ev.y - lastY
@@ -2315,7 +2410,6 @@ class MainActivity : Activity() {
                 }
 
                 MotionEvent.ACTION_POINTER_UP -> {
-                    // 손가락 하나를 떼면 남은 손가락 위치에서 이어서 끌 수 있게 합니다.
                     if (ev.pointerCount > 0) {
                         lastX = ev.getX(0)
                         lastY = ev.getY(0)
@@ -2332,29 +2426,75 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun zoomPill(holder: FullscreenHolder): TextView {
-        val pill = TextView(this).apply {
-            text = "⛶ 꽉찬화면"
+    /**
+     * 전체 화면 구석의 단추와 가운데 게이지를 답니다 (v2.1.0).
+     *  - 오른쪽 아래 `⛶ 원본 / 꽉찬화면`
+     *  - 오른쪽 위 `🔒 잠금`
+     *  - 가운데 `☀️` · `🔊` 세로 막대 게이지
+     */
+    private fun installFullscreenControls(holder: FullscreenHolder) {
+        val aspect = TextView(this).apply {
+            text = "⛶ 원본"
             textSize = 11f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = Skin.rounded(0x66000000, 15, this@MainActivity)
+            background = Skin.rounded(0x73000000, 15, this@MainActivity)
             setPadding(dp(11), dp(6), dp(11), dp(6))
-            alpha = 0.9f
+            alpha = 0.92f
             isClickable = true
-            setOnClickListener { holder.cycle() }
+            setOnClickListener { holder.toggleAspect() }
+        }
+        holder.addView(aspect, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.BOTTOM or Gravity.END
+        ).apply {
+            rightMargin = dp(14)
+            bottomMargin = dp(20)
+        })
+
+        val lock = TextView(this).apply {
+            text = "🔒"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = Skin.rounded(0x73000000, 15, this@MainActivity)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            alpha = 0.92f
+            isClickable = true
+            setOnClickListener {
+                toast("화면을 잠갔어요 · 🔓 를 누르면 풀려요")
+                holder.setLocked(true)
+            }
+        }
+        holder.addView(lock, FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            ViewGroup.LayoutParams.WRAP_CONTENT,
+            Gravity.TOP or Gravity.END
+        ).apply {
+            rightMargin = dp(12)
+            topMargin = dp(12)
+        })
+
+        val bright = HudGauge(this, "☀️").apply {
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END
-            ).apply {
-                rightMargin = dp(14)
-                bottomMargin = dp(20)
-            }
+                Gravity.CENTER
+            )
         }
+        val volume = HudGauge(this, "🔊").apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        holder.addView(bright)
+        holder.addView(volume)
+
         val content = customView
-        if (content != null) holder.bindVideo(content, pill)
-        return pill
+        if (content != null) holder.bind(content, aspect, lock, bright, volume)
     }
 
     private fun blockedResponse(): WebResourceResponse {
@@ -4524,15 +4664,15 @@ class MainActivity : Activity() {
             handler.post { showHomeLongPress(kind, url, title) }
         }
 
-        /** v2.0.0: 링크를 0.5초 꾹 누르면 플로팅 미리보기를 열어 달라고 알려 줍니다. */
+        /** v2.1.0: 링크를 0.5초 꾹 누르면 플로팅 미리보기를 열어 달라고 알려 줍니다. */
         @JavascriptInterface
         fun peekStart(url: String, title: String) {
             if (url.length > 2000 || title.length > 200) return
             if (!url.startsWith("http")) return
-            handler.post { showPeek(url, title) }
+            handler.post { showPeek(url, title, tab) }
         }
 
-        /** v2.0.0: 1.3초까지 계속 누르고 있으면 미리보기 대신 그 주소로 바로 갑니다. */
+        /** v2.1.0: 3.0초까지 계속 누르고 있으면 미리보기를 닫고 그 주소로 바로 갑니다. */
         @JavascriptInterface
         fun peekCommit(url: String) {
             if (url.length > 2000) return
@@ -4540,10 +4680,23 @@ class MainActivity : Activity() {
             handler.post { commitPeek(url) }
         }
 
-        /** v2.0.0: 스크롤처럼 손가락이 움직였을 때 미리보기를 닫습니다. */
+        /** v2.1.0: 손을 떼거나 움직였을 때 미리보기를 곧바로 닫습니다. */
         @JavascriptInterface
         fun peekCancel() {
             handler.post { hidePeek() }
+        }
+
+        /** v2.1.0: 링크에 손가락을 올린 동안 WebView 의 기본 길게 누르기(글자 선택)를 막습니다. */
+        @JavascriptInterface
+        fun peekArmed() {
+            peekHoldActive = true
+            peekHoldAt = System.currentTimeMillis()
+        }
+
+        @JavascriptInterface
+        fun peekDisarm() {
+            peekHoldActive = false
+            peekHoldAt = 0L
         }
 
         /** The page's video plays from a blob: address (MSE); nothing to download by URL. */

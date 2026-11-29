@@ -3,13 +3,16 @@ package com.ryujini.cleanshieldbrowser
 import android.app.Activity
 import android.app.Dialog
 import android.content.Context
+import android.content.res.ColorStateList
 import android.graphics.Color
 import android.graphics.drawable.ColorDrawable
 import android.graphics.Typeface
 import android.media.AudioManager
+import android.media.PlaybackParams
 import android.net.Uri
 import android.os.Handler
 import android.os.Looper
+import android.os.SystemClock
 import android.text.TextUtils
 import android.view.Gravity
 import android.view.MotionEvent
@@ -26,16 +29,18 @@ import android.widget.VideoView
 import java.util.Locale
 
 /**
- * 다운로드 목록의 영상을 지니브라우저 안에서 바로 재생하는 창 (v2.0.0, 요청 6).
+ * 앱 안 영상 재생 창 (v2.0.0 → v2.1.0 넷플릭스 스타일).
  *
- * 예전에는 영상을 누르면 폰의 다른 앱(갤러리·플레이어)이 열렸고, 잠근 영상은 잠금을 풀어
- * Download 폴더로 옮겨야만 볼 수 있었습니다. 이제는 .mp4 .mkv .webm .mov .m4v .3gp 파일을
- * 누르면(잠근 파일은 4자리 비밀번호를 넣은 바로 그 자리에서) 앱 안 재생 창이 열립니다.
+ * 다운로드 목록의 영상(.mp4 .mkv .webm .mov .m4v .3gp .ts .avi .flv .wmv .mpg .mpeg .m2ts)을
+ * 누르면 폰의 다른 앱 대신 이 창에서 바로 재생합니다. 잠근 영상은 비밀번호를 넣은 그 자리에서
+ * 재생합니다.
  *
- * - ▶ ⏸ · 남은 시간 · 끌어서 이동하는 막대
- * - 화면 왼쪽을 위아래로 끌면 밝기, 오른쪽을 끌면 소리 (가운데에 잠깐 안내)
- * - 두 손가락으로 확대·축소 (1~4배)
- * - 오른쪽 위 ✕ 로 닫으면 원래 밝기로 돌아가고 재생이 멈춥니다.
+ * v2.1.0 에서는 넷플릭스처럼 어두운 화면에 꼭 필요한 조작만 남겼습니다.
+ *  - 가운데: `↺ 10` · `▶/⏸` · `10 ↻` (화면 왼쪽·오른쪽을 두 번 누르면 ±10초)
+ *  - 아래: 얇은 재생 막대 + `01:23 / 24:50`, 그 아래 `⚡ 1.0x` · `🔒 잠금` · `⛶ 원본/꽉찬화면`
+ *  - 화면 왼쪽을 위아래로 끌면 밝기, 오른쪽을 끌면 소리 (세로 막대 게이지 + %)
+ *  - 두 손가락으로 1배~5배 확대
+ *  - 3초 동안 아무것도 안 하면 조작이 사라지고, 화면을 한 번 누르면 다시 나옵니다
  */
 class VideoPlayerDialog(
     private val activity: Activity,
@@ -44,25 +49,45 @@ class VideoPlayerDialog(
 ) {
 
     private var dialog: Dialog? = null
+    private var box: PlayerBox? = null
     private var video: VideoView? = null
     private var seek: SeekBar? = null
     private var playBtn: TextView? = null
     private var timeLabel: TextView? = null
-    private var durationLabel: TextView? = null
-    private var hud: TextView? = null
-    private var controls: View? = null
+    private var speedBtn: TextView? = null
+    private var aspectBtn: TextView? = null
+    private var lockPill: TextView? = null
+    private var topBar: View? = null
+    private var centerRow: View? = null
+    private var bottomBox: View? = null
+    private var notice: TextView? = null
+    private var brightGauge: HudGauge? = null
+    private var volumeGauge: HudGauge? = null
 
     private val handler = Handler(Looper.getMainLooper())
     private var savedBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
+    private var startBrightness = 0.5f
+    private var startVolume = 0.5f
     private var prepared = false
     private var zoom = 1f
+    private var fill = false
+    private var locked = false
+    private var controlsShown = true
+    private var seeking = false
+    private var videoW = 16
+    private var videoH = 9
+    private var speedIndex = 0
+
+    /** 넷플릭스 배속 순환 (⚡ 1.0x → 1.25x → 1.5x → 2.0x → 0.75x). */
+    private val speeds = floatArrayOf(1f, 1.25f, 1.5f, 2f, 0.75f)
 
     fun show() {
         if (dialog != null) return
 
-        val root = PlayerBox(activity).apply {
+        val playerBox = PlayerBox(activity).apply {
             setBackgroundColor(Color.BLACK)
         }
+        box = playerBox
 
         video = VideoView(activity).apply {
             layoutParams = FrameLayout.LayoutParams(
@@ -70,14 +95,14 @@ class VideoPlayerDialog(
             )
             setBackgroundColor(Color.BLACK)
         }
-        root.addView(video)
+        playerBox.addView(video)
 
-        // 위쪽: 제목 + ✕
+        // --- 위쪽: 제목 + ✕ ---------------------------------------------------
         val top = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setBackgroundColor(0x66000000)
-            setPadding(dp(14), dp(10), dp(6), dp(10))
+            setPadding(dp(14), dp(10), dp(4), dp(10))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.TOP
@@ -97,72 +122,132 @@ class VideoPlayerDialog(
             textSize = 17f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(dp(12), dp(2), dp(12), dp(2))
+            setPadding(dp(14), dp(2), dp(14), dp(2))
             isClickable = true
             setOnClickListener { dismiss() }
         })
-        root.addView(top)
+        playerBox.addView(top)
+        topBar = top
 
-        // 아래쪽: ⏸ · 시간 · 막대 · 전체 길이
-        val bar = LinearLayout(activity).apply {
+        // --- 가운데: ↺ 10 · ▶/⏸ · 10 ↻ ---------------------------------------
+        val center = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setBackgroundColor(0x66000000)
-            setPadding(dp(8), dp(6), dp(12), dp(6))
+            gravity = Gravity.CENTER
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        center.addView(circleButton("↺ 10") { seekBy(-10_000) })
+        playBtn = circleButton("▶") {
+            togglePlay()
+            scheduleHide()
+        }.apply {
+            textSize = 22f
+            layoutParams = (layoutParams as LinearLayout.LayoutParams).apply {
+                leftMargin = dp(22)
+                rightMargin = dp(22)
+            }
+        }
+        center.addView(playBtn)
+        center.addView(circleButton("10 ↻") { seekBy(10_000) })
+        playerBox.addView(center)
+        centerRow = center
+
+        // --- 아래: 재생 막대 + 시간 + 단추 줄 --------------------------------
+        val bottom = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            setBackgroundColor(0x8C000000)
+            setPadding(dp(14), dp(10), dp(14), dp(8))
             layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT,
                 Gravity.BOTTOM
             )
         }
-        playBtn = TextView(activity).apply {
-            text = "⏸"
-            textSize = 16f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(6), dp(10), dp(6))
-            isClickable = true
-            setOnClickListener { togglePlay() }
-        }
-        bar.addView(playBtn)
-        timeLabel = TextView(activity).apply {
-            text = "00:00"
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            setPadding(dp(2), 0, dp(6), 0)
-        }
-        bar.addView(timeLabel)
         seek = SeekBar(activity).apply {
             max = 100
             progress = 0
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            splitTrack = false
+            background = null
+            minimumHeight = dp(2)
+            setPadding(0, dp(2), 0, dp(2))
+            progressTintList = ColorStateList.valueOf(RED)
+            progressBackgroundTintList = ColorStateList.valueOf(0x55FFFFFF)
+            thumb = Skin.rounded(Color.WHITE, 4, activity).apply { setSize(dp(11), dp(11)) }
+            thumbOffset = 0
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
             setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
                 override fun onProgressChanged(bar: SeekBar?, progress: Int, fromUser: Boolean) {
                     if (!fromUser) return
-                    timeLabel?.text = clock(progress.toLong())
+                    seeking = true
+                    timeLabel?.text = clock(progress.toLong()) + " / " + clock(totalMs().toLong())
                 }
 
-                override fun onStartTrackingTouch(bar: SeekBar?) {}
+                override fun onStartTrackingTouch(bar: SeekBar?) {
+                    seeking = true
+                    showControls()
+                }
 
                 override fun onStopTrackingTouch(bar: SeekBar?) {
+                    seeking = false
                     try {
                         video?.seekTo(bar?.progress ?: 0)
                     } catch (t: Throwable) {
                     }
+                    scheduleHide()
                 }
             })
         }
-        bar.addView(seek)
-        durationLabel = TextView(activity).apply {
-            text = "00:00"
-            textSize = 11f
-            setTextColor(0xFFB9C2CE.toInt())
-            setPadding(dp(6), 0, 0, 0)
-        }
-        bar.addView(durationLabel)
-        root.addView(bar)
-        controls = bar
+        bottom.addView(seek)
 
-        hud = TextView(activity).apply {
+        timeLabel = TextView(activity).apply {
+            text = "00:00 / 00:00"
+            textSize = 11f
+            setTextColor(0xFFE6EAF0.toInt())
+            setPadding(0, dp(4), 0, 0)
+        }
+        bottom.addView(timeLabel)
+
+        val buttons = LinearLayout(activity).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        speedBtn = bottomButton("⚡ 1.0x") { cycleSpeed() }
+        buttons.addView(speedBtn)
+        buttons.addView(bottomButton("🔒 잠금") { setLocked(true) })
+        aspectBtn = bottomButton("⛶ 원본") { cycleAspect() }
+        buttons.addView(aspectBtn)
+        val spacer = View(activity)
+        buttons.addView(spacer, LinearLayout.LayoutParams(0, 1, 1f))
+        bottom.addView(buttons)
+        playerBox.addView(bottom)
+        bottomBox = bottom
+
+        // --- 잠금 풀기 알약 (잠근 동안에만 오른쪽 위에) -------------------------
+        lockPill = TextView(activity).apply {
+            text = "🔓"
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = Skin.rounded(0x8C000000, 16, activity)
+            setPadding(dp(12), dp(8), dp(12), dp(8))
+            visibility = View.GONE
+            isClickable = true
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                topMargin = dp(12)
+                rightMargin = dp(12)
+            }
+            setOnClickListener { setLocked(false) }
+        }
+        playerBox.addView(lockPill)
+
+        // --- 가운데 안내(↺ 10초) + 밝기·소리 게이지 ---------------------------
+        notice = TextView(activity).apply {
             textSize = 13f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
@@ -176,32 +261,54 @@ class VideoPlayerDialog(
                 Gravity.CENTER
             )
         }
-        root.addView(hud)
+        playerBox.addView(notice)
 
-        root.onTap = { togglePlay() }
-        root.onZoom = { factor ->
-            zoom = (zoom * factor).coerceIn(1f, 4f)
+        brightGauge = HudGauge(activity, "☀️").apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        volumeGauge = HudGauge(activity, "🔊").apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            )
+        }
+        playerBox.addView(brightGauge)
+        playerBox.addView(volumeGauge)
+
+        playerBox.onTap = { x -> handleTap(x) }
+        playerBox.onZoom = { factor ->
+            zoom = (zoom * factor).coerceIn(1f, 5f)
             applyZoom()
         }
-        root.onAdjust = { side, ratioFromStart ->
+        playerBox.onAdjust = { side, ratioFromStart ->
             val value = (if (side == 1) startBrightness else startVolume) + ratioFromStart
             if (side == 1) {
                 setBrightness(value)
-                showHud("☀️ 밝기 " + Math.round(value.coerceIn(0.05f, 1f) * 100) + "%")
+                brightGauge?.showGauge(value.coerceIn(0.05f, 1f))
+                volumeGauge?.visibility = View.GONE
             } else {
                 setVolume(value)
-                showHud("🔊 볼륨 " + Math.round(value.coerceIn(0f, 1f) * 100) + "%")
+                volumeGauge?.showGauge(value.coerceIn(0f, 1f))
+                brightGauge?.visibility = View.GONE
             }
+            removeGaugesSoon()
         }
-        root.onAdjustStart = { side ->
+        playerBox.onAdjustStart = { side ->
             startBrightness = currentBrightness()
             startVolume = currentVolume()
-            if (side == 1) hideControlsBriefly() else hideControlsBriefly()
+            if (side == 1) {
+                volumeGauge?.visibility = View.GONE
+            } else {
+                brightGauge?.visibility = View.GONE
+            }
         }
 
         val d = Dialog(activity)
         d.requestWindowFeature(android.view.Window.FEATURE_NO_TITLE)
-        d.setContentView(root)
+        d.setContentView(playerBox)
         d.window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
         d.window?.setLayout(
             ViewGroup.LayoutParams.MATCH_PARENT,
@@ -212,7 +319,7 @@ class VideoPlayerDialog(
         d.setOnDismissListener {
             stop()
             restoreBrightness()
-            handler.removeCallbacks(ticker)
+            handler.removeCallbacksAndMessages(null)
         }
         d.show()
         dialog = d
@@ -227,6 +334,13 @@ class VideoPlayerDialog(
             video?.setOnPreparedListener { player ->
                 prepared = true
                 player.isLooping = false
+                try {
+                    if (player.videoWidth > 0 && player.videoHeight > 0) {
+                        videoW = player.videoWidth
+                        videoH = player.videoHeight
+                    }
+                } catch (t: Throwable) {
+                }
                 val total = try {
                     player.duration
                 } catch (t: Throwable) {
@@ -234,17 +348,20 @@ class VideoPlayerDialog(
                 }
                 if (total > 0) {
                     seek?.max = total
-                    durationLabel?.text = clock(total.toLong())
                 }
+                timeLabel?.text = clock(0L) + " / " + clock(total.toLong())
                 video?.start()
                 updatePlayButton()
+                applyZoom()
                 ticker.run()
+                scheduleHide()
             }
             video?.setOnCompletionListener {
                 updatePlayButton()
+                showControls()
             }
             video?.setOnErrorListener { _, _, _ ->
-                toast("이 영상은 앱 안에서 재생하지 못했어요. 다른 플레이어로 열어 볼게요")
+                toast("이 영상은 앱 안에서 재생하지 못했어요")
                 dismiss()
                 true
             }
@@ -252,35 +369,51 @@ class VideoPlayerDialog(
             toast("영상을 열지 못했어요")
         }
 
-        Skin.skin(root)
-        // 기본 밝기는 지금 것을 그대로 쓰고, 제스처로만 바꿉니다.
+        Skin.skin(playerBox)
         startBrightness = currentBrightness()
         startVolume = currentVolume()
-        // 잠깐 뒤 조작 막대를 숨겨 화면을 가리지 않게 합니다 (화면을 누르면 다시 나옵니다).
-        hideControlsBriefly()
+        showControls()
+        scheduleHide()
     }
 
-    private var startBrightness = 0.5f
-    private var startVolume = 0.5f
+    // ------------------------------------------------------------ 조작
 
-    private val ticker = object : Runnable {
-        override fun run() {
-            try {
-                val v = video ?: return
-                if (v.isPlaying || prepared) {
-                    val position = v.currentPosition
-                    val total = v.duration
-                    if (total > 0) {
-                        seek?.max = total
-                        seek?.progress = position
-                        durationLabel?.text = clock(total.toLong())
-                    }
-                    timeLabel?.text = clock(position.toLong())
-                    updatePlayButton()
-                }
-            } catch (t: Throwable) {
-            } finally {
-                handler.postDelayed(this, 500)
+    private fun circleButton(label: String, onClick: () -> Unit): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = Skin.rounded(0xB3101418.toInt(), 30, activity)
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener {
+                onClick()
+                showControls()
+            }
+        }
+    }
+
+    private fun bottomButton(label: String, onClick: () -> Unit): TextView {
+        return TextView(activity).apply {
+            text = label
+            textSize = 11.5f
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            gravity = Gravity.CENTER
+            background = Skin.rounded(0x26FFFFFF, 12, activity)
+            setPadding(dp(10), dp(6), dp(10), dp(6))
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { rightMargin = dp(6) }
+            setOnClickListener {
+                onClick()
+                showControls()
             }
         }
     }
@@ -292,10 +425,7 @@ class VideoPlayerDialog(
         } catch (t: Throwable) {
         }
         updatePlayButton()
-        if (controls?.visibility != View.VISIBLE) {
-            controls?.visibility = View.VISIBLE
-            hideControlsBriefly()
-        }
+        if (v.isPlaying) scheduleHide() else showControls()
     }
 
     private fun updatePlayButton() {
@@ -307,31 +437,228 @@ class VideoPlayerDialog(
         playBtn?.text = if (playing) "⏸" else "▶"
     }
 
-    private fun hideControlsBriefly() {
-        controls?.animate()?.alpha(1f)?.setDuration(120)?.start()
+    /** 화면 가운데를 두 번 누르면 왼쪽은 10초 뒤로, 오른쪽은 10초 앞으로. */
+    private fun handleTap(x: Float) {
+        val now = SystemClock.uptimeMillis()
+        if (now - lastTapAt < 320) {
+            handler.removeCallbacks(singleTap)
+            lastTapAt = 0
+            val half = (box?.width ?: 1) / 2f
+            seekBy(if (x < half) -10_000 else 10_000)
+            return
+        }
+        lastTapAt = now
+        handler.postDelayed(singleTap, 320)
     }
 
-    private fun applyZoom() {
-        val target = video ?: return
-        target.pivotX = target.width / 2f
-        target.pivotY = target.height / 2f
-        target.scaleX = zoom
-        target.scaleY = zoom
-    }
+    private var lastTapAt = 0L
+    private val singleTap = Runnable { toggleControls() }
 
-    private fun showHud(text: String) {
-        val label = hud ?: return
-        label.text = text
-        label.visibility = View.VISIBLE
-        handler.removeCallbacks(hideHud)
-        handler.postDelayed(hideHud, 900)
-    }
-
-    private val hideHud = Runnable {
+    private fun seekBy(delta: Int) {
+        val v = video ?: return
+        val total = totalMs()
+        val target = (v.currentPosition + delta).coerceIn(0, if (total > 0) total else Int.MAX_VALUE)
         try {
-            hud?.visibility = View.GONE
+            v.seekTo(target)
         } catch (t: Throwable) {
         }
+        seek?.progress = target
+        timeLabel?.text = clock(target.toLong()) + " / " + clock(total.toLong())
+        flash(if (delta < 0) "↺ 10초" else "10초 ↻")
+        showControls()
+    }
+
+    /** ⚡ 배속 바꾸기. 일시정지 중이면 배속을 바꾼 뒤 다시 멈춰 둡니다. */
+    private fun cycleSpeed() {
+        speedIndex = (speedIndex + 1) % speeds.size
+        val speed = speeds[speedIndex]
+        val wasPlaying = try {
+            video?.isPlaying == true
+        } catch (t: Throwable) {
+            false
+        }
+        val applied = try {
+            video?.setPlaybackParams(PlaybackParams().setSpeed(speed))
+            true
+        } catch (t: Throwable) {
+            false
+        }
+        if (!applied) {
+            toast("이 기기에서는 배속을 바꿀 수 없어요")
+            speedIndex = 0
+            speedBtn?.text = "⚡ 1.0x"
+            return
+        }
+        if (!wasPlaying) {
+            try {
+                video?.pause()
+            } catch (t: Throwable) {
+            }
+        }
+        speedBtn?.text = "⚡ " + String.format(Locale.KOREA, "%s", formatSpeed(speed))
+        flash("배속 " + formatSpeed(speed))
+    }
+
+    private fun formatSpeed(speed: Float): String =
+        if (speed == speed.toInt().toFloat()) String.format(Locale.KOREA, "%.1fx", speed)
+        else String.format(Locale.KOREA, "%sx", speed.toString().trimEnd('0').trimEnd('.'))
+
+    /** ⛶ 원본 ↔ 꽉찬화면: 영상 비율은 그대로 두고 화면을 채우도록 잘라 보여 줍니다. */
+    private fun cycleAspect() {
+        fill = !fill
+        aspectBtn?.text = if (fill) "⛶ 꽉찬화면" else "⛶ 원본"
+        applyZoom()
+        flash(if (fill) "꽉찬화면" else "원본 비율")
+    }
+
+    /** 🔒 잠금: 잘못 눌러도 멈추거나 넘어가지 않게 손가락을 막습니다. */
+    private fun setLocked(on: Boolean) {
+        locked = on
+        if (on) {
+            hideControls(force = true)
+            lockPill?.visibility = View.VISIBLE
+            flash("화면을 잠갔어요 · 🔓 를 누르면 풀려요")
+        } else {
+            lockPill?.visibility = View.GONE
+            showControls()
+        }
+    }
+
+    // ------------------------------------------------------------ 조작 표시
+
+    private fun showControls() {
+        if (locked) return
+        controlsShown = true
+        for (view in controlViews()) {
+            view.visibility = View.VISIBLE
+            view.animate().alpha(1f).setDuration(140).start()
+        }
+        scheduleHide()
+    }
+
+    private fun hideControls(force: Boolean = false) {
+        if (!force && !controlsShown) return
+        controlsShown = false
+        handler.removeCallbacks(hideControlsRunnable)
+        for (view in controlViews()) {
+            view.animate().alpha(0f).setDuration(180).withEndAction {
+                if (!controlsShown) view.visibility = View.GONE
+            }.start()
+        }
+    }
+
+    private fun toggleControls() {
+        if (locked) return
+        if (controlsShown) hideControls(force = true) else showControls()
+    }
+
+    private fun controlViews(): List<View> {
+        val list = ArrayList<View>()
+        topBar?.let { list.add(it) }
+        centerRow?.let { list.add(it) }
+        bottomBox?.let { list.add(it) }
+        return list
+    }
+
+    private fun scheduleHide() {
+        handler.removeCallbacks(hideControlsRunnable)
+        val playing = try {
+            video?.isPlaying == true
+        } catch (t: Throwable) {
+            false
+        }
+        // v2.1.0: 재생 중에만 3초 뒤 조작을 숨깁니다 (멈춰 있으면 그대로 둡니다).
+        if (playing && !locked) handler.postDelayed(hideControlsRunnable, 3000)
+    }
+
+    private val hideControlsRunnable = Runnable { hideControls() }
+
+    private fun flash(text: String) {
+        val label = notice ?: return
+        label.text = text
+        label.visibility = View.VISIBLE
+        label.alpha = 1f
+        handler.removeCallbacks(hideNotice)
+        handler.postDelayed(hideNotice, 900)
+    }
+
+    private val hideNotice = Runnable {
+        try {
+            notice?.visibility = View.GONE
+        } catch (t: Throwable) {
+        }
+    }
+
+    private fun removeGaugesSoon() {
+        handler.removeCallbacks(hideGauges)
+        handler.postDelayed(hideGauges, 900)
+    }
+
+    private val hideGauges = Runnable {
+        try {
+            brightGauge?.visibility = View.GONE
+            volumeGauge?.visibility = View.GONE
+        } catch (t: Throwable) {
+        }
+    }
+
+    // ------------------------------------------------------------ 재생 상태
+
+    private val ticker = object : Runnable {
+        override fun run() {
+            try {
+                val v = video ?: return
+                if (v.isPlaying || prepared) {
+                    val position = v.currentPosition
+                    val total = v.duration
+                    if (total > 0) {
+                        seek?.max = total
+                        if (!seeking) seek?.progress = position
+                    }
+                    if (!seeking) {
+                        timeLabel?.text = clock(position.toLong()) + " / " +
+                            clock(if (total > 0) total.toLong() else 0L)
+                    }
+                    updatePlayButton()
+                }
+            } catch (t: Throwable) {
+            } finally {
+                handler.postDelayed(this, 500)
+            }
+        }
+    }
+
+    private fun totalMs(): Int = try {
+        video?.duration ?: 0
+    } catch (t: Throwable) {
+        0
+    }
+
+    // ------------------------------------------------------------ 확대 · 밝기 · 소리
+
+    private fun applyZoom() {
+        val v = video ?: return
+        v.pivotX = v.width / 2f
+        v.pivotY = v.height / 2f
+        val scale = (if (fill) coverScale(v) else 1f) * zoom
+        v.scaleX = scale
+        v.scaleY = scale
+    }
+
+    /**
+     * `꽉찬화면` 배율. VideoView 는 영상을 비율 그대로 화면 안에 넣어(레터박스) 그리므로,
+     * 영상이 화면을 덮을 때까지 같은 배율로 키웁니다 (찌그러뜨리지 않음, 넘치는 부분은 잘림).
+     */
+    private fun coverScale(v: View): Float {
+        if (v.width <= 0 || v.height <= 0) return 1f
+        val videoRatio = if (videoH > 0) videoW.toFloat() / videoH else 16f / 9f
+        val viewRatio = v.width.toFloat() / v.height
+        val scale = if (videoRatio >= viewRatio) {
+            (v.height * videoRatio) / v.width
+        } else {
+            v.width / (v.height * videoRatio)
+        }
+        return scale.coerceIn(1f, 5f)
     }
 
     private fun currentBrightness(): Float {
@@ -427,12 +754,12 @@ class VideoPlayerDialog(
     private fun dp(value: Int): Int = Skin.dp(activity, value)
 
     /**
-     * 영상 화면 자체. 한 손가락 위아래(왼쪽=밝기, 오른쪽=소리), 두 손가락 확대,
-     * 한 번 누르면 재생/멈춤을 앱에 알려 줍니다.
+     * 영상 화면 자체. 한 손가락 위아래(왼쪽=밝기, 오른쪽=소리), 두 손가락 확대(1~5배),
+     * 한 번 누르면 조작 표시, 두 번 누르면 ±10초. 잠근 동안에는 모든 손가락을 막습니다.
      */
     private inner class PlayerBox(context: Context) : FrameLayout(context) {
 
-        var onTap: (() -> Unit)? = null
+        var onTap: ((Float) -> Unit)? = null
         var onZoom: ((Float) -> Unit)? = null
         var onAdjust: ((Int, Float) -> Unit)? = null
         var onAdjustStart: ((Int) -> Unit)? = null
@@ -443,14 +770,32 @@ class VideoPlayerDialog(
         private var dragging = false
         private var downAt = 0L
 
-        private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                onZoom?.invoke(detector.scaleFactor)
-                return true
-            }
-        })
+        private val scaleDetector =
+            ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+                override fun onScale(detector: ScaleGestureDetector): Boolean {
+                    onZoom?.invoke(detector.scaleFactor)
+                    return true
+                }
+            })
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            // v2.1.0: 잠근 동안에는 🔓 단추만 받습니다 (잘못 눌러 멈추는 일이 없게).
+            if (locked) {
+                val pill = lockPill
+                if (pill != null && pill.visibility == View.VISIBLE) {
+                    val pad = dp(10)
+                    if (ev.x >= pill.left - pad && ev.x <= pill.right + pad &&
+                        ev.y >= pill.top - pad && ev.y <= pill.bottom + pad
+                    ) {
+                        return try {
+                            super.dispatchTouchEvent(ev)
+                        } catch (t: Throwable) {
+                            true
+                        }
+                    }
+                }
+                return true
+            }
             try {
                 scaleDetector.onTouchEvent(ev)
                 when (ev.actionMasked) {
@@ -486,8 +831,11 @@ class VideoPlayerDialog(
                             dragging = false
                             return true
                         }
-                        if (!dragging && System.currentTimeMillis() - downAt < 400) {
-                            onTap?.invoke()
+                        // 조작 단추·막대를 누른 것은 "화면 누르기"로 치지 않습니다.
+                        if (!dragging && System.currentTimeMillis() - downAt < 400 &&
+                            !onControls(ev.x, ev.y)
+                        ) {
+                            onTap?.invoke(ev.x)
                         }
                         dragging = false
                     }
@@ -500,13 +848,33 @@ class VideoPlayerDialog(
                 true
             }
         }
+
+        /** 이 좌표가 조작 단추·재생 막대 위인지. */
+        private fun onControls(x: Float, y: Float): Boolean {
+            for (view in controlViews()) {
+                if (view.visibility != View.VISIBLE) continue
+                if (x >= view.left && x <= view.right && y >= view.top && y <= view.bottom) return true
+            }
+            return false
+        }
     }
 
     companion object {
-        /** 다운로드 목록에서 앱 안 재생 창으로 열 영상 파일인지 (요청 6). */
+        /** 넷플릭스 느낌의 강조색 (재생 막대). */
+        private val RED = 0xFFE50914.toInt()
+
+        /**
+         * 다운로드 목록에서 앱 안 재생 창으로 열 영상 파일인지 (v2.1.0: .ts .avi 등 모든 형식).
+         *
+         * v2.0.0 은 mp4·mkv·webm·mov·m4v·3gp 만 열었습니다. 사용자가 받은 .ts(방송 녹화)·.avi
+         * 파일은 누르면 "열 수 있는 앱을 찾지 못했어요" 가 떴습니다.
+         */
         fun isVideoFile(name: String): Boolean {
             val ext = name.substringAfterLast('.', "").lowercase()
-            return ext in setOf("mp4", "mkv", "webm", "mov", "m4v", "3gp")
+            return ext in setOf(
+                "mp4", "mkv", "webm", "mov", "m4v", "3gp",
+                "ts", "m2ts", "avi", "flv", "wmv", "mpg", "mpeg", "ogv"
+            )
         }
     }
 }

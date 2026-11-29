@@ -194,7 +194,10 @@ class DownloadsSheet(
 
     private fun openPublic(file: DownloadedFile) {
         // v2.0.0 (요청 6): 영상 파일은 폰의 다른 앱 대신 지니브라우저 안 재생 창에서 엽니다.
-        if (VideoPlayerDialog.isVideoFile(file.name)) {
+        // v2.1.0: 확장자를 몰라도 .ts·.avi 처럼 파일이 video/* 로 잡혔으면 앱 안에서 재생합니다.
+        if (VideoPlayerDialog.isVideoFile(file.name) ||
+            file.mime.startsWith("video/", ignoreCase = true)
+        ) {
             openVideo(file.name, file.uri)
             return
         }
@@ -470,7 +473,10 @@ class DownloadsSheet(
                 return@askPin
             }
             // v2.0.0 (요청 6): 잠근 영상도 Download 폴더로 옮기지 않고 바로 앱 안에서 재생합니다.
-            if (VideoPlayerDialog.isVideoFile(item.name)) {
+            // v2.1.0: .ts·.avi 처럼 video/* 로 잡힌 파일도 앱 안 재생 창으로 엽니다.
+            if (VideoPlayerDialog.isVideoFile(item.name) ||
+                item.mime.startsWith("video/", ignoreCase = true)
+            ) {
                 openVideo(item.name, file.uri)
                 return@askPin
             }
