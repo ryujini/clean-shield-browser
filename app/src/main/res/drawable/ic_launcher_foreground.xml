@@ -50,15 +50,15 @@
                 android:startY="40"
                 android:endX="66"
                 android:endY="74">
-                <item android:offset="0" android:color="#FFA6FACA" />
-                <item android:offset="1" android:color="#FF37CC84" />
+                <item android:offset="0" android:color="#FFEEFFF7" />
+                <item android:offset="1" android:color="#FF9BEDC1" />
             </gradient>
         </aapt:attr>
     </path>
 
-    <!-- 배 (밝은 두 톤) -->
+    <!-- 배 (살짝 진한 민트 - 두 톤) -->
     <path
-        android:fillColor="#9EEDFFF4"
+        android:fillColor="#737FE0AC"
         android:pathData="M54,48.6 C59.6,48.6 63,53.2 63,58.4 C63,64 59.2,68.6 54,68.6 C48.8,68.6 45,64 45,58.4 C45,53.2 48.4,48.6 54,48.6 Z" />
 
     <!-- 볼 -->

@@ -163,10 +163,10 @@ ${longPressScript()}
 <svg class="mark" viewBox="0 0 108 108" xmlns="http://www.w3.org/2000/svg">
 <defs>
 <linearGradient id="jbg2" x1="0" y1="0" x2="1" y2="1">
-<stop offset="0" stop-color="#8FF6C6"/><stop offset="0.5" stop-color="#3BD998"/><stop offset="1" stop-color="#0B8F5B"/>
+<stop offset="0" stop-color="#7FF0BF"/><stop offset="0.5" stop-color="#2FD08F"/><stop offset="1" stop-color="#0A8354"/>
 </linearGradient>
 <linearGradient id="jbody2" x1="0.3" y1="0.2" x2="0.7" y2="0.85">
-<stop offset="0" stop-color="#A6FACA"/><stop offset="1" stop-color="#37CC84"/>
+<stop offset="0" stop-color="#EEFFF7"/><stop offset="1" stop-color="#9BEDC1"/>
 </linearGradient>
 </defs>
 <circle cx="54" cy="54" r="54" fill="url(#jbg2)"/>
@@ -178,7 +178,7 @@ ${longPressScript()}
 <path d="M44.2,50.2 C38.0,46.0 31.6,42.0 26.4,39.8" fill="none" stroke="#FFFFFF" stroke-width="0.5" stroke-linecap="round" opacity="0.5"/>
 <path d="M63.8,50.2 C70.0,46.0 76.4,42.0 81.6,39.8" fill="none" stroke="#FFFFFF" stroke-width="0.5" stroke-linecap="round" opacity="0.5"/>
 <path d="M54,38.6 C62.6,38.6 68.6,45.2 68.6,55.4 C68.6,66.6 62.4,74 54,74 C45.6,74 39.4,66.6 39.4,55.4 C39.4,45.2 45.4,38.6 54,38.6 Z" fill="url(#jbody2)"/>
-<path d="M54,48.6 C59.6,48.6 63,53.2 63,58.4 C63,64 59.2,68.6 54,68.6 C48.8,68.6 45,64 45,58.4 C45,53.2 48.4,48.6 54,48.6 Z" fill="#EDFFF4" opacity="0.62"/>
+<path d="M54,48.6 C59.6,48.6 63,53.2 63,58.4 C63,64 59.2,68.6 54,68.6 C48.8,68.6 45,64 45,58.4 C45,53.2 48.4,48.6 54,48.6 Z" fill="#7FE0AC" opacity="0.45"/>
 <path d="M46.0,58.05 C47.55,58.05 48.8,58.92 48.8,60 C48.8,61.08 47.55,61.95 46.0,61.95 C44.45,61.95 43.2,61.08 43.2,60 C43.2,58.92 44.45,58.05 46.0,58.05 Z" fill="#FF9DBB" opacity="0.6"/>
 <path d="M62.0,58.05 C63.55,58.05 64.8,58.92 64.8,60 C64.8,61.08 63.55,61.95 62.0,61.95 C60.45,61.95 59.2,61.08 59.2,60 C59.2,58.92 60.45,58.05 62.0,58.05 Z" fill="#FF9DBB" opacity="0.6"/>
 <path d="M48.4,51.45 C49.84,51.45 51.0,52.86 51.0,54.6 C51.0,56.34 49.84,57.75 48.4,57.75 C46.96,57.75 45.8,56.34 45.8,54.6 C45.8,52.86 46.96,51.45 48.4,51.45 Z" fill="#12382B"/>
