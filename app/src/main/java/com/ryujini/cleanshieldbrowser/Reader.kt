@@ -27,16 +27,22 @@ object Reader {
 
     fun sentenceCount(text: String): Int = sentences(text).size
 
-    /** 짧은 글은 요약하지 않고 그대로 읽는 기준 (v1.6.0). */
-    private const val SHORT_CHARS = 1000
-    private const val SHORT_LINES = 20
+    /**
+     * 짧은 글은 요약하지 않고 그대로 읽는 기준 (v1.6.0).
+     *
+     * 판 글은 대개 1,500~2,500자에 짧은 줄이 30개 안팎입니다. 기사(긴 문단 30~60개)와
+     * 구분하려고 "글자 수" 뿐 아니라 "줄 수와 한 줄 평균 길이"도 함께 봅니다.
+     */
+    private const val SHORT_CHARS = 1500
+    private const val SHORT_LINES = 40
+    private const val SHORT_LINE_AVERAGE = 80
 
     /**
      * 읽어 주기에 넘길 글 (v1.6.0).
      *
-     * 판 같은 커뮤니티 글은 길어야 몇백 자입니다. 그런 글을 4~6문장으로 잘라 읽으면 문맥이
-     * 끊겨서 무슨 말인지 알 수 없습니다. 그래서 짧은 글(1,000자 이하, 또는 20줄 이하의 짧은
-     * 줄글)은 정리한 본문을 그대로 읽고, 긴 기사만 예전처럼 추출 요약합니다.
+     * 판 같은 커뮤니티 글을 4~6문장으로 잘라 읽으면 문맥이 끊겨서 무슨 말인지 알 수 없습니다.
+     * 그래서 짧은 글(1,500자 이하, 또는 40줄 이하이면서 한 줄이 짧은 줄글)은 정리한 본문을
+     * 그대로 읽고, 긴 기사만 예전처럼 추출 요약합니다.
      */
     fun forReading(text: String, maxSentences: Int = 5): String {
         val cleaned = normalize(text)
@@ -53,7 +59,7 @@ object Reader {
         if (lines.size > SHORT_LINES) return false
         val average = lines.sumOf { it.length }.toDouble() / lines.size
         // 줄은 적은데 한 줄이 아주 길면 기사이므로 요약 대상입니다.
-        return average < 120
+        return average < SHORT_LINE_AVERAGE
     }
 
     /** 여러 줄로 된 짧은 글을 읽기 좋게 한 덩어리로 잇습니다(문단 사이만 띄웁니다). */
@@ -64,7 +70,7 @@ object Reader {
             if (piece.isEmpty()) continue
             if (builder.isNotEmpty()) builder.append(' ')
             builder.append(piece)
-            if (builder.length >= 1600) break
+            if (builder.length >= 4000) break
         }
         return builder.toString().trim()
     }
