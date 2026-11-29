@@ -3,215 +3,469 @@ package com.ryujini.cleanshieldbrowser
 import android.app.Activity
 import android.app.AlertDialog
 import android.graphics.Typeface
+import android.net.Uri
+import android.text.InputFilter
+import android.text.InputType
 import android.text.TextUtils
-import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
+import android.view.WindowManager
+import android.widget.EditText
 import android.widget.LinearLayout
-import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 
 /**
- * 앱 안 다운로드 목록 화면 (v1.5.0).
+ * 앱 안 다운로드 목록 (v1.5.0 → v1.6.0).
  *
- * 시스템 파일 앱을 띄우는 대신, 받아 둔 파일을 앱 안에서 바로 보여 줍니다. 각 줄에서
- * 열기(줄을 누름)·공유·삭제가 되고, 아래쪽에 "시스템 파일 앱으로 열기"를 남겨 두어
- * 혹시 목록에 안 잡히는 파일이 있어도 찾아갈 길을 막지 않습니다.
+ * 받아 둔 파일을 앱 안에서 바로 열고·공유하고·지웁니다. v1.6.0 에서는 줄을 길게 누르면
+ * 4자리 비밀번호로 잠그거나 풀 수 있고, 잠근 파일은 🔒 표시와 함께 이 목록에만 보입니다
+ * (공개 Download 폴더에서 빼서 '내 파일'·갤러리에는 나타나지 않습니다).
  */
-class DownloadsSheet(private val activity: Activity) {
+class DownloadsSheet(
+    private val activity: Activity,
+    private val onNeedsDeleteApproval: (List<Uri>) -> Unit = {}
+) {
 
-    private val accent = 0xFF4F8EF7.toInt()
-    private val ink = 0xFF1B2130.toInt()
-    private val inkSoft = 0xFF6C7684.toInt()
-    private val muted = 0xFF98A1AE.toInt()
-
-    private lateinit var dialog: AlertDialog
+    private var dialog: AlertDialog? = null
     private lateinit var listBox: LinearLayout
     private lateinit var countLabel: TextView
     private var files: List<DownloadedFile> = emptyList()
+    private var locked: List<LockedFile> = emptyList()
 
     fun show() {
-        val body = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
 
         countLabel = TextView(activity).apply {
             text = ""
             textSize = 12f
-            setTextColor(inkSoft)
-            setPadding(dp(20), dp(12), dp(20), dp(6))
+            setTextColor(Skin.muted(activity))
+            setPadding(Skin.dp(activity, 2), 0, Skin.dp(activity, 2), Skin.dp(activity, 8))
         }
         body.addView(countLabel)
 
-        listBox = LinearLayout(activity).apply {
-            orientation = LinearLayout.VERTICAL
-        }
+        listBox = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
         body.addView(listBox)
 
         val footer = TextView(activity).apply {
             text = "🗂 시스템 파일 앱으로 열기"
             textSize = 13f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(accent)
+            setTextColor(Skin.ACCENT)
             gravity = Gravity.CENTER
-            setPadding(dp(16), dp(14), dp(16), dp(14))
+            setPadding(Skin.dp(activity, 10), Skin.dp(activity, 14), Skin.dp(activity, 10), Skin.dp(activity, 6))
             setOnClickListener { DownloadsFolder.open(activity) }
         }
         body.addView(footer)
 
-        val scroll = ScrollView(activity).apply { addView(body) }
-
-        dialog = AlertDialog.Builder(activity)
-            .setTitle("⬇ 다운로드 목록")
-            .setView(scroll)
-            .setNegativeButton("닫기", null)
-            .create()
-        dialog.show()
-
-        // 목록이 길어도 한눈에 보이도록 화면의 80% 높이를 씁니다.
-        try {
-            val metrics = activity.resources.displayMetrics
-            dialog.window?.setLayout(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                (metrics.heightPixels * 0.8f).toInt()
-            )
-        } catch (t: Throwable) {
-        }
-
+        dialog = Dialogs.show(
+            activity = activity,
+            title = "⬇ 다운로드 목록",
+            content = body,
+            buttons = listOf(DlgButton("닫기")),
+            maxHeightFraction = 0.78f
+        )
         reload()
     }
 
-    private fun reload() {
+    fun dismiss() {
+        try {
+            dialog?.dismiss()
+        } catch (t: Throwable) {
+        }
+        dialog = null
+    }
+
+    fun reload() {
         files = try {
             DownloadsStore.list(activity)
         } catch (t: Throwable) {
             emptyList()
         }
+        locked = try {
+            LockedStore.list(activity)
+        } catch (t: Throwable) {
+            emptyList()
+        }
         listBox.removeAllViews()
-        countLabel.text = if (files.isEmpty()) {
+        val total = files.size + locked.size
+        countLabel.text = if (total == 0) {
             "Download 폴더에서 받은 파일을 여기서 바로 열 수 있어요."
         } else {
-            "파일 " + files.size + "개 · 줄을 누르면 열립니다"
+            "파일 " + total + "개 · 누르면 열기, 길게 누르면 잠금·삭제"
         }
 
-        if (files.isEmpty()) {
+        if (total == 0) {
             listBox.addView(TextView(activity).apply {
                 text = "아직 받아 둔 파일이 없어요.\n영상을 내려받으면 이 목록에 나타납니다."
                 textSize = 13f
-                setTextColor(inkSoft)
-                setPadding(dp(20), dp(16), dp(20), dp(18))
+                setTextColor(Skin.muted(activity))
+                setPadding(Skin.dp(activity, 2), Skin.dp(activity, 6), Skin.dp(activity, 2), Skin.dp(activity, 10))
             })
             return
         }
 
+        for (item in locked) {
+            if (listBox.childCount > 0) listBox.addView(divider())
+            listBox.addView(lockedRow(item))
+        }
         for (file in files) {
             if (listBox.childCount > 0) listBox.addView(divider())
-            listBox.addView(row(file))
+            listBox.addView(publicRow(file))
         }
     }
 
-    private fun row(file: DownloadedFile): View {
+    // ------------------------------------------------------------- rows
+
+    private fun publicRow(file: DownloadedFile): View {
+        val row = rowShell(file.name, false, subtitleOf(file))
+        row.setOnClickListener { openPublic(file) }
+        row.setOnLongClickListener {
+            menuForPublic(file)
+            true
+        }
+        return row
+    }
+
+    private fun lockedRow(item: LockedFile): View {
+        val row = rowShell(item.name, true, subtitleOf(item))
+        row.setOnClickListener { openLocked(item) }
+        row.setOnLongClickListener {
+            menuForLocked(item)
+            true
+        }
+        return row
+    }
+
+    private fun rowShell(name: String, isLocked: Boolean, subtitle: String): LinearLayout {
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(20), dp(11), dp(10), dp(11))
+            setPadding(Skin.dp(activity, 2), Skin.dp(activity, 11), Skin.dp(activity, 2), Skin.dp(activity, 11))
+            isClickable = true
         }
-
         val texts = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         }
         texts.addView(TextView(activity).apply {
-            text = file.name
+            text = (if (isLocked) "🔒 " else "") + name
             textSize = 13.5f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setTextColor(ink)
+            setTextColor(Skin.text(activity))
             maxLines = 2
             ellipsize = TextUtils.TruncateAt.MIDDLE
         })
-        val when_ = DownloadsStore.formatDate(file.modified)
         texts.addView(TextView(activity).apply {
-            text = DownloadsStore.formatSize(file.size) + (if (when_.isBlank()) "" else " · " + when_)
+            text = subtitle
             textSize = 11.5f
-            setTextColor(inkSoft)
+            setTextColor(Skin.muted(activity))
         })
-
-        val share = TextView(activity).apply {
-            text = "공유"
-            textSize = 12f
-            setTextColor(accent)
+        val more = TextView(activity).apply {
+            text = "⋯"
+            textSize = 17f
+            setTextColor(Skin.muted(activity))
             gravity = Gravity.CENTER
-            setPadding(dp(10), dp(8), dp(10), dp(8))
-            setOnClickListener {
-                if (!DownloadsStore.share(activity, file)) toast("공유할 앱을 찾지 못했어요")
-            }
+            setPadding(Skin.dp(activity, 10), Skin.dp(activity, 4), Skin.dp(activity, 8), Skin.dp(activity, 4))
         }
-        val remove = TextView(activity).apply {
-            text = "✕"
-            textSize = 15f
-            setTextColor(muted)
-            gravity = Gravity.CENTER
-            setPadding(dp(10), dp(8), dp(6), dp(8))
-            setOnClickListener { confirmDelete(file) }
-        }
-
         row.addView(texts)
-        row.addView(share)
-        row.addView(remove)
-        row.setOnClickListener { openFile(file) }
+        row.addView(more)
         return row
     }
 
-    private fun openFile(file: DownloadedFile) {
-        if (DownloadsStore.open(activity, file)) return
-        AlertDialog.Builder(activity)
-            .setTitle(file.name)
-            .setMessage("이 형식을 열 수 있는 앱을 찾지 못했어요.\n공유로 다른 앱에 보내거나, 시스템 파일 앱에서 열어 보세요.")
-            .setPositiveButton("공유") { _, _ ->
-                if (!DownloadsStore.share(activity, file)) toast("공유할 앱을 찾지 못했어요")
-            }
-            .setNeutralButton("시스템 파일 앱") { _, _ -> DownloadsFolder.open(activity) }
-            .setNegativeButton("닫기", null)
-            .show()
+    private fun subtitleOf(file: DownloadedFile): String {
+        val when_ = DownloadsStore.formatDate(file.modified)
+        return DownloadsStore.formatSize(file.size) + (if (when_.isBlank()) "" else " · " + when_)
     }
 
-    private fun confirmDelete(file: DownloadedFile) {
-        AlertDialog.Builder(activity)
-            .setTitle("파일 삭제")
-            .setMessage(file.name + "\n\n이 파일을 지울까요? 되돌릴 수 없어요.")
-            .setPositiveButton("삭제") { _, _ ->
-                if (DownloadsStore.delete(activity, file)) {
-                    toast("지웠어요")
-                    reload()
-                } else {
-                    AlertDialog.Builder(activity)
-                        .setTitle("지우지 못했어요")
-                        .setMessage("다른 앱이 만든 파일이라 앱 안에서 지울 수 없어요.\n시스템 파일 앱에서 직접 지워 주세요.")
-                        .setPositiveButton("시스템 파일 앱") { _, _ -> DownloadsFolder.open(activity) }
-                        .setNegativeButton("닫기", null)
-                        .show()
+    private fun subtitleOf(item: LockedFile): String {
+        val when_ = DownloadsStore.formatDate(if (item.modified > 0) item.modified else item.addedAt)
+        return DownloadsStore.formatSize(item.size) + (if (when_.isBlank()) "" else " · " + when_) +
+            " · 비밀번호 잠김"
+    }
+
+    // ------------------------------------------------------------- actions
+
+    private fun openPublic(file: DownloadedFile) {
+        if (DownloadsStore.open(activity, file)) return
+        Dialogs.show(
+            activity,
+            file.name,
+            null,
+            listOf(
+                DlgButton("공유") { sharePublic(file) },
+                DlgButton("닫기")
+            ),
+            "이 형식을 열 수 있는 앱을 찾지 못했어요.\n공유로 다른 앱에 보내거나, 시스템 파일 앱에서 열어 보세요."
+        )
+    }
+
+    private fun sharePublic(file: DownloadedFile) {
+        if (!DownloadsStore.share(activity, file)) toast("공유할 앱을 찾지 못했어요")
+    }
+
+    private fun menuForPublic(file: DownloadedFile) {
+        var menu: AlertDialog? = null
+        val items = listOf(
+            "🔒 4자리 비밀번호로 잠금" to { lockFile(file) },
+            "📂 열기" to { openPublic(file) },
+            "📤 공유" to { sharePublic(file) },
+            "🗑️ 삭제" to { confirmDeletePublic(file) }
+        )
+        menu = actionMenu(file.name, items) { menu?.dismiss() }
+    }
+
+    private fun menuForLocked(item: LockedFile) {
+        var menu: AlertDialog? = null
+        val items = listOf(
+            "🔓 잠금 해제" to { unlockFile(item) },
+            "📂 비밀번호 입력하고 열기" to { openLocked(item) },
+            "📤 비밀번호 입력하고 공유" to { shareLocked(item) },
+            "🗑️ 삭제" to { confirmDeleteLocked(item) }
+        )
+        menu = actionMenu(item.name, items) { menu?.dismiss() }
+    }
+
+    /** 줄을 길게 눌렀을 때 뜨는 동작 목록. 알약 버튼 대신 줄 목록으로 보여 줍니다. */
+    private fun actionMenu(
+        title: String,
+        items: List<Pair<String, () -> Unit>>,
+        dismissMenu: () -> Unit
+    ): AlertDialog {
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        for ((index, item) in items.withIndex()) {
+            if (index > 0) box.addView(divider())
+            val row = TextView(activity).apply {
+                text = item.first
+                textSize = 14f
+                setTextColor(Skin.text(activity))
+                setPadding(Skin.dp(activity, 4), Skin.dp(activity, 13), Skin.dp(activity, 4), Skin.dp(activity, 13))
+                isClickable = true
+                setOnClickListener {
+                    dismissMenu()
+                    item.second()
                 }
             }
-            .setNegativeButton("취소", null)
-            .show()
+            box.addView(row)
+        }
+        return Dialogs.show(
+            activity,
+            title,
+            box,
+            listOf(DlgButton("닫기")),
+            maxHeightFraction = 0.6f
+        )
     }
 
+    private fun confirmDeletePublic(file: DownloadedFile) {
+        Dialogs.show(
+            activity,
+            "파일 삭제",
+            null,
+            listOf(
+                DlgButton("삭제", DlgButton.Role.DANGER) {
+                    if (DownloadsStore.delete(activity, file)) {
+                        toast("지웠어요")
+                        reload()
+                    } else {
+                        Dialogs.note(
+                            activity,
+                            "지우지 못했어요",
+                            "다른 앱이 만든 파일이라 앱 안에서 지울 수 없어요.\n시스템 파일 앱에서 직접 지워 주세요."
+                        )
+                    }
+                },
+                DlgButton("취소")
+            ),
+            file.name + "\n\n이 파일을 지울까요? 되돌릴 수 없어요."
+        )
+    }
+
+    private fun confirmDeleteLocked(item: LockedFile) {
+        askPin("🗑️ 삭제", item.name) {
+            if (LockedStore.delete(activity, item)) {
+                toast("지웠어요")
+                reload()
+            } else {
+                toast("지우지 못했어요")
+            }
+        }
+    }
+
+    // ------------------------------------------------------------- lock / unlock
+
+    private fun lockFile(file: DownloadedFile) {
+        if (!LockedStore.hasPin(activity)) {
+            setPinFlow { doLock(file) }
+            return
+        }
+        doLock(file)
+    }
+
+    private fun doLock(file: DownloadedFile) {
+        val outcome = LockedStore.lock(activity, file)
+        if (!outcome.ok) {
+            toast(outcome.note.ifBlank { "잠그지 못했어요" })
+            return
+        }
+        reload()
+        if (outcome.publicRemaining.isEmpty()) {
+            toast("잠갔어요. '내 파일'과 갤러리에서는 사라집니다")
+        } else {
+            toast("앱 안에 잠갔어요. 원본을 지우려면 안드로이드 확인이 필요해요")
+            onNeedsDeleteApproval(outcome.publicRemaining)
+        }
+    }
+
+    private fun unlockFile(item: LockedFile) {
+        askPin("🔓 잠금 해제", item.name) {
+            if (LockedStore.unlock(activity, item)) {
+                toast("잠금을 풀었어요. Download/CleanShield 폴더에 저장했어요")
+                reload()
+            } else {
+                toast("잠금을 풀지 못했어요")
+            }
+        }
+    }
+
+    private fun openLocked(item: LockedFile) {
+        askPin("📂 열기", item.name) {
+            val file = LockedStore.asDownloadedFile(activity, item)
+            if (file == null) {
+                toast("파일을 찾지 못했어요")
+                reload()
+                return@askPin
+            }
+            if (!DownloadsStore.open(activity, file)) {
+                Dialogs.show(
+                    activity,
+                    item.name,
+                    null,
+                    listOf(
+                        DlgButton("공유") { sharePublic(file) },
+                        DlgButton("닫기")
+                    ),
+                    "이 형식을 열 수 있는 앱을 찾지 못했어요.\n공유로 다른 앱에 보내 보세요."
+                )
+            }
+        }
+    }
+
+    private fun shareLocked(item: LockedFile) {
+        askPin("📤 공유", item.name) {
+            val file = LockedStore.asDownloadedFile(activity, item)
+            if (file == null) toast("파일을 찾지 못했어요") else sharePublic(file)
+        }
+    }
+
+    // ------------------------------------------------------------- PIN
+
+    /** 4자리 비밀번호를 물어보고, 맞으면 action 을 부릅니다. */
+    private fun askPin(title: String, subtitle: String, action: () -> Unit) {
+        val input = pinField()
+        val dialog = Dialogs.show(
+            activity,
+            title,
+            input,
+            listOf(
+                DlgButton("확인", DlgButton.Role.PRIMARY) {
+                    val pin = input.text?.toString()?.trim() ?: ""
+                    if (pin.length != 4) {
+                        toast("4자리 숫자를 넣어 주세요")
+                    } else if (LockedStore.checkPin(activity, pin)) {
+                        action()
+                    } else {
+                        toast("비밀번호가 맞지 않아요")
+                    }
+                },
+                DlgButton("취소")
+            ),
+            subtitle + "\n\n4자리 비밀번호를 입력해 주세요."
+        )
+        focusInput(input, dialog)
+    }
+
+    /** 아직 비밀번호가 없을 때: 새로 정하고 한 번 더 확인합니다. */
+    private fun setPinFlow(then: () -> Unit) {
+        val first = pinField()
+        val firstDialog = Dialogs.show(
+            activity,
+            "🔒 비밀번호 정하기",
+            first,
+            listOf(
+                DlgButton("다음", DlgButton.Role.PRIMARY) { confirmPinOnce(first.text?.toString(), then) },
+                DlgButton("취소")
+            ),
+            "잠근 파일을 열 때 쓸 4자리 숫자를 정해 주세요.\n잊어버리면 잠근 파일을 열 수 없어요."
+        )
+        focusInput(first, firstDialog)
+    }
+
+    /** 새로 정한 비밀번호를 한 번 더 받아 저장하고 원래 하려던 일을 이어 갑니다. */
+    private fun confirmPinOnce(value: String?, then: () -> Unit) {
+        val pin = value?.trim() ?: ""
+        if (pin.length != 4) {
+            toast("4자리 숫자를 넣어 주세요")
+            return
+        }
+        val again = pinField()
+        val secondDialog = Dialogs.show(
+            activity,
+            "🔒 한 번 더 입력",
+            again,
+            listOf(
+                DlgButton("저장", DlgButton.Role.PRIMARY) {
+                    val confirm = again.text?.toString()?.trim() ?: ""
+                    if (confirm != pin) {
+                        toast("두 번 입력한 숫자가 달라요")
+                    } else {
+                        LockedStore.setPin(activity, pin)
+                        toast("비밀번호를 정했어요")
+                        then()
+                    }
+                },
+                DlgButton("취소")
+            ),
+            "같은 숫자를 한 번 더 넣어 주세요."
+        )
+        focusInput(again, secondDialog)
+    }
+
+    private fun pinField(): EditText {
+        val input = EditText(activity)
+        input.inputType = InputType.TYPE_CLASS_NUMBER or InputType.TYPE_NUMBER_VARIATION_PASSWORD
+        input.filters = arrayOf(InputFilter.LengthFilter(4))
+        input.textSize = 20f
+        input.gravity = Gravity.CENTER
+        input.setLetterSpacing(0.4f)
+        input.setHint("••••")
+        input.setTextColor(Skin.text(activity))
+        input.setHintTextColor(Skin.muted(activity))
+        input.background = Skin.stroked(Skin.pill(activity), Skin.divider(activity), 14, activity)
+        input.setPadding(
+            Skin.dp(activity, 12), Skin.dp(activity, 12),
+            Skin.dp(activity, 12), Skin.dp(activity, 12)
+        )
+        return input
+    }
+
+    private fun focusInput(input: EditText, dialog: AlertDialog?) {
+        input.requestFocus()
+        try {
+            dialog?.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        } catch (t: Throwable) {
+        }
+    }
+
+    // ------------------------------------------------------------- misc
+
     private fun divider(): View = View(activity).apply {
-        setBackgroundColor(0xFFEDF0F4.toInt())
+        setBackgroundColor(Skin.divider(activity))
         layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
     }
 
     private fun toast(message: String) {
         Toast.makeText(activity, message, Toast.LENGTH_SHORT).show()
-    }
-
-    private fun dp(value: Int): Int {
-        return TypedValue.applyDimension(
-            TypedValue.COMPLEX_UNIT_DIP,
-            value.toFloat(),
-            activity.resources.displayMetrics
-        ).toInt()
     }
 }

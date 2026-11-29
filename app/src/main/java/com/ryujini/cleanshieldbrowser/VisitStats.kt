@@ -4,13 +4,14 @@ import android.content.Context
 import org.json.JSONObject
 
 /**
- * 자주 가는 사이트 기록 (v1.5.0).
+ * 자주 가는 사이트 기록 (v1.6.0).
  *
  * 첫 화면의 "자주 가는 사이트 TOP 5" 를 만들기 위해, 실제 웹페이지가 열릴 때마다 그 사이트의
  * 방문 횟수와 페이지 제목을 SharedPreferences("visit_stats" JSON)에 쌓습니다.
  *
  * - 사이트는 루트 도메인 단위로 셉니다: news.example.co.kr 과 m.example.co.kr 은 example.co.kr 하나.
- * - 첫 화면 고정 3곳(구글·유튜브·네이버)은 넣지 않습니다. 고정 버튼과 겹치지 않게 하기 위해서입니다.
+ * - 첫 화면 즐겨찾기(구글·유튜브·네이버·네이버웹툰·티비몬)와 겹치는 사이트는 넣지 않습니다.
+ *   사용자가 즐겨찾기에 넣은 사이트도 [top] 에서 빼서 같은 사이트가 두 번 보이지 않게 합니다.
  * - about:blank·data:·앱의 첫 화면·오류 페이지는 넣지 않습니다.
  */
 class VisitStats(context: Context) {
@@ -28,6 +29,7 @@ class VisitStats(context: Context) {
         if (host.isBlank() || host == "localhost") return
         val root = AdBlocker.rootDomain(host)
         if (root.isBlank() || FIXED.contains(root)) return
+        if (AdBlocker.isTvmonHost(url)) return
 
         val cleanTitle = (title ?: "").replace(Regex("[\\r\\n\\t]+"), " ")
             .replace(Regex(" {2,}"), " ")
@@ -55,8 +57,15 @@ class VisitStats(context: Context) {
         prefs.edit().putString(KEY, store.toString()).apply()
     }
 
-    /** 방문 횟수 많은 순서로 상위 limit 곳. */
-    fun top(limit: Int): List<Entry> = list(load()).take(limit)
+    /**
+     * 방문 횟수 많은 순서로 상위 limit 곳.
+     * [exclude] 에 든 루트 도메인(즐겨찾기에 넣은 곳)은 빼고 셉니다.
+     */
+    fun top(limit: Int, exclude: Set<String> = emptySet()): List<Entry> {
+        val ready = exclude.map { it.lowercase().removePrefix("www.") }.toHashSet()
+        return list(load()).filter { !ready.contains(it.host) && !ready.contains(AdBlocker.rootDomain(it.host)) }
+            .take(limit)
+    }
 
     /**
      * 페이지 제목이 늦게 도착했을 때, 횟수는 그대로 두고 제목만 채웁니다.
@@ -75,6 +84,16 @@ class VisitStats(context: Context) {
         entry.put("title", cleanTitle)
         store.put(root, entry)
         prefs.edit().putString(KEY, store.toString()).apply()
+    }
+
+    /** 자주 가는 사이트에서 한 곳을 지웁니다. 지웠으면 true. */
+    fun remove(url: String): Boolean {
+        val root = siteKey(url) ?: return false
+        val store = load()
+        if (!store.has(root)) return false
+        store.remove(root)
+        prefs.edit().putString(KEY, store.toString()).apply()
+        return true
     }
 
     private fun siteKey(url: String): String? {
@@ -133,7 +152,9 @@ class VisitStats(context: Context) {
             "naver.com",
             "comic.naver.com",
             "youtube.com",
-            "youtu.be"
+            "youtu.be",
+            "tvmon1.com",
+            "tvmon.com"
         )
     }
 }

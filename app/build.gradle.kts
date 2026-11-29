@@ -11,8 +11,8 @@ android {
         applicationId = "com.ryujini.cleanshieldbrowser"
         minSdk = 29
         targetSdk = 34
-        versionCode = 6
-        versionName = "1.5.0"
+        versionCode = 7
+        versionName = "1.6.0"
 
         // Phones only: drop the x86 emulator copies of the ML Kit native libraries.
         ndk {

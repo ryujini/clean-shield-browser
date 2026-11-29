@@ -535,35 +535,75 @@ object Scripts {
 """.trimIndent()
 
     /**
-     * 🔊 읽어 주기용 본문만 뽑기 (v1.3.0).
+     * 🔊 읽어 주기용 본문만 뽑기 (v1.3.0 → v1.6.0).
      *
-     * article / main / [role=main] 처럼 본문인 영역을 먼저 보고, 그것도 없으면 진행되는
-     * 문단(<p>)을 모읍니다. nav·header·footer·aside·광고 블록은 지우고 돌려줍니다.
-     * 결과는 문자열 하나이고, 본문이 없으면 빈 문자열입니다.
+     * 네이트 판(m.pann.nate.com) 같은 커뮤니티 글은 제목 + 본문만 읽어야 하는데, 예전 규칙은
+     * article/main 만 찾다가 베스트 글·댓글·추천 목록까지 함께 집어 왔습니다. 이제는
+     *  1) 판의 새 화면 구조(`[data-section="TalkArticleBody"]`)와 예전 구조(`#pannContent`,
+     *     `#contentArea`, `.posting`, `.view-content` …)를 먼저 찾고,
+     *  2) 제목을 따로 뽑아 맨 앞에 붙이며,
+     *  3) 댓글·베스트·추천·광고 블록을 지운 뒤 본문만 돌려줍니다.
+     * 본문이 없으면 빈 문자열입니다.
      */
     val TTS_EXTRACT = """
 window.__csTtsExtract = function(){
+  var JUNK = 'script,style,noscript,iframe,nav,header,footer,aside,form,button,input,select,textarea,template,' +
+    '[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[aria-hidden="true"],' +
+    '[data-section^="TalkComment"],[data-section^="TalkCategoryBest"],[data-section^="TalkHallOfFame"],' +
+    '[data-section^="TalkAdSlot"],[data-section^="TalkPopular"],[data-section^="TalkNewBefl"],' +
+    '[data-section^="TalkEmpathyNews"],[data-section^="TalkNewsPlus"],[data-section^="TalkReactionBar"],' +
+    '[data-section^="TalkHeader"],[data-section^="TalkServiceLinks"],' +
+    '.ad,.ads,.advert,.advertisement,[class*="advert"],[id*="advert"],[class*="banner"],[class*="share"],' +
+    '[class*="related"],[class*="comment"],[id*="comment"],[class*="cmt"],[class*="best"],[class*="recommend"],' +
+    '[class*="reply"],[id*="reply"],[class*="recom"],[class*="like-it"],[class*="tag-list"]';
+
+  function clean(t){
+    if(!t) return '';
+    return t.replace(/\u00a0/g, ' ').replace(/[ \t]+/g, ' ')
+      .replace(/\n{3,}/g, '\n\n').replace(/^\s+|\s+$/g, '');
+  }
+
   function textOf(el){
     if(!el) return '';
     try{
       var clone = el.cloneNode(true);
-      var junk = clone.querySelectorAll('script,style,noscript,iframe,nav,header,footer,aside,form,button,input,select,textarea,template,[role="navigation"],[role="banner"],[role="contentinfo"],[role="complementary"],[aria-hidden="true"],.ad,.ads,.advert,.advertisement,[class*="advert"],[id*="advert"],[class*="banner"],[class*="share"],[class*="related"],[class*="comment"]');
+      var junk = clone.querySelectorAll(JUNK);
       for(var i = 0; i < junk.length; i++){
         try{ junk[i].parentNode.removeChild(junk[i]); }catch(e){}
       }
-      var t = clone.innerText || clone.textContent || '';
-      return t.replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+      return clean(clone.innerText || clone.textContent || '');
     }catch(e){ return ''; }
   }
 
-  var sels = ['article','main','[role="main"]','[itemprop="articleBody"]','#articleBody','.article-body','.articleBody','.post-content','.entry-content','.article-content','#content','.content','.post-body'];
+  var TITLES = ['header#talk-article h1', '[data-section="TalkArticleHead"] h1',
+    '.post-title', '.post_title', '.view_title', '.view-title', '#pannTitle',
+    '.article-title', '.article_title', 'h1.tit', '#title', '.title', 'h1'];
+  function titleOf(){
+    for(var i = 0; i < TITLES.length; i++){
+      var list = document.querySelectorAll(TITLES[i]);
+      for(var j = 0; j < list.length && j < 4; j++){
+        var t = clean(list[j].innerText || list[j].textContent || '');
+        if(t && t.length >= 4 && t.length <= 200) return t;
+      }
+    }
+    return '';
+  }
+
+  var BODIES = ['[data-section="TalkArticleBody-blocks"]', '[data-section="TalkArticleBody"]',
+    '#pannContent', '.pann-content', '#contentArea', '#contents .posting', '.posting',
+    '.view-content', '.view_content', '.article_view', '.article-view', '.article-body',
+    '.post-content', '.entry-content', '.article-content', '.post-body',
+    'article', 'main', '[role="main"]', '[itemprop="articleBody"]', '#articleBody', '#content', '.content'];
+
   var best = '';
-  for(var s = 0; s < sels.length; s++){
-    var list = document.querySelectorAll(sels[s]);
-    for(var i = 0; i < list.length && i < 8; i++){
+  for(var s = 0; s < BODIES.length; s++){
+    var list = document.querySelectorAll(BODIES[s]);
+    for(var i = 0; i < list.length && i < 6; i++){
       var t = textOf(list[i]);
       if(t.length > best.length) best = t;
     }
+    // 판처럼 확실한 본문을 찾았으면 그 아래 규칙은 볼 필요가 없습니다.
+    if(best.length >= 120) break;
   }
 
   if(best.length < 400){
@@ -571,12 +611,15 @@ window.__csTtsExtract = function(){
     var parts = [], total = 0;
     for(var p = 0; p < ps.length && p < 900 && total < 12000; p++){
       var pt = textOf(ps[p]);
-      if(pt.length < 40) continue;
+      if(pt.length < 20) continue;
       var up = ps[p].parentElement, depth = 0, skip = false;
       while(up && depth < 8){
         var tag = (up.tagName || '').toUpperCase();
         var role = up.getAttribute ? (up.getAttribute('role') || '') : '';
-        if(tag === 'NAV' || tag === 'FOOTER' || tag === 'ASIDE' || tag === 'HEADER' || role === 'navigation' || role === 'complementary'){
+        var section = up.getAttribute ? (up.getAttribute('data-section') || '') : '';
+        if(tag === 'NAV' || tag === 'FOOTER' || tag === 'ASIDE' || tag === 'HEADER' ||
+           role === 'navigation' || role === 'complementary' ||
+           section.indexOf('TalkComment') === 0 || section.indexOf('TalkCategoryBest') === 0){
           skip = true;
           break;
         }
@@ -591,8 +634,10 @@ window.__csTtsExtract = function(){
     if(joined.length > best.length) best = joined;
   }
 
-  if(!best || best.length < 60) return '';
-  return best.slice(0, 12000);
+  if(!best || best.length < 30) return '';
+  var title = titleOf();
+  if(title && best.indexOf(title) !== 0) best = title + '\n' + best;
+  return best.slice(0, 14000);
 };
 """.trimIndent()
 
@@ -783,4 +828,59 @@ window.__csTtsExtract = function(){
   };
 })();
 """.trimIndent()
+    // ------------------------------------------------------------------ v1.6.0
+
+    /**
+     * 페이지에 스타일 한 장을 걸거나(빈 문자열이면) 걷어 냅니다 (v1.6.0).
+     * 글꼴·tvmon1 광고 숨김처럼 "CSS 만 넣으면 되는" 일에 같이 씁니다.
+     */
+    fun applyStyle(id: String, quotedCss: String): String {
+        return "(function(){try{var css=" + quotedCss + ";var id='" + id + "';" +
+            "var st=document.getElementById(id);" +
+            "if(!css){if(st&&st.parentNode)st.parentNode.removeChild(st);return;}" +
+            "if(!st){st=document.createElement('style');st.id=id;" +
+            "(document.head||document.documentElement).appendChild(st);}" +
+            "if(st.textContent!==css)st.textContent=css;}catch(e){}})();"
+    }
+
+    /**
+     * 고른 글꼴을 웹페이지 본문에 입힙니다 (v1.6.0).
+     *
+     * 사이트 아이콘 글꼴(XEIcon 의 xi-*, FontAwesome 의 fa-*, Material Icons)과 코드 블록은
+     * 빼 둡니다. 이걸 빼지 않으면 아이콘이 네모(□)로 바뀝니다.
+     */
+    fun fontCss(fontUrl: String): String {
+        if (fontUrl.isBlank()) return ""
+        return "@font-face{font-family:'JiniFont';src:url('" + fontUrl + "') format('truetype');" +
+            "font-display:swap}" +
+            "body,body *:not(i):not(em):not(code):not(pre):not(kbd):not(svg):not(svg *):not([class*=\"xi-\"])" +
+            ":not([class*=\"fa-\"]):not([class*=\"fa_\"]):not([class*=\"icon\"]):not([class*=\"glyph\"])" +
+            ":not(.material-icons):not(.material-symbols-outlined):not(.material-symbols-rounded)" +
+            ":not(.material-symbols-sharp){font-family:'JiniFont',-apple-system,'Malgun Gothic',sans-serif !important}"
+    }
+
+    /**
+     * tvmon1.com 광고 배너만 숨깁니다 (v1.6.0).
+     * 영상 재생 영역(video / embed / .bunny-video)은 건드리지 않습니다.
+     */
+    fun tvmonCss(): String {
+        return ".banner_wrap,.banner_wrap2,.row-banner,#single-banner-container," +
+            "#fixed-banner-container-1,#fixed-banner-container-2,#fixed-banner-container-3" +
+            "{display:none !important;height:0 !important;overflow:hidden !important}"
+    }
+
+    /** 취침 타이머가 0이 되었을 때: 화면의 모든 영상·소리를 멈춥니다 (v1.6.0). */
+    val PAUSE_MEDIA = "(function(){try{var n=0,l=document.querySelectorAll('video,audio');" +
+        "for(var i=0;i<l.length;i++){try{if(!l[i].paused){l[i].pause();n++;}}catch(e){}}return n;}" +
+        "catch(e){return 0;}})();"
+
+    /** 전체 화면 영상의 실제 비율(가로x세로). 꽉 찬 화면 배율을 계산할 때 씁니다. */
+    val VIDEO_ASPECT = "(function(){try{var v=document.querySelector('video');" +
+        "if(v&&v.videoWidth>0&&v.videoHeight>0)return v.videoWidth+'x'+v.videoHeight;return '';}" +
+        "catch(e){return '';}})();"
+
+    /** 동영상이 화면을 꽉 채우도록 스스로 크기를 줄였는지 되돌릴 때 쓰는 호출. */
+    val RESET_VIDEO_STYLE = "(function(){try{var l=document.querySelectorAll('video');" +
+        "for(var i=0;i<l.length;i++){var v=l[i];v.style.removeProperty('object-fit');" +
+        "v.style.removeProperty('transform');}return 1;}catch(e){return 0;}})();"
 }

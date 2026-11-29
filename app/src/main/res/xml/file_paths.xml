@@ -2,7 +2,9 @@
 <!--
   앱 안 다운로드 목록(v1.5.0)에서 받아 둔 파일을 열거나 공유할 때 쓰는 경로.
   Download 폴더와 그 아래 CleanShield · JiniBrowser 폴더를 그대로 덮습니다.
+  v1.6.0: 비밀번호로 잠근 파일(앱 전용 filesDir/locked)도 열고 공유할 수 있게 했습니다.
 -->
 <paths>
     <external-path name="downloads" path="Download/" />
+    <files-path name="locked" path="locked/" />
 </paths>

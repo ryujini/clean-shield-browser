@@ -345,6 +345,46 @@ object AdBlocker {
         return pathOf(url.lowercase()).contains("/live-ads/")
     }
 
+    /**
+     * tvmon1.com 系 (티비몬) (v1.6.0).
+     *
+     * 이 사이트는 글 안에 여러 개의 광고 배너를 끼워 넣습니다. 요청 자체를 막으면 화면이
+     * 비어 버리므로, 페이지는 그대로 두고 배너 칸만 CSS 로 숨깁니다(Scripts.tvmonCss).
+     * 영상 재생 영역(video / embed / bunny-video)은 건드리지 않습니다.
+     */
+    fun isTvmonHost(url: String): Boolean {
+        if (url.isEmpty()) return false
+        val host = hostOf(url.lowercase())
+        if (host.isEmpty()) return false
+        return host.contains("tvmon")
+    }
+
+    /**
+     * 검색엔진 페이지 (v1.6.0). 여기서 링크를 눌러 다른 사이트로 가는 것은 정상 동작이라
+     * "이동하시겠습니까?" 확인창을 띄우지 않습니다.
+     */
+    private val SEARCH_ENGINE_HOSTS = arrayListOf(
+        "google.com",
+        "google.co.kr",
+        "google.co.jp",
+        "naver.com",
+        "daum.net",
+        "bing.com",
+        "duckduckgo.com",
+        "yahoo.com",
+        "nate.com",
+        "zum.com"
+    )
+
+    fun isSearchEngineHost(host: String): Boolean {
+        val h = host.lowercase().removePrefix("www.")
+        if (h.isEmpty()) return false
+        for (engine in SEARCH_ENGINE_HOSTS) {
+            if (h == engine || h.endsWith("." + engine)) return true
+        }
+        return false
+    }
+
     /** True for a link-shortener / ad-gateway hop (clk.sh/full?api=...&url=...). */
     fun isAdGateway(rawUrl: String): Boolean {
         if (rawUrl.isEmpty()) return false

@@ -19,10 +19,14 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
 import android.text.TextUtils
+import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.KeyEvent
+import android.view.MotionEvent
+import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -39,7 +43,6 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import android.widget.Button
 import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
@@ -50,26 +53,32 @@ import android.widget.TextView
 import android.widget.Toast
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.WebSettingsCompat
+import androidx.webkit.WebViewAssetLoader
 import androidx.webkit.WebViewFeature
 import org.json.JSONArray
 import org.json.JSONObject
 import org.json.JSONTokener
 import java.io.ByteArrayInputStream
+import java.util.Locale
 import java.util.concurrent.Executor
 import java.util.concurrent.atomic.AtomicInteger
 
 class MainActivity : Activity() {
 
     // ---------------------------------------------------------------- palette
+    //
+    // v1.6.0: 색은 Skin 이 정합니다. 다크모드를 켜면 이 값들이 어두운 색으로 바뀌고,
+    // MainActivity 를 새로 만들면 화면 전체가 그 색으로 다시 그려집니다.
 
-    private val accent = 0xFF4F8EF7.toInt()
-    private val barBg = 0xFF11151C.toInt()
-    private val barBgSoft = 0xFF161C26.toInt()
-    private val pillBg = 0xFF1E2634.toInt()
-    private val barText = 0xFFE7EBF2.toInt()
-    private val muted = 0xFF8B95A1.toInt()
-    private val ink = 0xFF1B2130.toInt()
-    private val inkSoft = 0xFF6C7684.toInt()
+    private val accent get() = Skin.ACCENT
+    private val barBg get() = Skin.bar(this)
+    private val barBgSoft get() = Skin.barSoft(this)
+    private val pillBg get() = Skin.pill(this)
+    private val barText get() = Skin.text(this)
+    private val muted get() = Skin.muted(this)
+    private val ink get() = Skin.text(this)
+    private val inkSoft get() = Skin.muted(this)
 
     // ---------------------------------------------------------------- views
 
@@ -91,6 +100,9 @@ class MainActivity : Activity() {
     private var customView: View? = null
     private var customViewCallback: WebChromeClient.CustomViewCallback? = null
 
+    /** 전체 화면 영상용 껍데기(확대·이동·꽉 찬 화면 단추). */
+    private var fullscreenHolder: FullscreenHolder? = null
+
     // ---------------------------------------------------------------- state
 
     private val handler = Handler(Looper.getMainLooper())
@@ -104,6 +116,7 @@ class MainActivity : Activity() {
     private var ytAdBlockOn = true
     private var backgroundPlayOn = true
     private var httpsFirstOn = true
+
     /** 통신사 SNI 차단을 피해 로컬 프록시로 연결할지 (기본 켜짐). */
     private var sniBypassOn = true
 
@@ -134,6 +147,25 @@ class MainActivity : Activity() {
     /** 첫 화면 "자주 가는 사이트 TOP 5" 재료. */
     private val visitStats by lazy { VisitStats(this) }
 
+    /** 실시간 인기 검색어 (v1.6.0). */
+    private var trending: List<String> = emptyList()
+    private var trendingSource: String = ""
+    private var trendingLoading = false
+
+    /** 열려 있는 다운로드 목록 창. 잠금 확인 뒤 새로 그릴 때 씁니다. */
+    private var downloadsSheet: DownloadsSheet? = null
+
+    /** 잠근 파일의 원본을 지우려고 안드로이드 확인을 기다리는 주소들. */
+    private var pendingLockUris: List<Uri> = emptyList()
+
+
+    /** 글꼴·크기 변경을 화면에 바로 반영하기 위한 WebView 자산 통로. */
+    private val assetLoader: WebViewAssetLoader by lazy {
+        WebViewAssetLoader.Builder()
+            .addPathHandler("/assets/", WebViewAssetLoader.AssetsPathHandler(this))
+            .build()
+    }
+
     // ---------------------------------------------------------------- lifecycle
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -151,14 +183,23 @@ class MainActivity : Activity() {
 
         buildUi()
         configureWebView()
+        applyWebTheme()
         askNotificationPermission()
         ttsReader.init()
         if (sniBypassOn) applySniBypass(true, false)
+        handler.post(sleepTicker)
+        loadTrendingIfNeeded()
 
         if (savedInstanceState != null) {
             webView.restoreState(savedInstanceState)
         } else {
             webView.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
+        }
+
+        // 테마·글꼴·글자 크기를 바꿔 화면을 새로 만든 경우, 설정 창을 다시 열어 줍니다.
+        if (reopenSettingsOnCreate) {
+            reopenSettingsOnCreate = false
+            handler.postDelayed({ showShieldSettings() }, 250)
         }
     }
 
@@ -171,8 +212,9 @@ class MainActivity : Activity() {
         super.onPause()
         // YouTube background play: WebView.onPause() freezes timers and audio. 화면만
         // 내려가도 소리가 이어지도록 WebView 는 계속 활성 상태로 두고, 앱이 얼지 않도록
-        // 전경 서비스를 띄웁니다.
-        if (backgroundPlayOn && isYouTubePage()) {
+        // 전경 서비스를 띄웁니다. 취침 타이머가 도는 동안에도 같은 이유로 살려 둡니다.
+        val keepAlive = (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0
+        if (keepAlive) {
             try {
                 webView.onResume()
             } catch (t: Throwable) {
@@ -187,16 +229,17 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         webView.onResume()
-        stopBackgroundPlayService()
+        if (sleepRemainingMs() <= 0) stopBackgroundPlayService()
     }
 
     override fun onDestroy() {
+        handler.removeCallbacks(sleepTicker)
         try {
             ttsReader.shutdown()
         } catch (t: Throwable) {
         }
         try {
-            stopBackgroundPlayService()
+            if (sleepRemainingMs() <= 0) stopBackgroundPlayService()
         } catch (t: Throwable) {
         }
         try {
@@ -213,7 +256,7 @@ class MainActivity : Activity() {
 
     @Deprecated("Deprecated in Java")
     override fun onBackPressed() {
-        if (customView != null) {
+        if (fullscreenHolder != null) {
             exitFullscreen()
             return
         }
@@ -229,7 +272,7 @@ class MainActivity : Activity() {
     private fun buildUi() {
         root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setBackgroundColor(Color.WHITE)
+            setBackgroundColor(Skin.bg(this@MainActivity))
         }
 
         topBar = LinearLayout(this).apply {
@@ -249,7 +292,7 @@ class MainActivity : Activity() {
             setTextColor(barText)
             setHintTextColor(muted)
             hint = "주소 또는 검색어"
-            inputType = android.text.InputType.TYPE_TEXT_VARIATION_URI
+            inputType = InputType.TYPE_TEXT_VARIATION_URI
             imeOptions = EditorInfo.IME_ACTION_GO
             background = rounded(pillBg, dp(18))
             setPadding(dp(12), dp(6), dp(12), dp(6))
@@ -274,7 +317,7 @@ class MainActivity : Activity() {
             textSize = 11f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = rounded(0xFF2A3346.toInt(), dp(9))
+            background = rounded(if (Skin.dark(this@MainActivity)) 0xFF2A3346.toInt() else 0xFF5A6577.toInt(), dp(9))
             setPadding(dp(6), dp(2), dp(6), dp(2))
             setOnClickListener { showShieldSettings() }
         }
@@ -319,8 +362,8 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
-            setBackgroundColor(Color.WHITE)
-            keepPlayingInBackground = { backgroundPlayOn && isYouTubePage() }
+            setBackgroundColor(if (Skin.dark(this@MainActivity)) 0xFF0F1218.toInt() else Color.WHITE)
+            keepPlayingInBackground = { (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0 }
         }
         contentHolder.addView(webView)
 
@@ -362,6 +405,7 @@ class MainActivity : Activity() {
         updateShieldIcon()
         updateDownloadButton()
         updateTtsButton()
+        Skin.skin(root)
     }
 
     private fun barButton(label: String, sizeSp: Float, widthDp: Int): TextView {
@@ -429,7 +473,7 @@ class MainActivity : Activity() {
         webView.webViewClient = BrowserClient()
         webView.webChromeClient = ChromeClient()
 
-        webView.setDownloadListener { url, _, contentDisposition, mimeType, _ ->
+        webView.setDownloadListener { url, _, _, mimeType, _ ->
             if (url.isNullOrBlank()) return@setDownloadListener
             val kind = VideoRegistry.kindOf(url)
             if (kind != null) {
@@ -445,11 +489,41 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * 테마에 맞춰 WebView 배경과 다크모드를 맞춥니다 (v1.6.0).
+     * 최신 WebView 는 알고리즘 다크모드(색을 알아서 어둡게), 그 전 것은 FORCE_DARK 를 씁니다.
+     */
+    private fun applyWebTheme() {
+        val dark = Skin.dark(this)
+        try {
+            webView.setBackgroundColor(if (dark) 0xFF0F1218.toInt() else Color.WHITE)
+        } catch (t: Throwable) {
+        }
+        try {
+            val settings = webView.settings
+            if (WebViewFeature.isFeatureSupported(WebViewFeature.ALGORITHMIC_DARKENING)) {
+                WebSettingsCompat.setAlgorithmicDarkeningAllowed(settings, dark)
+            } else if (WebViewFeature.isFeatureSupported(WebViewFeature.FORCE_DARK)) {
+                WebSettingsCompat.setForceDark(
+                    settings,
+                    if (dark) WebSettingsCompat.FORCE_DARK_ON else WebSettingsCompat.FORCE_DARK_OFF
+                )
+            }
+        } catch (t: Throwable) {
+        }
+    }
+
     private inner class BrowserClient : WebViewClient() {
 
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             if (request == null) return null
             val url = request.url?.toString() ?: return null
+            // 글꼴 파일은 앱 안 assets 에서 https 주소로 내줍니다(웹페이지 @font-face 용).
+            try {
+                val asset = assetLoader.shouldInterceptRequest(request.url)
+                if (asset != null) return asset
+            } catch (t: Throwable) {
+            }
             // yadongkorea21 계열의 자체 광고: 목록을 빈 배열로 돌려주고 배너 그림을 막습니다.
             if (adBlockOn && AdBlocker.isYadongAdsJson(url)) {
                 countBlocked("ad")
@@ -494,12 +568,11 @@ class MainActivity : Activity() {
             // 광고 문(gate) 스크립트보다 먼저 "광고 봤음" 표시를 심어 둡니다.
             applyYadongGateCookie(pageUrl)
             stopReadingQuietly()
-            VideoRegistry.clear()
-            StreamProbe.reset()
+            clearDetectedMedia()
             translated = false
             translating = false
             updateTranslateButton()
-            updateDownloadButton()
+            applyTextZoom()
             if (!urlBar.hasFocus()) {
                 urlBar.setText(
                     when {
@@ -518,6 +591,19 @@ class MainActivity : Activity() {
             injectScripts()
             rememberVisit(view?.title)
             applyYadongGateCookie(pageUrl)
+        }
+
+        /**
+         * 한 페이지 안에서 주소만 바뀌는 이동(history.pushState / 리다이렉트)에서도
+         * 감지해 둔 영상 목록을 바로 비웁니다 (v1.6.0, 요청 15).
+         */
+        override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
+            super.doUpdateVisitedHistory(view, url, isReload)
+            if (url.isNullOrBlank() || isReload) return
+            if (url == pageUrl) return
+            pageUrl = url
+            clearDetectedMedia()
+            updateSecurityIcon(pageUrl)
         }
 
         override fun onReceivedError(view: WebView?, request: WebResourceRequest?, error: WebResourceError?) {
@@ -573,8 +659,21 @@ class MainActivity : Activity() {
             }
             customView = view
             customViewCallback = callback
-            contentHolder.addView(
+
+            // 영상 위에 손가락 두 개로 확대(최대 5배)·한 손가락 이동, 그리고 구석의
+            // "꽉찬화면" 단추를 얹습니다 (v1.6.0, 요청 2).
+            val holder = FullscreenHolder(this@MainActivity)
+            holder.addView(
                 view,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            holder.addView(zoomPill(holder))
+            fullscreenHolder = holder
+            contentHolder.addView(
+                holder,
                 FrameLayout.LayoutParams(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -608,11 +707,17 @@ class MainActivity : Activity() {
     }
 
     private fun exitFullscreen() {
-        val view = customView ?: return
+        val holder = fullscreenHolder ?: return
+        val view = customView
         try {
-            contentHolder.removeView(view)
+            holder.removeAllViews()
         } catch (t: Throwable) {
         }
+        try {
+            contentHolder.removeView(holder)
+        } catch (t: Throwable) {
+        }
+        fullscreenHolder = null
         customView = null
         try {
             customViewCallback?.onCustomViewHidden()
@@ -623,6 +728,202 @@ class MainActivity : Activity() {
         bottomBar.visibility = View.VISIBLE
         window.clearFlags(WindowManager.LayoutParams.FLAG_FULLSCREEN)
         exitImmersive()
+        // 확대를 걸어 둔 채 나가면 다음에 또 확대된 채로 보이므로 되돌립니다.
+        try {
+            if (view != null) {
+                view.scaleX = 1f
+                view.scaleY = 1f
+                view.translationX = 0f
+                view.translationY = 0f
+            }
+        } catch (t: Throwable) {
+        }
+    }
+
+    // ---------------------------------------------------------------- fullscreen zoom
+
+    /**
+     * 전체 화면 영상 확대 (v1.6.0, 요청 2).
+     *
+     * 손가락 두 개로 1배에서 5배까지 확대하고, 확대된 동안에는 한 손가락으로 끌어 옮깁니다.
+     * 사이트 플레이어가 핀치를 가로채는 경우가 있어 구석에 단추도 두었습니다.
+     * 단추는 1배 → 꽉 찬 화면 → 5배 순서로 돕니다.
+     */
+    private inner class FullscreenHolder(context: Context) : FrameLayout(context) {
+
+        var zoom = 1f
+            private set
+
+        private var transX = 0f
+        private var transY = 0f
+        private var lastX = 0f
+        private var lastY = 0f
+        private var moving = false
+        private var step = 0
+        private var videoView: View? = null
+        private var pill: TextView? = null
+        private var pendingFill = false
+
+        private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
+            override fun onScale(detector: ScaleGestureDetector): Boolean {
+                setZoom(zoom * detector.scaleFactor)
+                return true
+            }
+        })
+
+        fun bindVideo(view: View, pillView: TextView) {
+            videoView = view
+            pill = pillView
+            updateLabel()
+        }
+
+        override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
+            super.onLayout(changed, l, t, r, b)
+            if (pendingFill) {
+                pendingFill = false
+                applyFillZoom()
+            }
+            applyTransform()
+        }
+
+        fun cycle() {
+            if (zoom > 1.05f) {
+                // 확대된 상태에서 누르면 원래 크기로 돌아갑니다.
+                step = 0
+                setZoom(1f)
+                return
+            }
+            when (step) {
+                0 -> {
+                    step = 1
+                    if (width < dp(20) || height < dp(20)) {
+                        pendingFill = true
+                    } else {
+                        applyFillZoom()
+                    }
+                }
+                else -> {
+                    step = 2
+                    setZoom(5f)
+                }
+            }
+        }
+
+        private fun applyFillZoom() {
+            var ratio = 16f / 9f
+            webView.evaluateJavascript(Scripts.VIDEO_ASPECT) { raw ->
+                val text = decodeJsString(raw)
+                val parts = text.split("x")
+                if (parts.size == 2) {
+                    val w = parts[0].toFloatOrNull() ?: 0f
+                    val h = parts[1].toFloatOrNull() ?: 0f
+                    if (w > 0f && h > 0f) ratio = w / h
+                }
+                val screenW = width.toFloat().coerceAtLeast(1f)
+                val screenH = height.toFloat().coerceAtLeast(1f)
+                val shownHeight = minOf(screenH, screenW / ratio)
+                val shownWidth = shownHeight * ratio
+                val fill = maxOf(screenW / shownWidth.coerceAtLeast(1f), screenH / shownHeight.coerceAtLeast(1f))
+                setZoom(fill.coerceIn(1f, 5f))
+            }
+        }
+
+        fun setZoom(value: Float) {
+            zoom = value.coerceIn(1f, 5f)
+            if (zoom <= 1.02f) {
+                zoom = 1f
+                transX = 0f
+                transY = 0f
+                step = 0
+            }
+            applyTransform()
+        }
+
+        private fun applyTransform() {
+            val target = videoView ?: return
+            target.scaleX = zoom
+            target.scaleY = zoom
+            val maxX = ((zoom - 1f) * width) / 2f
+            val maxY = ((zoom - 1f) * height) / 2f
+            transX = transX.coerceIn(-maxX, maxX)
+            transY = transY.coerceIn(-maxY, maxY)
+            target.translationX = transX
+            target.translationY = transY
+            updateLabel()
+        }
+
+        private fun updateLabel() {
+            val text = when {
+                zoom <= 1.02f -> "⛶ 꽉찬화면"
+                zoom >= 4.9f -> "1x 되돌리기"
+                else -> "×" + String.format(Locale.KOREA, "%.1f", zoom)
+            }
+            pill?.text = text
+        }
+
+        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            scaleDetector.onTouchEvent(ev)
+            when (ev.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    lastX = ev.x
+                    lastY = ev.y
+                    moving = false
+                }
+                MotionEvent.ACTION_MOVE -> {
+                    if (!scaleDetector.isInProgress && zoom > 1f) {
+                        val dx = ev.x - lastX
+                        val dy = ev.y - lastY
+                        if (!moving && (Math.abs(dx) > dp(6) || Math.abs(dy) > dp(6))) moving = true
+                        if (moving) {
+                            lastX = ev.x
+                            lastY = ev.y
+                            transX += dx
+                            transY += dy
+                            applyTransform()
+                            return true
+                        }
+                    }
+                    lastX = ev.x
+                    lastY = ev.y
+                }
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    if (moving) {
+                        moving = false
+                        return true
+                    }
+                }
+            }
+            return try {
+                super.dispatchTouchEvent(ev)
+            } catch (t: Throwable) {
+                false
+            }
+        }
+    }
+
+    private fun zoomPill(holder: FullscreenHolder): TextView {
+        val pill = TextView(this).apply {
+            text = "⛶ 꽉찬화면"
+            textSize = 11f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = Skin.rounded(0x66000000, 15, this@MainActivity)
+            setPadding(dp(11), dp(6), dp(11), dp(6))
+            alpha = 0.9f
+            isClickable = true
+            setOnClickListener { holder.cycle() }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.END
+            ).apply {
+                rightMargin = dp(14)
+                bottomMargin = dp(20)
+            }
+        }
+        val content = customView
+        if (content != null) holder.bindVideo(content, pill)
+        return pill
     }
 
     private fun blockedResponse(): WebResourceResponse {
@@ -673,6 +974,36 @@ class MainActivity : Activity() {
             if (isYouTubePage()) webView.evaluateJavascript(Scripts.youtube(backgroundPlayOn), null)
         } catch (t: Throwable) {
         }
+        applyPageFont()
+        applySiteCss()
+    }
+
+    /** 고른 글꼴을 이 페이지에도 입힙니다 (v1.6.0, 요청 13). */
+    private fun applyPageFont() {
+        val asset = Skin.fontAsset(this)
+        val css = if (asset == null) "" else Scripts.fontCss(ASSET_ORIGIN + asset)
+        try {
+            webView.evaluateJavascript(Scripts.applyStyle("__cs_font_style", JSONObject.quote(css)), null)
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 사이트별 광고 배너 숨김 (v1.6.0, 요청 8). */
+    private fun applySiteCss() {
+        val css = if (AdBlocker.isTvmonHost(pageUrl)) Scripts.tvmonCss() else ""
+        try {
+            webView.evaluateJavascript(Scripts.applyStyle("__cs_tvmon_css", JSONObject.quote(css)), null)
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 글자 크기는 웹페이지 본문에만 적용합니다(첫 화면은 자기 CSS 로 이미 조절됨). */
+    private fun applyTextZoom() {
+        try {
+            val home = pageUrl.startsWith(START_ORIGIN) || pageUrl.startsWith("data:") || pageUrl.isBlank()
+            webView.settings.textZoom = if (home) 100 else Skin.scalePercent(this)
+        } catch (t: Throwable) {
+        }
     }
 
     private fun isYouTubePage(): Boolean {
@@ -703,11 +1034,7 @@ class MainActivity : Activity() {
                 "⚠ 보안 연결이 아니에요(HTTP). 이 페이지에서 입력한 내용은 암호화되지 않습니다.\n\n" + compactUrl(url).take(160)
             else -> "지금은 지니브라우저 첫 화면이에요."
         }
-        AlertDialog.Builder(this)
-            .setTitle("연결 상태")
-            .setMessage(body)
-            .setPositiveButton("확인", null)
-            .show()
+        Dialogs.note(this, "연결 상태", body)
     }
 
     /**
@@ -780,7 +1107,7 @@ class MainActivity : Activity() {
     }
 
     /**
-     * ⬇ 시트·첫 화면·🛡 설정에서 여는 앱 안 다운로드 목록 (v1.5.0).
+     * ⬇ 시트·첫 화면·🛡 설정에서 여는 앱 안 다운로드 목록 (v1.5.0 → v1.6.0).
      * Android 12 이하에서는 Download 폴더를 읽는 권한이 필요할 수 있어, 없으면 먼저 묻습니다.
      */
     private fun showDownloadsList() {
@@ -795,10 +1122,32 @@ class MainActivity : Activity() {
             return
         }
         try {
-            DownloadsSheet(this).show()
+            val sheet = DownloadsSheet(this) { uris -> requestPublicDelete(uris) }
+            downloadsSheet = sheet
+            sheet.show()
         } catch (t: Throwable) {
             toast("다운로드 목록을 열지 못했어요")
         }
+    }
+
+    /**
+     * 잠근 파일의 공개 사본을 지우려면 안드로이드 확인이 필요할 때가 있습니다.
+     * Android 11+ 는 시스템 확인 창을 띄우고, 그 전에는 파일 삭제를 한 번 더 시도합니다.
+     */
+    private fun requestPublicDelete(uris: List<Uri>) {
+        if (uris.isEmpty()) return
+        if (Build.VERSION.SDK_INT >= 30) {
+            try {
+                pendingLockUris = uris
+                val pending = MediaStore.createDeleteRequest(contentResolver, uris)
+                startIntentSenderForResult(pending.intentSender, REQ_LOCK_DELETE, null, 0, 0, 0)
+                return
+            } catch (t: Throwable) {
+            }
+        }
+        val gone = LockedStore.retryDelete(this, uris)
+        toast(if (gone) "원본을 지웠어요. '내 파일'에서도 사라집니다" else "원본을 지우지 못했어요")
+        downloadsSheet?.reload()
     }
 
     override fun onRequestPermissionsResult(
@@ -816,6 +1165,23 @@ class MainActivity : Activity() {
         }
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != REQ_LOCK_DELETE) return
+        val uris = pendingLockUris
+        pendingLockUris = emptyList()
+        val gone = LockedStore.retryDelete(this, uris)
+        toast(
+            when {
+                gone -> "원본을 지웠어요. '내 파일'에서도 사라집니다"
+                resultCode == RESULT_OK -> "잠갔어요. 원본은 안드로이드 확인 뒤에도 남아 있어요"
+                else -> "원본 지우기를 취소했어요. 파일은 앱 안에만 잠겨 있어요"
+            }
+        )
+        downloadsSheet?.reload()
+    }
+
     // ---------------------------------------------------------------- navigation guard
 
     /**
@@ -826,7 +1192,8 @@ class MainActivity : Activity() {
      *    decoded out of the wrapper and offered instead.
      * 3. With "외부 이동 차단" on, any cross-site move - tapped or not - asks first and shows
      *    the host, so the user can see whether it is a real file host or an ad site. Real file
-     *    hosts and sites the user chose to always allow go straight through.
+     *    hosts, sites the user chose to always allow, and links followed from a search engine
+     *    result page go straight through.
      */
     private fun handleNavigation(request: WebResourceRequest): Boolean {
         val uri = request.url ?: return false
@@ -866,6 +1233,8 @@ class MainActivity : Activity() {
         val targetHost = uri.host ?: ""
         if (currentHost.isBlank() || targetHost.isBlank()) return false
         if (AdBlocker.rootDomain(currentHost) == AdBlocker.rootDomain(targetHost)) return false
+        // 검색 결과에서 링크를 눌러 다른 사이트로 가는 것은 정상 동작이라 묻지 않습니다 (v1.6.0).
+        if (AdBlocker.isSearchEngineHost(currentHost)) return false
         if (allowedOnce.remove(target)) return false
         if (AdBlocker.isCleanFileHost(targetHost)) return false
         if (isHostAllowed(targetHost)) return false
@@ -900,20 +1269,24 @@ class MainActivity : Activity() {
             adSuspect -> "⚠ 광고 사이트로 보입니다"
             else -> "다른 사이트"
         }
-        AlertDialog.Builder(this)
-            .setTitle("외부 사이트로 이동")
-            .setMessage(host + "\n\n" + kind + "\n\n이 사이트로 이동할까요?")
-            .setPositiveButton("이동") { _, _ ->
-                allowedOnce.add(target)
-                webView.loadUrl(target)
-            }
-            .setNeutralButton("항상 허용") { _, _ ->
-                allowHost(host)
-                allowedOnce.add(target)
-                webView.loadUrl(target)
-            }
-            .setNegativeButton("취소", null)
-            .show()
+        Dialogs.show(
+            this,
+            "외부 사이트로 이동",
+            null,
+            listOf(
+                DlgButton("이동", DlgButton.Role.PRIMARY) {
+                    allowedOnce.add(target)
+                    webView.loadUrl(target)
+                },
+                DlgButton("항상 허용") {
+                    allowHost(host)
+                    allowedOnce.add(target)
+                    webView.loadUrl(target)
+                },
+                DlgButton("취소")
+            ),
+            host + "\n\n" + kind + "\n\n이 사이트로 이동할까요?"
+        )
     }
 
     private fun showGatewayBlocked(target: String, real: String?) {
@@ -924,18 +1297,20 @@ class MainActivity : Activity() {
             return
         }
         val realHost = AdBlocker.hostOfUrl(real)
-        AlertDialog.Builder(this)
-            .setTitle("광고를 건너뜁니다")
-            .setMessage(
-                "" + gateway + " 광고 페이지 대신 실제 주소로 바로 갈 수 있어요.\n\n" +
-                    realHost + "\n" + real.take(140)
-            )
-            .setPositiveButton("실제 주소로 이동") { _, _ ->
-                allowedOnce.add(real)
-                webView.loadUrl(real)
-            }
-            .setNegativeButton("취소", null)
-            .show()
+        Dialogs.show(
+            this,
+            "광고를 건너뜁니다",
+            null,
+            listOf(
+                DlgButton("실제 주소로 이동", DlgButton.Role.PRIMARY) {
+                    allowedOnce.add(real)
+                    webView.loadUrl(real)
+                },
+                DlgButton("취소")
+            ),
+            gateway + " 광고 페이지 대신 실제 주소로 바로 갈 수 있어요.\n\n" +
+                realHost + "\n" + real.take(140)
+        )
     }
 
     // ---------------------------------------------------------------- address bar
@@ -965,8 +1340,7 @@ class MainActivity : Activity() {
 
     /** 🏠: back to the browser's own start page (the one shown when the app opens). */
     private fun goHome() {
-        VideoRegistry.clear()
-        updateDownloadButton()
+        clearDetectedMedia()
         translated = false
         translating = false
         updateTranslateButton()
@@ -976,16 +1350,192 @@ class MainActivity : Activity() {
         urlBar.clearFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(urlBar.windowToken, 0)
+        applyTextZoom()
         webView.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
     }
 
-    /** 첫 화면 HTML. 홈으로 올 때마다 자주 가는 사이트 순위를 새로 그립니다. */
-    private fun homeHtml(): String {
-        return try {
-            HomePage.html(visitStats.top(5))
+    private fun isHomePage(): Boolean {
+        val url = pageUrl.ifBlank { webView.url ?: "" }
+        return url.isBlank() || url.startsWith(START_ORIGIN) || url.startsWith("data:text/html")
+    }
+
+    /** 홈을 보고 있을 때만 첫 화면을 새로 그립니다(즐겨찾기·순위가 바뀌었을 때). */
+    private fun refreshHomeIfShown() {
+        if (!isHomePage()) return
+        try {
+            webView.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
         } catch (t: Throwable) {
-            HomePage.html(emptyList())
         }
+    }
+
+    /** 첫 화면 HTML. 홈으로 올 때마다 자주 가는 사이트 순위와 인기 검색어를 새로 그립니다. */
+    private fun homeHtml(): String {
+        val params = HomePage.Params(
+            dark = Skin.dark(this),
+            fontStack = Skin.webFontStack(this),
+            fontFace = homeFontFace(),
+            fontScale = Skin.scalePercent(this),
+            favorites = favorites(),
+            top = try {
+                visitStats.top(5, pinnedRoots())
+            } catch (t: Throwable) {
+                emptyList()
+            },
+            trending = trending,
+            trendingSource = trendingSource
+        )
+        return try {
+            HomePage.html(params)
+        } catch (t: Throwable) {
+            HomePage.html(params.copy(favorites = emptyList(), top = emptyList(), trending = emptyList(), fontFace = ""))
+        }
+    }
+
+    /** 홈 HTML 에 넣을 글꼴 정의. 기본 글꼴이면 빈 문자열입니다. */
+    private fun homeFontFace(): String {
+        val asset = Skin.fontAsset(this) ?: return ""
+        return "@font-face{font-family:'JiniFont';src:url('" + ASSET_ORIGIN + asset +
+            "') format('truetype');font-display:swap}"
+    }
+
+    // ---------------------------------------------------------------- favorites
+
+    private fun loadPins(): MutableList<HomePage.Fav> {
+        val out = ArrayList<HomePage.Fav>()
+        val array = try {
+            JSONArray(prefs.getString("pins", "[]") ?: "[]")
+        } catch (t: Throwable) {
+            JSONArray()
+        }
+        for (i in 0 until array.length()) {
+            val entry = array.optJSONObject(i) ?: continue
+            val url = entry.optString("url")
+            if (url.isBlank()) continue
+            val label = entry.optString("label").ifBlank { AdBlocker.hostOfUrl(url) }
+            out.add(HomePage.Fav(label, url, true))
+        }
+        return out
+    }
+
+    private fun savePins(items: List<HomePage.Fav>) {
+        val array = JSONArray()
+        for (item in items) {
+            if (!item.pinned) continue
+            array.put(JSONObject().apply {
+                put("label", item.label)
+                put("url", item.url)
+            })
+        }
+        prefs.edit().putString("pins", array.toString()).apply()
+    }
+
+    private fun hiddenDefaults(): MutableSet<String> {
+        return HashSet(prefs.getStringSet("hidden_favs", emptySet()) ?: emptySet())
+    }
+
+    /** 첫 화면 즐겨찾기 = 기본 5곳(숨기지 않은 것) + 사용자가 추가한 곳. */
+    private fun favorites(): List<HomePage.Fav> {
+        val out = ArrayList<HomePage.Fav>()
+        val hidden = hiddenDefaults()
+        for (fav in DEFAULT_FAVS) {
+            if (!hidden.contains(fav.url)) out.add(fav)
+        }
+        out.addAll(loadPins())
+        return out
+    }
+
+    /** TOP 5 에서 뺄 사이트(이미 즐겨찾기에 있는 곳) 의 루트 도메인. */
+    private fun pinnedRoots(): Set<String> {
+        val roots = HashSet<String>()
+        for (fav in favorites()) {
+            val host = AdBlocker.hostOfUrl(fav.url)
+            val root = AdBlocker.rootDomain(host)
+            if (root.isNotBlank()) roots.add(root)
+        }
+        return roots
+    }
+
+    private fun showHomeLongPress(kind: String, url: String, title: String) {
+        if (isFinishing || isDestroyed) return
+        if (url.isBlank()) return
+        val host = AdBlocker.hostOfUrl(url)
+        val label = title.ifBlank { host }
+        if (kind == "fav") {
+            val isPin = loadPins().any { it.url == url }
+            Dialogs.show(
+                this,
+                label,
+                null,
+                listOf(
+                    DlgButton("☆ 즐겨찾기에서 빼기", DlgButton.Role.DANGER) {
+                        if (isPin) {
+                            savePins(loadPins().filter { it.url != url })
+                        } else {
+                            val hidden = hiddenDefaults()
+                            hidden.add(url)
+                            prefs.edit().putStringSet("hidden_favs", hidden).apply()
+                        }
+                        toast("즐겨찾기에서 뺐어요")
+                        refreshHomeIfShown()
+                    },
+                    DlgButton("열기", DlgButton.Role.PRIMARY) { webView.loadUrl(url) },
+                    DlgButton("닫기")
+                ),
+                host + "\n\n즐겨찾기에서 뺄까요?"
+            )
+            return
+        }
+        Dialogs.show(
+            this,
+            label,
+            null,
+            listOf(
+                DlgButton("⭐ 즐겨찾기 추가", DlgButton.Role.PRIMARY) {
+                    addPin(label, url)
+                },
+                DlgButton("🗑️ 목록에서 삭제", DlgButton.Role.DANGER) {
+                    removeVisit(url)
+                },
+                DlgButton("닫기")
+            ),
+            host + "\n\n이 사이트를 어떻게 할까요?"
+        )
+    }
+
+    private fun addPin(label: String, url: String) {
+        val pins = loadPins()
+        if (pins.any { it.url == url }) {
+            toast("이미 즐겨찾기에 있어요")
+            return
+        }
+        val host = AdBlocker.hostOfUrl(url)
+        val root = AdBlocker.rootDomain(host)
+        if (root.isNotBlank()) {
+            // 기본 바로가기와 같은 사이트라면 기본 쪽을 숨겨 중복을 막습니다.
+            val hidden = hiddenDefaults()
+            var changed = false
+            for (fav in DEFAULT_FAVS) {
+                if (AdBlocker.rootDomain(AdBlocker.hostOfUrl(fav.url)) == root) {
+                    hidden.add(fav.url)
+                    changed = true
+                }
+            }
+            if (changed) prefs.edit().putStringSet("hidden_favs", hidden).apply()
+        }
+        pins.add(HomePage.Fav(label.take(12), url, true))
+        savePins(pins)
+        toast("즐겨찾기에 추가했어요")
+        refreshHomeIfShown()
+    }
+
+    private fun removeVisit(url: String) {
+        val removed = try {
+            visitStats.remove(url)
+        } catch (t: Throwable) {
+            false
+        }
+        toast(if (removed) "자주 가는 사이트에서 지웠어요" else "목록에 없는 사이트예요")
+        refreshHomeIfShown()
     }
 
     // ---------------------------------------------------------------- visit stats
@@ -1012,6 +1562,35 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------------------------------------------------------- trending
+
+    /** 실시간 인기 검색어를 받아 옵니다. 이미 받아 둔 게 있으면 그대로 씁니다. */
+    private fun loadTrendingIfNeeded() {
+        val cached = Trending.cached()
+        if (cached != null && cached.items.isNotEmpty()) {
+            trending = cached.items
+            trendingSource = cached.source
+            return
+        }
+        if (trendingLoading) return
+        trendingLoading = true
+        Thread {
+            val feed = try {
+                Trending.fetch()
+            } catch (t: Throwable) {
+                null
+            }
+            handler.post {
+                trendingLoading = false
+                if (feed != null && feed.items.isNotEmpty()) {
+                    trending = feed.items
+                    trendingSource = feed.source
+                    refreshHomeIfShown()
+                }
+            }
+        }.start()
+    }
+
     // ---------------------------------------------------------------- blocking counters
 
     private var badgePending = false
@@ -1036,10 +1615,12 @@ class MainActivity : Activity() {
         shieldBtn.setTextColor(if (adBlockOn) accent else muted)
     }
 
+    // ---------------------------------------------------------------- settings
+
     private fun showShieldSettings() {
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(8), dp(18), dp(4))
+            setPadding(dp(2), 0, dp(2), dp(2))
         }
 
         /**
@@ -1098,7 +1679,7 @@ class MainActivity : Activity() {
                 if (isYouTubePage()) webView.onResume()
                 toast("화면을 꺼도 유튜브 소리가 계속 나요")
             } else {
-                stopBackgroundPlayService()
+                if (sleepRemainingMs() <= 0) stopBackgroundPlayService()
                 toast("백그라운드 재생을 껐어요")
             }
         }
@@ -1113,6 +1694,44 @@ class MainActivity : Activity() {
             handler.postDelayed({ reloadIfWebPage() }, 500)
         }
 
+        // --- v1.6.0: 테마 · 취침 타이머 · 글꼴 · 글자 크기 --------------------------
+
+        val themeSwitch = Switch(this).apply {
+            text = "🌙 다크모드"
+            textSize = 15f
+            isChecked = Skin.dark(this@MainActivity)
+            setTextColor(ink)
+            setPadding(0, dp(13), 0, dp(13))
+            minHeight = dp(54)
+            gravity = Gravity.CENTER_VERTICAL
+        }
+        themeSwitch.setOnCheckedChangeListener { _, on ->
+            Skin.setDark(this, on)
+            reopenSettingsOnCreate = true
+            recreate()
+        }
+        box.addView(themeSwitch)
+        box.addView(TextView(this).apply {
+            text = "켜면 상단바·주소창·첫 화면·모든 팝업이 어두운 색으로 바뀌고, 웹페이지도 어둡게 보여 줍니다."
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setPadding(dp(2), 0, dp(2), dp(10))
+        })
+
+        val sleepRow = settingRow("⏱ 취침 타이머", sleepRowLabel()) {
+            showSleepPicker()
+        }
+        box.addView(sleepRow)
+        box.addView(TextView(this).apply {
+            text = "정한 시간이 지나면 영상·소리를 멈추고 백그라운드 재생도 끝냅니다."
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setPadding(dp(2), 0, dp(2), dp(10))
+        })
+
+        box.addView(settingRow("🔤 글꼴", Skin.fontLabel(this)) { showFontPicker() })
+        box.addView(settingRow("🔠 글자 크기", Skin.scaleLabel(this)) { showScalePicker() })
+
         val stats = TextView(this).apply {
             text = "이번 실행에서 막은 광고·팝업·이동: " + blockedTotal.get() + "건"
             textSize = 12.5f
@@ -1121,12 +1740,14 @@ class MainActivity : Activity() {
         }
         val note = TextView(this).apply {
             text = "외부 이동 차단을 켜면 다른 사이트로 이동할 때마다 어느 주소로 가는지 먼저 보여 줍니다. " +
-                "1fichier·mediafire·mega 같은 파일 저장 사이트는 바로 열리고, 광고 경유 링크(clk.sh 등)는 건너뜁니다.\n\n" +
+                "1fichier·mediafire·mega 같은 파일 저장 사이트는 바로 열리고, 광고 경유 링크(clk.sh 등)는 건너뜁니다. " +
+                "구글·네이버 같은 검색 결과에서 링크를 누르는 것은 묻지 않고 그대로 이동합니다.\n\n" +
                 "유튜브 광고 차단은 영상 재생은 건드리지 않고 광고 요청과 광고 화면만 막습니다. " +
                 "백그라운드 재생을 켜면 다른 앱으로 넘어가거나 화면을 꺼도 영상 소리가 이어집니다.\n\n" +
-                "HTTPS 보안연결은 http 주소를 https로 바꿔 열고, 안 되는 사이트는 자동으로 원래대로 엽니다. " +
+                "다운로드 목록의 파일을 길게 누르면 4자리 비밀번호로 잠글 수 있어요. 잠근 파일은 " +
+                "공개 Download 폴더에서 빼서 '내 파일'·갤러리에는 보이지 않습니다.\n\n" +
                 "HTTPS 우회연결은 통신사가 사이트 이름(SNI)을 보고 막는 연결을 기기 안에서 한 번 갈라 보내 " +
-                "뚫는 기능입니다. 유튜브나 은행처럼 정상적으로 열리는 사이트에서 문제가 생기면 이 스위치를 꺼 주세요."
+                "뚫는 기능입니다. 유튜브나 은행처럼 정상적으로 열리는 사이트에서 문제가 생기면 꺼 주세요."
             textSize = 12f
             setTextColor(inkSoft)
             setPadding(0, dp(10), 0, 0)
@@ -1172,14 +1793,217 @@ class MainActivity : Activity() {
         box.addView(allowedInfo)
         box.addView(version)
 
-        val scroll = ScrollView(this).apply { addView(box) }
+        sleepLabel = sleepRow.tag as? TextView
+        Dialogs.show(
+            this,
+            "🛡 지니브라우저 설정",
+            box,
+            listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
+            maxHeightFraction = 0.72f
+        )
+    }
 
-        // 저장/닫기 두 버튼을 두지 않습니다. 스위치는 누르는 순간 저장되므로 닫기만 있으면 됩니다.
-        AlertDialog.Builder(this)
-            .setTitle("🛡 지니브라우저 설정")
-            .setView(scroll)
-            .setPositiveButton("닫기", null)
-            .show()
+    /** 설정에서 "이름 · 값" 한 줄. 누르면 고를 수 있는 창이 뜹니다. */
+    private fun settingRow(title: String, value: String, onClick: () -> Unit): LinearLayout {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            setPadding(0, dp(13), 0, dp(13))
+            setOnClickListener { onClick() }
+        }
+        row.addView(TextView(this).apply {
+            text = title
+            textSize = 15f
+            setTextColor(ink)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        val valueView = TextView(this).apply {
+            text = value
+            textSize = 13f
+            setTextColor(accent)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(8), 0, 0, 0)
+        }
+        row.addView(valueView)
+        row.tag = valueView
+        return row
+    }
+
+    // ---------------------------------------------------------------- sleep timer
+
+    private var sleepLabel: TextView? = null
+
+    private fun sleepUntil(): Long = prefs.getLong("sleep_until", 0L)
+
+    private fun sleepRemainingMs(): Long = maxOf(0L, sleepUntil() - System.currentTimeMillis())
+
+    private fun sleepRowLabel(): String {
+        val left = sleepRemainingMs()
+        return if (left <= 0) "끄기" else "남은 시간 " + clock(left)
+    }
+
+    private fun clock(millis: Long): String {
+        val total = (millis.coerceAtLeast(0L) + 999) / 1000
+        val minutes = total / 60
+        val seconds = total % 60
+        return String.format(Locale.KOREA, "%02d:%02d", minutes, seconds)
+    }
+
+    private val sleepTicker = object : Runnable {
+        override fun run() {
+            try {
+                if (sleepUntil() > 0) {
+                    val left = sleepRemainingMs()
+                    sleepLabel?.let { label ->
+                        try {
+                            label.text = if (left <= 0) "끄기" else "남은 시간 " + clock(left)
+                        } catch (t: Throwable) {
+                        }
+                    }
+                    if (left <= 0) expireSleep()
+                }
+            } catch (t: Throwable) {
+            } finally {
+                handler.postDelayed(this, 1000)
+            }
+        }
+    }
+
+    private fun showSleepPicker() {
+        val options = listOf(0 to "끄기", 5 to "5분", 10 to "10분", 30 to "30분", 60 to "1시간")
+        // 지금 걸려 있는 타이머와 같은 항목에 체크 표시를 하기 위해 남은 분을 반올림해 둡니다.
+        val currentMinutes = if (sleepUntil() <= 0) 0 else Math.round(sleepRemainingMs() / 60_000.0).toInt()
+        var picker: AlertDialog? = null
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for ((minutes, label) in options) {
+            val selected = if (minutes == 0) currentMinutes <= 0 else currentMinutes == minutes
+            box.addView(TextView(this).apply {
+                text = (if (selected) "✓ " else "   ") + label
+                textSize = 15f
+                setTextColor(if (selected) accent else ink)
+                setTypeface(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                setPadding(dp(4), dp(13), dp(4), dp(13))
+                isClickable = true
+                setOnClickListener {
+                    try {
+                        picker?.dismiss()
+                    } catch (t: Throwable) {
+                    }
+                    setSleepTimer(minutes)
+                }
+            })
+        }
+        picker = Dialogs.show(
+            this,
+            "⏱ 취침 타이머",
+            box,
+            listOf(DlgButton("닫기")),
+            "시간이 지나면 영상과 소리를 멈춥니다.",
+            maxHeightFraction = 0.5f
+        )
+    }
+
+    private fun setSleepTimer(minutes: Int) {
+        if (minutes <= 0) {
+            prefs.edit().remove("sleep_until").apply()
+            sleepLabel?.text = "끄기"
+            if (sleepRemainingMs() <= 0 && !isYouTubePage()) stopBackgroundPlayService()
+            toast("취침 타이머를 껐어요")
+            return
+        }
+        val until = System.currentTimeMillis() + minutes * 60_000L
+        prefs.edit().putLong("sleep_until", until).apply()
+        sleepLabel?.text = sleepRowLabel()
+        // 남은 시간이 알림에도 보이도록 전경 서비스를 띄웁니다(백그라운드 재생과 같은 서비스).
+        try {
+            MediaPlayService.start(this)
+        } catch (t: Throwable) {
+        }
+        toast(minutes.toString() + "분 뒤 영상과 소리를 멈춰요")
+    }
+
+    private fun expireSleep() {
+        prefs.edit().remove("sleep_until").apply()
+        try {
+            webView.evaluateJavascript(Scripts.PAUSE_MEDIA, null)
+        } catch (t: Throwable) {
+        }
+        stopBackgroundPlayService()
+        sleepLabel?.text = "끄기"
+        toast("취침 타이머가 끝나 재생을 멈췄어요")
+    }
+
+    // ---------------------------------------------------------------- font · scale
+
+    private fun showFontPicker() {
+        var picker: AlertDialog? = null
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for (item in Skin.FONTS) {
+            val key = item.first
+            val label = item.second
+            val selected = Skin.fontKey(this) == key
+            box.addView(TextView(this).apply {
+                text = (if (selected) "✓ " else "   ") + label
+                textSize = 15f
+                setTextColor(if (selected) accent else ink)
+                setTypeface(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                setPadding(dp(4), dp(13), dp(4), dp(13))
+                isClickable = true
+                setOnClickListener {
+                    try {
+                        picker?.dismiss()
+                    } catch (t: Throwable) {
+                    }
+                    Skin.setFontKey(this@MainActivity, key)
+                    reopenSettingsOnCreate = true
+                    recreate()
+                }
+            })
+        }
+        picker = Dialogs.show(
+            this,
+            "🔤 글꼴",
+            box,
+            listOf(DlgButton("닫기")),
+            "앱 화면과 웹페이지 글씨에 함께 적용됩니다. 아이콘 글꼴은 그대로 둡니다.",
+            maxHeightFraction = 0.5f
+        )
+    }
+
+    private fun showScalePicker() {
+        var picker: AlertDialog? = null
+        val box = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        for (item in Skin.SCALES) {
+            val percent = item.first
+            val label = item.second
+            val selected = Skin.scalePercent(this) == percent
+            box.addView(TextView(this).apply {
+                text = (if (selected) "✓ " else "   ") + label
+                textSize = 15f
+                setTextColor(if (selected) accent else ink)
+                setTypeface(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                setPadding(dp(4), dp(13), dp(4), dp(13))
+                isClickable = true
+                setOnClickListener {
+                    try {
+                        picker?.dismiss()
+                    } catch (t: Throwable) {
+                    }
+                    Skin.setScalePercent(this@MainActivity, percent)
+                    reopenSettingsOnCreate = true
+                    recreate()
+                }
+            })
+        }
+        picker = Dialogs.show(
+            this,
+            "🔠 글자 크기",
+            box,
+            listOf(DlgButton("닫기")),
+            "앱 화면과 웹페이지 글씨 크기를 함께 바꿉니다.",
+            maxHeightFraction = 0.5f
+        )
     }
 
     /**
@@ -1241,7 +2065,7 @@ class MainActivity : Activity() {
 
     /** 화면이 꺼져도 재생이 이어지도록 전경 서비스를 띄웁니다. */
     private fun startBackgroundPlayService() {
-        if (!backgroundPlayOn || !isYouTubePage()) return
+        if (sleepRemainingMs() <= 0 && (!backgroundPlayOn || !isYouTubePage())) return
         try {
             MediaPlayService.start(this)
         } catch (t: Throwable) {
@@ -1256,6 +2080,13 @@ class MainActivity : Activity() {
     }
 
     // ---------------------------------------------------------------- video detection / download
+
+    /** 새 페이지로 넘어갈 때 감지해 둔 영상 목록과 ⬇ 배지를 즉시 되돌립니다 (요청 15). */
+    private fun clearDetectedMedia() {
+        VideoRegistry.clear()
+        StreamProbe.reset()
+        updateDownloadButton()
+    }
 
     private fun updateDownloadButton() {
         val count = VideoRegistry.size()
@@ -1278,111 +2109,107 @@ class MainActivity : Activity() {
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
 
         // One tap from the sheet to the folder the downloads actually land in.
-        val folderRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-            setPadding(dp(18), dp(14), dp(18), dp(8))
-        }
         val folderBtn = TextView(this).apply {
             text = "📁 다운로드 목록 열기"
             textSize = 13.5f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            background = rounded(accent, dp(10))
+            background = rounded(accent, dp(12))
             setPadding(dp(10), dp(11), dp(10), dp(11))
             layoutParams = LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
-            )
+            ).apply { bottomMargin = dp(10) }
             setOnClickListener { showDownloadsList() }
         }
-        folderRow.addView(folderBtn)
-        body.addView(folderRow)
+        body.addView(folderBtn)
 
         if (items.isEmpty()) {
             body.addView(TextView(this).apply {
                 text = "영상을 찾지 못했어요. 영상을 한 번 재생한 뒤 ⬇ 를 다시 눌러 주세요."
                 textSize = 13f
                 setTextColor(inkSoft)
-                setPadding(dp(20), dp(10), dp(20), dp(4))
+                setPadding(dp(4), dp(4), dp(4), dp(4))
             })
             if (unsupported != null) {
                 body.addView(TextView(this).apply {
                     text = "· " + unsupported.label + ": " + unsupported.reason
                     textSize = 11.5f
                     setTextColor(inkSoft)
-                    setPadding(dp(20), dp(4), dp(20), dp(14))
+                    setPadding(dp(4), dp(6), dp(4), dp(2))
                 })
             }
-            val builder = AlertDialog.Builder(this)
-                .setTitle("⬇ 다운로드")
-                .setView(ScrollView(this).apply { addView(body) })
-                .setNegativeButton("닫기", null)
+            val buttons = ArrayList<DlgButton>()
             if (unsupported != null && unsupported.url.isNotBlank()) {
-                builder.setNeutralButton("영상 페이지 열기") { _, _ -> webView.loadUrl(unsupported.url) }
+                buttons.add(DlgButton("영상 페이지 열기") { webView.loadUrl(unsupported.url) })
             }
-            builder.create().show()
+            buttons.add(DlgButton("닫기", DlgButton.Role.PRIMARY))
+            Dialogs.show(this, "⬇ 다운로드", body, buttons, maxHeightFraction = 0.5f)
             return
         }
 
-        val header = TextView(this).apply {
+        body.addView(TextView(this).apply {
             text = "이 페이지에서 재생할 수 있는 영상 " + items.size + "개"
             textSize = 12.5f
             setTextColor(inkSoft)
-            setPadding(dp(20), dp(10), dp(20), dp(6))
-        }
-        body.addView(header)
+            setPadding(dp(4), dp(2), dp(4), dp(8))
+        })
 
         if (unsupported != null) {
             body.addView(TextView(this).apply {
                 text = "· " + unsupported.label + "은(는) 저장할 수 없어 목록에 넣지 않았어요."
                 textSize = 11.5f
                 setTextColor(inkSoft)
-                setPadding(dp(20), 0, dp(20), dp(8))
+                setPadding(dp(4), 0, dp(4), dp(8))
             })
         }
 
-        lateinit var dialog: AlertDialog
+        var dialog: AlertDialog? = null
 
         for ((index, item) in items.withIndex()) {
             if (index > 0) {
                 body.addView(View(this).apply {
-                    setBackgroundColor(0xFFEDF0F4.toInt())
+                    setBackgroundColor(Skin.divider(this@MainActivity))
                     layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
                 })
             }
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(20), dp(12), dp(14), dp(12))
+                setPadding(dp(4), dp(12), dp(4), dp(12))
             }
             val texts = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
-            val title = TextView(this).apply {
+            texts.addView(TextView(this).apply {
                 text = kindLabel(item.kind) + " · " + shortHost(item.url)
                 textSize = 14f
                 setTypeface(Typeface.DEFAULT, Typeface.BOLD)
                 setTextColor(ink)
-            }
-            val sub = TextView(this).apply {
+            })
+            texts.addView(TextView(this).apply {
                 text = if (item.note.isBlank()) item.url else item.note + " · " + item.url
                 textSize = 11.5f
                 setTextColor(inkSoft)
                 maxLines = 2
                 ellipsize = TextUtils.TruncateAt.MIDDLE
-            }
-            texts.addView(title)
-            texts.addView(sub)
-
-            val action = Button(this).apply {
+            })
+            val action = TextView(this).apply {
                 text = if (item.kind == VideoRegistry.Kind.HLS) "HLS 저장" else "저장"
                 textSize = 12f
-                isAllCaps = false
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(Color.WHITE)
+                gravity = Gravity.CENTER
+                background = rounded(accent, dp(12))
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                isClickable = true
                 setOnClickListener {
-                    dialog.dismiss()
+                    try {
+                        dialog?.dismiss()
+                    } catch (t: Throwable) {
+                    }
                     downloadItem(item)
                 }
             }
@@ -1391,14 +2218,13 @@ class MainActivity : Activity() {
             body.addView(row)
         }
 
-        val scroll = ScrollView(this).apply { addView(body) }
-
-        dialog = AlertDialog.Builder(this)
-            .setTitle("영상 다운로드")
-            .setView(scroll)
-            .setNegativeButton("닫기", null)
-            .create()
-        dialog.show()
+        dialog = Dialogs.show(
+            this,
+            "영상 다운로드",
+            body,
+            listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
+            maxHeightFraction = 0.7f
+        )
     }
 
     private fun kindLabel(kind: VideoRegistry.Kind): String {
@@ -1518,9 +2344,9 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 🔊 버튼 (v1.3.0): 본문만 뽑아 4~6문장으로 요약한 뒤 한국어 여성 음성으로 읽습니다.
-     * 영어·일본어 본문은 ML Kit 으로 한국어로 바꿔서 읽습니다. 읽는 중에 다시 누르면
-     * 곧 멈춥니다.
+     * 🔊 버튼 (v1.3.0 → v1.6.0): 본문만 뽑아 읽습니다.
+     * 짧은 글(판·커뮤니티 글)은 요약하지 않고 그대로, 긴 기사만 4~6문장으로 요약합니다.
+     * 영어·일본어 본문은 ML Kit 으로 한국어로 바꿔서 읽고, 읽는 중에 다시 누르면 멈춥니다.
      */
     private fun onTtsTap() {
         val wasSpeaking = ttsReader.speaking
@@ -1552,7 +2378,7 @@ class MainActivity : Activity() {
                 return@evaluateJavascript
             }
             if (isMostlyKorean(body)) {
-                speakSummary(body, token)
+                speakBody(body, token)
             } else {
                 toast("본문을 한국어로 번역하는 중…")
                 PageTranslator.translateBlock(body) { translated, error ->
@@ -1563,29 +2389,33 @@ class MainActivity : Activity() {
                         toast(error ?: "번역에 실패했어요.")
                         return@translateBlock
                     }
-                    speakSummary(translated, token)
+                    speakBody(translated, token)
                 }
             }
         }
     }
 
-    private fun speakSummary(body: String, token: Int) {
+    private fun speakBody(body: String, token: Int) {
         if (token != ttsToken) return
-        val summary = Reader.summarize(body, 5)
-        if (summary.isBlank()) {
+        val short = Reader.isShort(body)
+        val text = Reader.forReading(body)
+        if (text.isBlank()) {
             ttsBusy = false
             updateTtsButton()
-            toast("요약할 문장을 찾지 못했어요.")
+            toast("읽을 문장을 찾지 못했어요.")
             return
         }
         ttsBusy = false
-        val started = ttsReader.speak(summary)
+        val started = ttsReader.speak(text)
         updateTtsButton()
         if (!started) {
             toast(ttsReader.lastError ?: "읽어 주기 엔진을 준비하는 중이에요. 잠시 뒤 다시 눌러 주세요.")
             return
         }
-        toast("본문 " + Reader.sentenceCount(summary) + "문장으로 요약해 읽어 드려요")
+        toast(
+            if (short) "본문을 그대로 읽어 드려요"
+            else "본문 " + Reader.sentenceCount(text) + "문장으로 요약해 읽어 드려요"
+        )
     }
 
     private fun decodeJsString(raw: String?): String {
@@ -1801,16 +2631,19 @@ class MainActivity : Activity() {
     private fun showBookmarks() {
         val bookmarks = loadBookmarks()
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        lateinit var dialog: AlertDialog
+        var dialog: AlertDialog? = null
 
         val addRow = TextView(this).apply {
             text = "＋  현재 페이지를 즐겨찾기에 추가"
             textSize = 14f
             setTextColor(accent)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(20), dp(16), dp(20), dp(16))
+            setPadding(dp(4), dp(10), dp(4), dp(14))
             setOnClickListener {
-                dialog.dismiss()
+                try {
+                    dialog?.dismiss()
+                } catch (t: Throwable) {
+                }
                 addCurrentBookmark()
             }
         }
@@ -1821,7 +2654,7 @@ class MainActivity : Activity() {
                 text = "저장한 즐겨찾기가 아직 없어요."
                 textSize = 13f
                 setTextColor(inkSoft)
-                setPadding(dp(20), dp(6), dp(20), dp(18))
+                setPadding(dp(4), dp(2), dp(4), dp(10))
             })
         }
 
@@ -1830,13 +2663,13 @@ class MainActivity : Activity() {
             val title = entry.optString("title")
             val url = entry.optString("url")
             body.addView(View(this).apply {
-                setBackgroundColor(0xFFEDF0F4.toInt())
+                setBackgroundColor(Skin.divider(this@MainActivity))
                 layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
             })
             val row = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(20), dp(12), dp(14), dp(12))
+                setPadding(dp(4), dp(11), dp(2), dp(11))
             }
             val texts = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
@@ -1860,37 +2693,45 @@ class MainActivity : Activity() {
                 text = "✕"
                 textSize = 15f
                 setTextColor(muted)
-                setPadding(dp(12), dp(4), dp(4), dp(4))
+                setPadding(dp(12), dp(4), dp(6), dp(4))
+                isClickable = true
                 setOnClickListener {
                     val next = JSONArray()
                     for (j in 0 until bookmarks.length()) {
                         if (j != i) bookmarks.optJSONObject(j)?.let { next.put(it) }
                     }
                     saveBookmarks(next)
-                    dialog.dismiss()
+                    try {
+                        dialog?.dismiss()
+                    } catch (t: Throwable) {
+                    }
                     toast("즐겨찾기에서 지웠어요")
                 }
             }
             row.addView(texts)
             row.addView(remove)
             row.setOnClickListener {
-                dialog.dismiss()
+                try {
+                    dialog?.dismiss()
+                } catch (t: Throwable) {
+                }
                 webView.loadUrl(url)
             }
             body.addView(row)
         }
 
-        dialog = AlertDialog.Builder(this)
-            .setTitle("★ 즐겨찾기")
-            .setView(ScrollView(this).apply { addView(body) })
-            .setNegativeButton("닫기", null)
-            .create()
-        dialog.show()
+        dialog = Dialogs.show(
+            this,
+            "★ 즐겨찾기",
+            body,
+            listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
+            maxHeightFraction = 0.7f
+        )
     }
 
     private fun addCurrentBookmark() {
         val url = webView.url ?: return
-        if (url.startsWith("data:") || url.startsWith("https://start.clean.shield")) {
+        if (url.startsWith("data:") || url.startsWith(START_ORIGIN)) {
             toast("지금 페이지는 저장할 수 없어요.")
             return
         }
@@ -1949,6 +2790,13 @@ class MainActivity : Activity() {
             countBlocked("overlay")
         }
 
+        /** 첫 화면에서 사이트를 길게 눌렀을 때 (v1.6.0). */
+        @JavascriptInterface
+        fun homeLongPress(kind: String, url: String, title: String) {
+            if (kind.length > 16 || url.length > 2000 || title.length > 200) return
+            handler.post { showHomeLongPress(kind, url, title) }
+        }
+
         /** The page's video plays from a blob: address (MSE); nothing to download by URL. */
         @JavascriptInterface
         fun onMse() {
@@ -2002,7 +2850,25 @@ class MainActivity : Activity() {
     companion object {
         private const val START_ORIGIN = "https://start.clean.shield/"
 
+        /** 앱 안 assets 글꼴을 웹페이지에 내주는 주소 (WebViewAssetLoader). */
+        private const val ASSET_ORIGIN = "https://appassets.androidplatform.net/assets/"
+
         /** 저장소를 읽는 권한 요청 번호 (Android 12 이하). */
         private const val REQ_STORAGE = 1010
+
+        /** 잠근 파일의 공개 사본을 지우는 시스템 확인 요청 번호. */
+        private const val REQ_LOCK_DELETE = 1020
+
+        /** 테마·글꼴·크기를 바꿔 화면을 다시 만들 때 설정 창을 이어서 열지. */
+        private var reopenSettingsOnCreate = false
+
+        /** 첫 화면 기본 즐겨찾기 (v1.6.0: 티비몬 추가). */
+        private val DEFAULT_FAVS = listOf(
+            HomePage.Fav("구글", "https://www.google.com", false),
+            HomePage.Fav("유튜브", "https://m.youtube.com", false),
+            HomePage.Fav("네이버", "https://m.naver.com", false),
+            HomePage.Fav("네이버웹툰", "https://m.comic.naver.com", false),
+            HomePage.Fav("티비몬", "https://tvmon1.com", false)
+        )
     }
 }

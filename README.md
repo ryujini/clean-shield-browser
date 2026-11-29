@@ -2,6 +2,25 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v1.6.0 새 기능 (16가지)
+
+- **🔊 읽어 주기: 판 글은 요약하지 않고 그대로** — 네이트 판(`m.pann.nate.com`)의 새 화면 구조(`[data-section="TalkArticleBody"]`)와 예전 구조(`#pannContent`, `#contentArea`, `.posting`, `.view-content` …)를 먼저 찾고, 제목(`header#talk-article h1`)을 따로 뽑아 맨 앞에 붙인 뒤 댓글·베스트·추천·광고 블록을 지웁니다. 1,000자 이하(또는 20줄 이하 짧은 줄글)는 **문장을 잘라 내지 않고 본문 전체를** 읽고, 긴 기사만 예전처럼 4~6문장으로 요약합니다 (`Scripts.TTS_EXTRACT`, `Reader.forReading`).
+- **⛶ 전체 화면 영상 확대·이동** — 전체 화면에서 손가락 두 개로 **1배~5배** 확대, 확대 중에는 한 손가락으로 끌어 옮깁니다. 구석의 작은 단추는 `⛶ 꽉찬화면` → `5배` → `1배` 순서로 돌며, 영상의 실제 비율(`videoWidth/videoHeight`)을 읽어 화면을 꽉 채우는 배율을 계산합니다 (`MainActivity.FullscreenHolder`).
+- **🔒 다운로드 목록 4자리 비밀번호 잠금** — 목록의 파일을 **길게 누르면** `🔒 4자리 비밀번호로 잠금`·열기·공유·삭제 메뉴가 뜹니다. 처음 잠글 때 4자리 숫자를 두 번 받아 SHA-256(난수 + 비밀번호)으로만 저장하고, 잠근 파일은 앱 전용 `filesDir/locked` 로 옮긴 뒤 공개 `Download/` 사본과 MediaStore 항목을 지웁니다. 그래서 삼성 '내 파일'·갤러리에는 나타나지 않고 지니브라우저 목록에만 `🔒` 로 남습니다. 열기·공유·삭제·잠금 해제는 비밀번호를 넣어야 하고, 잠금을 풀면 `Download/CleanShield` 로 다시 내보내 다른 앱에서도 보입니다 (`LockedStore.kt`, `DownloadsSheet.kt`). DownloadManager 가 만든 파일처럼 소유자가 달라 바로 못 지우는 원본은 Android 11+ 의 삭제 확인 창을 띄웁니다.
+- **🏠 홈: 자주 가는 사이트에 방문 횟수** — TOP 5 카드 오른쪽에 `12회` 처럼 방문 횟수를 보여 줍니다.
+- **⭐ 홈: 사이트 길게 누르기** — 자주 가는 사이트를 길게 누르면 `⭐ 즐겨찾기에 추가` / `🗑️ 목록에서 삭제`, 즐겨찾기를 길게 누르면 `☆ 즐겨찾기에서 빼기` 가 뜹니다. 즐겨찾기에 넣은 사이트는 TOP 5 에서 빠져 같은 사이트가 두 번 보이지 않습니다 (`HomePage` 길게 누르기 + `MainActivity.showHomeLongPress`, `VisitStats.top(limit, exclude)`).
+- **🐰 홈 상단 새 토끼 아이콘** — 런처 아이콘과 같은 민트 원 위 웃는 토끼를 홈 머리에 넣었습니다.
+- **🌙 다크모드** — 🛡 설정의 `🌙 다크모드` 를 켜면 상단바·주소창·하단바·홈·모든 팝업·다운로드 목록이 어두운 색으로 바뀌고, WebView 도 `setAlgorithmicDarkeningAllowed`(또는 `FORCE_DARK`)로 어두워집니다. 색은 `Skin.kt` 한 곳에서 정합니다.
+- **🚫 `tvmon1.com` 광고 배너 제거** — `.banner_wrap`, `.banner_wrap2`, `.row-banner`, `#single-banner-container`, `#fixed-banner-container-1~3` 를 CSS 로 숨깁니다. 영상 재생(`video`/`embed`/`bunny-video`)은 건드리지 않습니다 (`AdBlocker.isTvmonHost`, `Scripts.tvmonCss`).
+- **📌 홈 기본 즐겨찾기에 티비몬** — 구글·유튜브·네이버·네이버웹툰·**티비몬(`tvmon1.com`)** 다섯 곳.
+- **🔗 검색엔진에서는 이동 확인창 없이** — 구글·네이버·다음·빙·DuckDuckGo·야후 등 검색 결과에서 링크를 누르면 "이동하시겠습니까?" 를 띄우지 않고 바로 이동합니다 (`AdBlocker.isSearchEngineHost`).
+- **⏱ 취침 타이머** — 🛡 설정에서 `끄기 / 5분 / 10분 / 30분 / 1시간` 을 고르면 설정 창에 `남은 시간 MM:SS` 가 실시간으로 보이고, 전경 서비스 알림에도 5초마다 갱신됩니다. 시간이 다 되면 화면의 모든 `video·audio` 를 멈추고 서비스를 끝냅니다 (`MainActivity.sleepTicker`, `MediaPlayService`).
+- **✨ AI** — 홈 오른쪽 위 `✨ AI` 를 누르면 무료 웹 AI 채팅 `https://duck.ai` 가 열립니다.
+- **🔤 글꼴 · 🔠 글자 크기** — 나눔고딕·나눔고딕코딩·나눔명조·둥근고딕(나눔스퀘어라운드, 모두 한글 11,172자 전체, 합계 약 5MB) 네 가지를 앱에 넣고, 글자 크기는 85/100/115/130% 중에서 고릅니다. 앱 화면 전체(상단바·주소창·팝업·설정·목록)에 서체와 크기가 적용되고, 웹페이지에는 `textZoom` 과 `@font-face`(앱 assets 을 `WebViewAssetLoader` 로 `https://appassets.androidplatform.net/assets/…` 에서 제공)로 적용합니다. 아이콘 글꼴(`xi-*`, `fa-*`, `material-icons`, `svg`)은 빼 두어 아이콘이 네모로 바뀌지 않습니다 (`Skin`, `Scripts.fontCss`).
+- **🎨 팝업 디자인 통일** — 설정·영상 목록·다운로드 목록·길게 누르기 메뉴·비밀번호 입력·이동 확인창을 모두 24dp 둥근 카드 + 알약 버튼 + 다크/라이트 색으로 다시 그렸습니다 (`Dialogs`).
+- **🔄 페이지를 옮기면 영상 목록 즉시 초기화** — `onPageStarted`, `doUpdateVisitedHistory`(주소가 바뀔 때), 🏠 홈으로 갈 때 감지 목록을 비우고 ⬇ 배지를 원래대로 돌립니다.
+- **🔥 실시간 인기 검색어 1~10위** — `https://api.signal.bz/news/realtime` 의 `top10[]` 을 받아 홈에 1~10위로 보여 주고, 누르면 네이버에서 검색합니다. 실패하면 `https://trends.google.com/trending/rss?geo=KR` 로 자동 대체합니다 (`Trending.kt`).
+
 ## v1.5.0 새 기능
 
 - **🚫 `yadongkorea21.com` 내부 광고 제거** — 이 사이트는 같은 출처의 `/live/ads.json` 을 받아 배너·팝업을 그리고 배너 그림을 `/live-ads/` 에서 가져옵니다. 광고 차단이 켜져 있으면 `shouldInterceptRequest` 가 그 요청에 `{"ok":true,"banners":[]}` 를 `application/json` 으로 돌려주고(페이지 스크립트가 JSON 을 읽다 멈추지 않도록 빈 파일이 아니라 정상 JSON), `/live-ads/` 그림은 빈 응답으로 막습니다. `/yd-vad-gate.js` 가 영상 앞에 광고를 끼워 넣지 않도록 이 사이트에서만 쿠키 `yd-vad12-seen=1` 을 심고, 영상 재생(`api.ydydapi1.com` / `/embed/frame`)은 건드리지 않습니다 (`AdBlocker.isYadongAdsJson`, `isYadongAdAsset`, `MainActivity.emptyAdsResponse`).
