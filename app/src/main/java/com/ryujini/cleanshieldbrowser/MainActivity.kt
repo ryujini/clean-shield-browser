@@ -798,8 +798,9 @@ class MainActivity : Activity() {
         updateShieldIcon()
         updateDownloadButton()
         updateTtsButton()
-        updateTabButton()
         Skin.skin(root)
+        // 글자 크기 배율을 Skin 이 먼저 적용한 뒤에 탭 단추 글자를 맞춥니다(v1.9.0).
+        updateTabButton()
     }
 
     private fun barButton(label: String, sizeSp: Float, widthDp: Int): TextView {
@@ -926,8 +927,8 @@ class MainActivity : Activity() {
         val color = if (tabs.size > 1) accent else muted
         tabBtn.setTextColor(color)
         tabBtn.background = tabBox(color)
-        // 두 자리 숫자도 22dp 상자 안에 들어가게 조금 줄입니다.
-        tabBtn.textSize = if (tabs.size > 9) 9.5f else 11f
+        // 두 자리 숫자도 22dp 상자 안에 들어가게 조금 줄입니다 (사용자의 글자 크기 배율 반영).
+        tabBtn.textSize = (if (tabs.size > 9) 9.5f else 11f) * Skin.scale(this)
     }
 
     /** v1.9.0: 탭 개수 단추의 둥근 네모 테두리 (1.6dp 선, 모서리 5dp). */
