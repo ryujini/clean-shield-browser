@@ -134,6 +134,9 @@ class MainActivity : Activity() {
     private var fullscreenSkipUsed = false
     private var fullscreenSkipShownAt = 0L
 
+    /** v2.1.5: 이 영상에서 `오프닝 건너뛰기` 를 한 번이라도 보여 줬는지(세션당 1회). */
+    private var fullscreenSkipSeen = false
+
     /** 전체 화면 영상이 지금 재생 중인지·화면 비율(1초마다 페이지에 물어 갱신). */
     @Volatile
     private var fullscreenVideoPlaying = false
@@ -2130,20 +2133,29 @@ class MainActivity : Activity() {
 
     private fun startFullscreenWatch() {
         fullscreenSkipUsed = false
+        fullscreenSkipSeen = false
         fullscreenSkipShownAt = 0L
         fullscreenVideoPlaying = false
         fullscreenVideoAspect = 16f / 9f
         handler.removeCallbacks(fullscreenWatch)
-        // v2.1.4: 드라마 사이트처럼 영상이 iframe 안에 있어 재생 여부를 읽지 못하는 경우가
-        // 있어, 전체 화면에 들어오면 상태와 상관없이 먼저 단추를 띄웁니다(15초 뒤 자동으로 사라짐).
-        showFullscreenSkipForOpening()
+        // v2.1.5 (요청 1): 전체 화면에 들어왔다고 무조건 단추를 띄우지 않습니다.
+        // cross-origin iframe 플레이어(tvmon 등)에서는 바깥에서 <video> 시간을 읽지도,
+        // 옮기지도 못해 누르면 "영상을 못 찾았어요"만 떴습니다. 이제 1.2초 뒤부터 페이지에
+        // 물어본 상태가 유효할 때(= <video> 를 실제로 찾았고 3분 이내)만 띄웁니다.
         handler.postDelayed(fullscreenWatch, 1200)
     }
 
-    /** 전체 화면에 들어온 순간 `오프닝 건너뛰기` 를 띄우고 15초 뒤 숨깁니다 (v2.1.4). */
+    /**
+     * `오프닝 건너뛰기` 를 띄우고 15초 뒤 숨깁니다 (v2.1.4 → v2.1.5).
+     *
+     * v2.1.5: 한 영상 세션에 **최초 1회만** 뜹니다. 띄우는 순간 fullscreenSkipUsed 를 세워
+     * 두므로, 15초가 지나 스르르 사라지거나 눌러서 사라진 뒤에는 일시정지·재개를 해도,
+     * 이어보기로 위치가 3분을 넘어도 다시 나오지 않습니다.
+     */
     private fun showFullscreenSkipForOpening() {
         val button = fullscreenSkip ?: return
-        if (fullscreenSkipUsed || inPip) return
+        if (fullscreenSkipUsed || fullscreenSkipSeen || inPip) return
+        fullscreenSkipSeen = true
         fullscreenSkipShownAt = System.currentTimeMillis()
         try {
             button.animate().cancel()
@@ -2178,19 +2190,25 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 재생 초반(0~3분)에 `오프닝 건너뛰기` 를 띄웁니다 (v2.1.3, 요청 6).
-     * 한 번 쓰면 다시 뜨지 않고, 누르지 않아도 15초 뒤 스르르 사라집니다.
+     * 재생 초반(0~3분)에 `오프닝 건너뛰기` 를 띄웁니다 (v2.1.3 → v2.1.5).
+     *
+     * v2.1.5 (요청 1 + 추가 피드백):
+     *  - 이 함수는 **페이지에서 <video> 상태를 실제로 읽었을 때만** 불립니다. cross-origin
+     *    iframe 처럼 읽을 수 없으면 상태가 빈 문자열이라 여기까지 오지 않고, 단추도 뜨지 않습니다.
+     *  - 재생 위치가 0~180초일 때만 띄웁니다(3분을 넘긴 이어보기에서는 아예 뜨지 않음).
+     *  - 한 영상 세션에 최초 1회만: 띄우는 순간 used 를 세워, 15초 뒤 사라지거나 눌러서
+     *    사라진 뒤에는 일시정지·재개와 상관없이 다시 뜨지 않습니다.
      */
     private fun updateFullscreenSkip(playing: Boolean, positionSeconds: Int) {
         val button = fullscreenSkip ?: return
         if (inPip) return
-        // 한 번 쓰면 다시 띄우지 않습니다.
-        if (fullscreenSkipUsed) {
+        // 한 번 보여 주고 숨긴 뒤에는 다시 띄우지 않습니다(세션당 1회).
+        if (fullscreenSkipUsed || (fullscreenSkipSeen && button.visibility != View.VISIBLE)) {
             if (button.visibility == View.VISIBLE) hideFullscreenSkip(true)
             return
         }
-        // 오프닝이 이미 지났으면 숨깁니다.
-        if (positionSeconds > 180) {
+        // 오프닝이 이미 지났으면(이어보기) 띄우지 않습니다.
+        if (positionSeconds > 180 || positionSeconds < 0) {
             if (button.visibility == View.VISIBLE) hideFullscreenSkip(true)
             return
         }
@@ -2202,8 +2220,8 @@ class MainActivity : Activity() {
             }
             return
         }
-        // v2.1.4: 상태를 읽을 수 있는 사이트에서는 재생이 시작된 뒤에도 (처음 3분 안이면)
-        // 한 번 더 띄웁니다. 15초 타이머는 showFullscreenSkipForOpening 이 걸어 줍니다.
+        // 상태를 읽을 수 있는 사이트에서 재생이 시작된 뒤에 한 번 띄웁니다.
+        // 15초 타이머는 showFullscreenSkipForOpening 이 걸어 줍니다.
         if (!playing) return
         showFullscreenSkipForOpening()
     }
@@ -3152,11 +3170,63 @@ class MainActivity : Activity() {
             return
         }
         try {
-            val sheet = DownloadsSheet(this) { uris -> requestPublicDelete(uris) }
+            val sheet = DownloadsSheet(
+                activity = this,
+                onNeedsDeleteApproval = { uris -> requestPublicDelete(uris) },
+                onPickPhoneVideo = { pickPhoneVideo() }
+            )
             downloadsSheet = sheet
             sheet.show()
         } catch (t: Throwable) {
             toast("다운로드 목록을 열지 못했어요")
+        }
+    }
+
+    /**
+     * 다운로드 탐색기의 `📱 폰 영상` (v2.1.5, 요청 3).
+     *
+     * 안드로이드 파일 선택기(ACTION_OPEN_DOCUMENT)를 video/* 로 열어, 휴대폰에 저장된 동영상을
+     * 고르면(content://...) 바로 앱 안 재생 창([VideoPlayerDialog])으로 엽니다.
+     */
+    private fun pickPhoneVideo() {
+        val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+            addCategory(Intent.CATEGORY_OPENABLE)
+            type = "video/*"
+            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            addFlags(Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
+        }
+        try {
+            startActivityForResult(intent, REQ_PICK_VIDEO)
+        } catch (t: Throwable) {
+            toast("폰의 파일 선택기를 열지 못했어요")
+        }
+    }
+
+    /** 폰에서 고른 동영상을 앱 안 재생 창으로 열고, 다 보면 다운로드 탐색기로 돌아옵니다. */
+    private fun openPhoneVideo(uri: Uri) {
+        var name = "폰 동영상"
+        try {
+            val cursor = contentResolver.query(uri, null, null, null, null)
+            cursor?.use { c ->
+                val index = c.getColumnIndex(android.provider.OpenableColumns.DISPLAY_NAME)
+                if (index >= 0 && c.moveToFirst()) {
+                    val found = c.getString(index)
+                    if (!found.isNullOrBlank()) name = found
+                }
+            }
+        } catch (t: Throwable) {
+        }
+        // 📱 로 고른 영상도 앱 안 재생 창(확대·PiP·오프닝 건너뛰기)에서 그대로 봅니다.
+        downloadsSheet?.dismiss()
+        downloadsSheet = null
+        try {
+            VideoPlayerDialog(this, name, uri) {
+                handler.post {
+                    if (!isFinishing && !isDestroyed) showDownloadsList()
+                }
+            }.show()
+        } catch (t: Throwable) {
+            toast("영상을 열지 못했어요")
         }
     }
 
@@ -3198,6 +3268,17 @@ class MainActivity : Activity() {
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
         super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == REQ_PICK_VIDEO) {
+            if (resultCode != RESULT_OK) return
+            val uri = data?.data ?: return
+            // 다음에 또 열 수 있도록 읽기 권한을 기억해 둡니다(제공자가 허용할 때만).
+            try {
+                contentResolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            } catch (t: Throwable) {
+            }
+            openPhoneVideo(uri)
+            return
+        }
         if (requestCode == REQ_VOICE) {
             val chat = voiceChat
             voiceChat = null
@@ -5224,6 +5305,9 @@ class MainActivity : Activity() {
 
         /** AI 채팅 🎤 음성 인식 요청 번호 (v1.8.0). */
         private const val REQ_VOICE = 1030
+
+        /** 다운로드 탐색기 📱 폰 영상 고르기 요청 번호 (v2.1.5). */
+        private const val REQ_PICK_VIDEO = 1040
 
         /** 탭은 12개까지 (v1.8.0). */
         private const val MAX_TABS = 12
