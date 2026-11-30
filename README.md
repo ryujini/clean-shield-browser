@@ -2,6 +2,27 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v2.1.6 새 소식 (탭 유지 · 🕒 최근 본 영상 · 재생 창 터치 전면 수정)
+
+- **🗂 앱을 껐다 켜도 탭이 그대로** (`MainActivity.saveTabSession` / `restoreTabSession`)
+  - 열어 둔 탭의 주소·제목·고른 탭 번호를 `SharedPreferences`(`browser_tabs`)에 JSON 으로 적습니다. 탭 추가·닫기·전환, 페이지 로드, `onPause` 마다 저장합니다.
+  - 앱을 완전히 껐다 켜거나 **새 버전 APK 를 덮어 설치한 뒤**(`savedInstanceState == null`)에도 그 탭들이 그대로 되살아납니다(최대 12개, 고른 탭 유지).
+- **🕒 최근 본 영상** (`DownloadsSheet` + `DownloadLibrary.RecentVideos` + `MainActivity`)
+  - 다운로드 탐색기 위쪽 헤더의 `🕒` 단추가 최근 본 영상 목록을 엽니다.
+  - 앱 안 재생 창(`VideoPlayerDialog`)으로 본 영상(받은 파일 · `📱 폰 영상`)은 제목·URI·시청 시각을 남겨 **누르면 바로 다시 재생**합니다.
+  - 웹 전체화면(`onShowCustomView`)으로 본 영상은 그 **페이지 제목·주소**를 남겨, 누르면 탐색기를 닫고 그 페이지로 갑니다.
+  - **잠금 보관함에서 연 비밀 영상은 일반 최근 기록에 남기지 않습니다**(`recordRecent = false`). 길게 누르면 그 기록만 지웁니다.
+- **👆 재생 창 터치·제스처 전면 복구** (`PlayerBox`)
+  - 원인: `PlayerBox` 가 `isClickable` 이 아니고 `ACTION_DOWN` 을 소비하지 않아, 안드로이드가 상자를 손짓의 주인으로 잡지 않았습니다. 그래서 `ACTION_POINTER_DOWN`·`ACTION_MOVE` 가 오지 않고, 첫 터치가 뒤쪽 하단 바(`🔊` 등)로 새어 나갔습니다.
+  - 이제 `isClickable = true`·`isFocusable = true` 이고 `dispatchTouchEvent` 가 **항상 true** 를 돌려줘 모든 터치를 이 화면에서 끝냅니다(자식 단추에는 먼저 넘겨 눌림 유지).
+  - 두 손가락 확대·축소(1~8배)와 확대 중 이동(팬), 왼쪽 위아래 밝기 / 오른쪽 위아래 볼륨(퍼센트 HUD).
+  - 한 번 탭(`onSingleTapConfirmed`) = 재생/멈춤 + HUD, **두 번 탭**(`onDoubleTap`) = 왼쪽 절반 `-10초` / 오른쪽 절반 `+10초` + 화면에 `-10초`·`+10초` 표시.
+  - 자동 검증: `app/src/test/.../PlayerBoxTouchTest.kt` (Robolectric) 6개 통과 — 뒤쪽 뷰 터치 미전달, 핀치 확대, 좌/우 더블탭, 좌/우 세로 드래그, 한 번 탭 재생/정지, 재생 막대 위 탭 무시. v2.1.5 방식으로 되돌리면 4개가 실패해 회귀를 실제로 잡습니다.
+- **🧹 영상을 열면 탐색기가 깔끔하게 닫힘**
+  - 탐색기에서 영상·`📱 폰 영상`을 열면 목록 창이 즉시 닫히고(`DownloadsSheet.dismiss` → `onClosed`), 재생 창을 닫아도 뒤에 탐색기가 다시 뜨지 않습니다(📱 재생 후 목록을 다시 열던 동작 제거).
+  - `📱` 로 고른 영상은 `takePersistableUriPermission` 으로 읽기 권한을 남겨, 🕒 에서 다시 열 수 있습니다.
+- 버전: `versionCode = 18`, `versionName = "2.1.6"`. 고정 서명 키(`9d42d778…`)·`GEMINI_API_KEY`(CI secret) 그대로.
+
 ## v2.1.5 새 소식 (다운로드 탐색기 · 📱 폰 영상 · 오프닝 건너뛰기 정리)
 
 - **🗂 다운로드 목록이 파일 탐색기가 됐습니다** (`DownloadsSheet`, `DownloadLibrary`)
