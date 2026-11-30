@@ -2,6 +2,33 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v2.1.8 새 소식 (팝업닫기 · 비공개 보관함 · 🔴 포커스 녹화 · 회전 복귀 · 부드러운 전환)
+
+- **🪟 팝업이 이제 정말 닫힙니다** (`ModalStack`, `MainActivity.closeAllModals`)
+  - v2.1.7 에서는 `🛡 설정`·`영상 다운로드` 창의 `📁 다운로드 목록 열기` 가 목록 창만 띄우고 부모 창을 닫지 않아, 목록 창이 위에 겹쳐 남고 영상을 닫으면 뒤에 다시 나타났습니다.
+  - 이제 앱이 여는 모달 창(설정 · 영상 다운로드 · 다운로드 탐색기 · 탭 격자)을 `ModalStack` 한 곳에 모아 두고, `📁 다운로드 목록 열기`·`showDownloadsList`·`📱 폰 영상`·재생 창 열기에서 **열려 있는 창을 전부** 닫습니다.
+  - 자동 검증: `ModalStackTest` 4개 — 세 창이 한 번에 닫히는지, 스스로 닫힌 창은 빠지는지, 하나가 실패해도 나머지가 닫히는지, 두 번 닫아도 안전한지.
+- **🔐 받은 파일·화면 녹화는 이제 앱 비공개 보관함에** (`PrivateStore`)
+  - 공용 `Download/`(MediaStore.Downloads) 대신 `filesDir/archive` 에 저장해, **삼성 갤러리·내 파일에 보이지 않습니다**(4자리로 잠그는 `🔒 잠금 보관함`과는 따로, 비밀번호 없이 바로 보입니다).
+  - 화면 녹화는 `filesDir/archive/Recording` 에 들어가고, 다운로드 탐색기 일반 보관함 맨 위의 **`🔴 Recording` 폴더**에서 바로 봅니다.
+  - 다른 앱으로 보내고 싶을 때만 파일을 길게 눌러 **`📤 폰으로 내보내기`** — 공용 `Download/CleanShield` 에 사본을 만들고 보관함 원본은 그대로 둡니다.
+  - 앱 업데이트 APK 는 설치 흐름을 그대로 쓰려고 예전처럼 공용 Download 폴더로 받습니다.
+  - 자동 검증: `PrivateStoreTest` 7개 — filesDir 안에 저장되는지, 공용 폴더에 안 보이는지, Recording 폴더, 이름 중복 (2), 폴더 탈출 방지, 내보내기, 목록 표시.
+- **🕒 `최근영상` 이름 표시** — 다운로드 탐색기 위쪽의 아이콘만 있던 `🕒` 단추에 이름을 붙였습니다(`🕒 최근영상`).
+- **🔄 가로 → 세로로 돌리면 웹 화면으로 복귀** (`FullscreenRotationGuard`, `MainActivity`)
+  - 웹 전체화면 중 가로로 보다가 폰을 세로로 돌리면 0.5초 뒤 자동으로 `onHideCustomView()` 로 돌아옵니다.
+  - **처음부터 세로로 켠 영상은 튕기지 않습니다**(가로를 한 번 본 뒤에만 동작). 세로로 가는 도중 다시 가로가 되면 취소됩니다.
+  - 자동 검증: `FullscreenRotationGuardTest` 6개.
+- **✨ 화면 전환이 부드러워졌습니다** (`Pop`) — 전체화면 진입/종료, 재생 창, 다운로드 탐색기, 지니 AI, 탭 격자, 모든 팝업이 160~240ms 페이드 + 살짝 커지는 애니메이션으로 나타나고 사라집니다.
+- **🔴 Aloha 스타일 포커스 녹화** (`RecordingOverlay`, `CropCapture`, `ScreenRecorder`, `VideoPlayerDialog`)
+  - 🛡 설정의 `🔴 화면 녹화` 메뉴를 없애고, **웹 전체화면 오른쪽 위**와 **앱 안 재생 창 위쪽**의 `🔴` 로 바로 녹화합니다.
+  - 녹화가 시작되면 화면 전체를 덮는 판이 모든 터치를 받아 탐색바·재생 단추·핀치/제스처를 **모두 잠그고 `⏹ 정지` 하나만** 남깁니다. 3초 동안 손대지 않으면 단추가 반투명(30%)으로 흐려지고, 다시 만지면 선명해집니다.
+  - 화면 전체가 아니라 **순수 영상 뷰 영역(Rect)만 잘라** 앱 소리와 함께 MP4 로 담습니다(`CropCapture` — SurfaceTexture + GL 로 잘라 그리기, GL 을 못 쓰면 화면 전체로 자동 대체). 그래서 상태바·팝업·`⏹` 단추가 영상에 찍히지 않습니다.
+  - 파일은 앱 비공개 보관함의 `Recording` 폴더에 저장됩니다.
+  - 자동 검증: `FocusRecordingTest` 7개 — 잘라 낼 영역이 가운데 대칭인지, 짝수 크기인지, 3초 뒤 흐려지고 만지면 선명해지는지, 뒤쪽 컨트롤이 잠기는지.
+- 자동 테스트: `gradle :app:testDebugUnitTest` **52개 전부 통과** (PlayerBoxTouchTest 8 · PinchZoomTest 9 · PrivateStoreTest 7 · FocusRecordingTest 7 · FullscreenRotationGuardTest 6 · RangeDownloaderTest 5 · ModalStackTest 4 · DownloadsSheetTest 3 · DownloadsSheetV218Test 3).
+- 버전: `versionCode = 20`, `versionName = "2.1.8"`. 고정 서명 키(`9d42d778…`)·`GEMINI_API_KEY`(CI secret) 그대로. `REQUEST_INSTALL_PACKAGES` 는 넣지 않았습니다.
+
 ## v2.1.7 새 소식 (⚡ 멀티스레드 · 🔴 화면 녹화 · 여러 파일 동시 · 핀치만으로 배율)
 
 - **⚡ 영상을 여러 갈래로 나눠 더 빨리 받습니다** (`RangeDownloader`, `DownloadService`, `DownloadHelper`)

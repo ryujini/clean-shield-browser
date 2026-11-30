@@ -273,6 +273,8 @@ class AiChatDialog(
         d.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
         d.show()
         dialog = d
+        // v2.1.8 (요구사항 4): 채팅 창도 부드럽게 떠오릅니다.
+        Pop.appear(outer, 0.96f, 240L)
 
         // 키보드 높이를 두 경로로 재서 더 큰 값을 씁니다.
         //  (1) ime 인셋: 최신 WebView/코어가 알려 주는 키보드 높이
@@ -343,11 +345,29 @@ class AiChatDialog(
 
     private fun dismiss() {
         saveStore()
-        try {
-            dialog?.dismiss()
-        } catch (t: Throwable) {
-        }
+        val d = dialog
         dialog = null
+        if (d != null) {
+            // v2.1.8 (요구사항 4): 닫힐 때도 흐려지며 사라집니다.
+            val decor = try {
+                d.window?.decorView
+            } catch (t: Throwable) {
+                null
+            }
+            if (decor != null) {
+                Pop.disappear(decor, 160L) {
+                    try {
+                        d.dismiss()
+                    } catch (t: Throwable) {
+                    }
+                }
+            } else {
+                try {
+                    d.dismiss()
+                } catch (t: Throwable) {
+                }
+            }
+        }
     }
 
     /** 창 위쪽의 작은 글자 단추 (목록·새 대화·지우기). */

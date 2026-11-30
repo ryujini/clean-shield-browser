@@ -32,6 +32,7 @@ import android.util.Rational
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.OrientationEventListener
 import android.view.ScaleGestureDetector
 import android.view.View
 import android.view.ViewGroup
@@ -132,6 +133,8 @@ class MainActivity : Activity() {
 
     // v2.1.3 (요청 5·6): 전체 화면 영상의 오프닝 건너뛰기 단추와 작은 창(PiP) 상태.
     private var fullscreenSkip: TextView? = null
+    /** v2.1.8 (요구사항 5): 전체화면 영상의 🔴 포커스 녹화 단추. */
+    private var fullscreenRecord: TextView? = null
     private var fullscreenSkipUsed = false
     private var fullscreenSkipShownAt = 0L
 
@@ -216,7 +219,7 @@ class MainActivity : Activity() {
     /** v2.1.7 (요구사항 1): ⚡ 멀티스레드 고속 다운로드 (기본 켜짐). */
     private var multiThreadDownloadOn = true
 
-    /** v2.1.7 (요구사항 2): 화면 녹화에 앱 소리도 담을 수 있는지(마이크 권한 허용 여부). */
+    /** v2.1.8 (요구사항 3 서비스): 화면 녹화에 앱 소리도 담을 수 있는지(마이크 권한 허용 여부). */
     private var recordAudioAllowed = true
 
     /** v2.0.0: 취침 타이머 콤보 박스가 처음 값을 고르는 중인지 (알림이 잘못 뜨지 않게). */
@@ -256,6 +259,18 @@ class MainActivity : Activity() {
 
     /** 열려 있는 다운로드 목록 창. 잠금 확인 뒤 새로 그릴 때 씁니다. */
     private var downloadsSheet: DownloadsSheet? = null
+
+    /**
+     * v2.1.8 (요구사항 1): 열려 있는 모달 창들(설정·영상 다운로드·목록·탭 격자).
+     * 목록 열기·영상 열기에서 이 그릇을 통째로 비워, 뒤에 창이 남는 문제를 없앱니다.
+     */
+    private val modals = ModalStack()
+
+    /** 🛡 설정 창 (v2.1.8: 📁 다운로드 목록 열기 때 함께 닫습니다). */
+    private var settingsDialog: AlertDialog? = null
+
+    /** ⬇ 영상 다운로드 창 (v2.1.8: 📁 다운로드 목록 열기 때 함께 닫습니다). */
+    private var videoSheetDialog: AlertDialog? = null
 
     /** v2.1.6: 탭마다 마지막으로 알려진 페이지 제목 (탭 복원과 최근 영상 기록에 씁니다). */
     private val tabTitles = HashMap<ShieldWebView, String>()
@@ -1586,12 +1601,15 @@ class MainActivity : Activity() {
             }
         })
 
-        tabSwitcherDialog = Dialogs.show(
-            this,
-            "탭 " + tabs.size + "개",
-            body,
-            listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
-            maxHeightFraction = 0.8f
+        tabSwitcherDialog = trackModal(
+            "tabs",
+            Dialogs.show(
+                this,
+                "탭 " + tabs.size + "개",
+                body,
+                listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
+                maxHeightFraction = 0.8f
+            )
         )
     }
 
@@ -2084,6 +2102,8 @@ class MainActivity : Activity() {
             // v2.1.7 (요구사항 5): 구석의 `⛶ 꽉찬화면` 단추 없이 두 손가락만으로 배율을 바꿉니다.
             // v2.1.3 (요청 6): 재생 초반에 뜨는 넷플릭스 스타일 `오프닝 건너뛰기` 단추.
             holder.addView(fullscreenSkipButton())
+            // v2.1.8 (요구사항 5): 전체화면 안에서 바로 누르는 🔴 포커스 녹화 단추.
+            holder.addView(fullscreenRecordButton())
             holder.bindVideo(view)
             fullscreenHolder = holder
             contentHolder.addView(
@@ -2093,6 +2113,8 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             )
+            // v2.1.8 (요구사항 4): 전체화면도 살짝 흐리게 떠오르게 합니다.
+            Pop.fadeIn(holder, 200L)
             // v1.8.0: 전체 화면에서 바꿀 수 있는 밝기를, 나갈 때 되돌리기 위해 기억해 둡니다.
             try {
                 savedScreenBrightness = window.attributes.screenBrightness
@@ -2110,6 +2132,8 @@ class MainActivity : Activity() {
             // v2.1.4: 삼성 제스처 내비게이션에서 위로 밀어 홈으로 나갈 때도 onUserLeaveHint 를
             // 놓치지 않도록, 전체 화면에 들어오는 순간 Android 12+ 의 자동 PiP 를 켜 둡니다.
             enablePipAutoEnter(fullscreenVideoAspect)
+            // v2.1.8 (요구사항 4): 가로로 보다가 세로로 돌리면 웹 화면으로 돌아오게 지켜봅니다.
+            startRotationWatch()
         }
 
         override fun onHideCustomView() {
@@ -2162,6 +2186,61 @@ class MainActivity : Activity() {
     private var savedNavBarColor = 0
     private var savedStatusBarColor = 0
     private var savedCutoutMode = 0
+
+    // ---------------------------------------------------------------- 방향 감지 (v2.1.8, 요구사항 4)
+
+    /** 가로 → 세로 전환에서만 전체화면을 빠졌나오는 규칙. */
+    private val rotationGuard = FullscreenRotationGuard()
+
+    private var orientationListener: OrientationEventListener? = null
+    private var lastOrientationDegrees = 0
+
+    /** 세로가 된 뒤 0.5초가 지나도 그대로인지 마지막으로 확인하는 일. */
+    private val rotationExitCheck = Runnable {
+        if (fullscreenHolder == null) return@Runnable
+        if (rotationGuard.confirm(lastOrientationDegrees)) {
+            toast("세로로 돌려서 웹 화면으로 돌아왔어요")
+            exitFullscreen()
+        }
+    }
+
+    /**
+     * 전체화면 동안 화면 방향을 지켜봅니다 (v2.1.8, 요구사항 4).
+     * 처음부터 세로로 켠 영상은 그대로 두고, **가로를 본 뒤 세로로 돌릴 때만** 빠져나옵니다.
+     */
+    private fun startRotationWatch() {
+        rotationGuard.start()
+        val listener = orientationListener ?: object : OrientationEventListener(this) {
+            override fun onOrientationChanged(orientation: Int) {
+                if (orientation == ORIENTATION_UNKNOWN) return
+                lastOrientationDegrees = orientation
+                when (rotationGuard.onOrientation(orientation)) {
+                    FullscreenRotationGuard.Action.SCHEDULE_EXIT -> {
+                        handler.removeCallbacks(rotationExitCheck)
+                        handler.postDelayed(rotationExitCheck, 500)
+                    }
+                    FullscreenRotationGuard.Action.CANCEL_EXIT ->
+                        handler.removeCallbacks(rotationExitCheck)
+                    else -> {
+                    }
+                }
+            }
+        }.also { orientationListener = it }
+        try {
+            if (listener.canDetectOrientation()) listener.enable()
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 전체화면을 나가면 방향 감지를 멈춥니다. */
+    private fun stopRotationWatch() {
+        rotationGuard.stop()
+        handler.removeCallbacks(rotationExitCheck)
+        try {
+            orientationListener?.disable()
+        } catch (t: Throwable) {
+        }
+    }
 
     /** 전체 화면에 들어가기 전 창 밝기. 나올 때 되돌립니다 (v1.8.0). */
     private var savedScreenBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
@@ -2249,6 +2328,10 @@ class MainActivity : Activity() {
         }
         val holder = fullscreenHolder ?: return
         stopFullscreenWatch()
+        // v2.1.8 (요구사항 4): 방향 감지도 함께 끝냅니다.
+        stopRotationWatch()
+        // v2.1.8: 전체화면 속에서 녹화 중이었다면 포커스 화면도 걷어 냅니다(녹화는 계속).
+        if (focusOverlay != null) exitFocusRecording()
         // v2.1.4: 전체 화면을 나가면 자동 PiP 도 끕니다 (재생 창이 떠 있으면 그쪽 설정을 지킵니다).
         if (VideoPlayerDialog.active == null) disablePipAutoEnter()
         val view = customView
@@ -2262,6 +2345,7 @@ class MainActivity : Activity() {
         }
         fullscreenHolder = null
         customView = null
+        fullscreenRecord = null
         try {
             customViewCallback?.onCustomViewHidden()
         } catch (t: Throwable) {
@@ -2276,6 +2360,11 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
         }
         exitImmersive()
+        // v2.1.8 (요구사항 4): 웹 화면(위·아래 바)이 흐리게 떠오르듯 돌아옵니다.
+        if (this@MainActivity::topBar.isInitialized) {
+            Pop.fadeIn(topBar, 200L)
+            Pop.fadeIn(bottomBar, 200L)
+        }
         // 확대를 걸어 둔 채 나가면 다음에 또 확대된 채로 보이므로 되돌립니다.
         try {
             if (view != null) {
@@ -2315,6 +2404,32 @@ class MainActivity : Activity() {
             }
         }
         fullscreenSkip = button
+        return button
+    }
+
+    /**
+     * v2.1.8 (요구사항 5): 전체화면 영상 오른쪽 위의 `🔴` 포커스 녹화 단추.
+     * 누르면 안드로이드의 화면 녹화 허용 창을 거쳐, 영상 영역만 녹화하는 포커스 모드로 들어갑니다.
+     */
+    private fun fullscreenRecordButton(): TextView {
+        val button = TextView(this).apply {
+            text = "🔴"
+            textSize = 15f
+            gravity = Gravity.CENTER
+            background = Skin.rounded(0x881B1B1B.toInt(), 18, this@MainActivity)
+            setPadding(dp(9), dp(6), dp(9), dp(6))
+            isClickable = true
+            setOnClickListener { startFocusRecording(fullscreenRecordCrop()) }
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.TOP or Gravity.END
+            ).apply {
+                rightMargin = dp(12)
+                topMargin = dp(12)
+            }
+        }
+        fullscreenRecord = button
         return button
     }
 
@@ -3281,11 +3396,54 @@ class MainActivity : Activity() {
     }
 
     /**
-     * ⬇ 시트·첫 화면·🛡 설정에서 여는 앱 안 다운로드 목록 (v1.5.0 → v1.6.0).
-     * Android 12 이하에서는 Download 폴더를 읽는 권한이 필요할 수 있어, 없으면 먼저 묻습니다.
+     * v2.1.8 (요구사항 1): 열려 있는 모달 창을 모두 닫습니다.
+     * 목록 열기·영상 열기처럼 화면을 크게 바꾸는 순간에 불러, 부모 창이 뒤에 남지 않게 합니다.
+     */
+    private fun closeAllModals() {
+        try {
+            downloadsSheet?.dismiss()
+        } catch (t: Throwable) {
+        }
+        downloadsSheet = null
+        try {
+            settingsDialog?.dismiss()
+        } catch (t: Throwable) {
+        }
+        settingsDialog = null
+        try {
+            videoSheetDialog?.dismiss()
+        } catch (t: Throwable) {
+        }
+        videoSheetDialog = null
+        try {
+            tabSwitcherDialog?.dismiss()
+        } catch (t: Throwable) {
+        }
+        tabSwitcherDialog = null
+        // 위에서 직접 닫은 것들 말고도 그릇에 남은 창이 있으면 한 번 더 닫습니다.
+        modals.closeAll()
+    }
+
+    /** 창 하나를 그릇에 올리고, 닫힐 때 스스로 빠지게 합니다. */
+    private fun trackModal(tag: String, dialog: AlertDialog): AlertDialog {
+        modals.register(tag) {
+            try {
+                dialog.dismiss()
+            } catch (t: Throwable) {
+            }
+        }
+        dialog.setOnDismissListener { modals.forget(tag) }
+        return dialog
+    }
+
+    /**
+     * ⬇ 시트·첫 화면·🛡 설정에서 여는 앱 안 다운로드 목록 (v1.5.0 → v2.1.8).
+     * Android 12 이하에서 예전 공개 파일까지 보려면 권한이 필요할 수 있어, 없으면 먼저 묻습니다.
+     * v2.1.8 (요구사항 1): 열기 전에 열려 있는 다른 창(설정·영상 다운로드·목록)을 **모두** 닫습니다.
      */
     private fun showDownloadsList() {
         if (isFinishing || isDestroyed) return
+        closeAllModals()
         if (DownloadsStore.needsLegacyPermission(this)) {
             try {
                 requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), REQ_STORAGE)
@@ -3301,7 +3459,9 @@ class MainActivity : Activity() {
                 onNeedsDeleteApproval = { uris -> requestPublicDelete(uris) },
                 onPickPhoneVideo = { pickPhoneVideo() },
                 // v2.1.6 (요청 2): 🕒 최근 본 영상에서 웹 영상을 고르면 그 페이지로 갑니다.
-                onOpenWeb = { url -> openRecentWebVideo(url) }
+                onOpenWeb = { url -> openRecentWebVideo(url) },
+                // v2.1.8 (요구사항 5): 재생 창의 🔴 로 포커스 녹화를 시작합니다.
+                onRecordVideo = { rect -> startFocusRecording(rect) }
             )
             // 창이 닫히면 앱이 들고 있는 참조도 비웁니다(뒤에 창이 남지 않게).
             sheet.onClosed = { if (downloadsSheet === sheet) downloadsSheet = null }
@@ -3321,11 +3481,8 @@ class MainActivity : Activity() {
     private fun pickPhoneVideo() {
         // v2.1.7 (요구사항 4): 영상을 고르러 가기 전에 목록 창을 확실히 닫고 참조도 비웁니다.
         // 그래야 재생을 마치고 돌아와도 뒤에 목록 창이 다시 남지 않습니다.
-        try {
-            downloadsSheet?.dismiss()
-        } catch (t: Throwable) {
-        }
-        downloadsSheet = null
+        // v2.1.8 (요구사항 1): 설정·영상 다운로드 창이 함께 떠 있어도 모두 닫습니다.
+        closeAllModals()
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "video/*"
@@ -3355,11 +3512,8 @@ class MainActivity : Activity() {
         }
         // 📱 로 고른 영상도 앱 안 재생 창(확대·PiP·오프닝 건너뛰기)에서 그대로 봅니다.
         // v2.1.7 (요구사항 4): 여기서도 한 번 더 닫아, 어떤 경로로 들어와도 목록 창이 남지 않게 합니다.
-        try {
-            downloadsSheet?.dismiss()
-        } catch (t: Throwable) {
-        }
-        downloadsSheet = null
+        // v2.1.8 (요구사항 1): 설정·영상 다운로드 창까지 모두 닫습니다.
+        closeAllModals()
         try {
             // v2.1.6 (요청 2·4): 고른 폰 영상을 🕒 최근 본 영상에서 다시 열 수 있도록,
             // 안드로이드에 "이 주소를 계속 읽어도 된다"고 적어 둡니다.
@@ -3370,7 +3524,10 @@ class MainActivity : Activity() {
             } catch (t: Throwable) {
             }
             // v2.1.6: 재생 창을 닫아도 뒤에 탐색기가 다시 뜨지 않습니다(요청 4).
-            VideoPlayerDialog(this, name, uri).show()
+            // v2.1.8 (요구사항 5): 재생 창 안의 🔴 로 포커스 녹화를 시작할 수 있습니다.
+            val player = VideoPlayerDialog(this, name, uri)
+            player.onRecord = { rect -> startFocusRecording(rect) }
+            player.show()
         } catch (t: Throwable) {
             toast("영상을 열지 못했어요")
         }
@@ -3396,24 +3553,38 @@ class MainActivity : Activity() {
         downloadsSheet?.reload()
     }
 
-    // ---------------------------------------------------------------- 화면 녹화 (v2.1.7)
+    // ---------------------------------------------------------------- 포커스 녹화 (v2.1.8)
 
-    /**
-     * 🛡 설정의 `🔴 화면 녹화` (v2.1.7, 요구사항 2).
-     * 녹화 중이면 멈추고, 아니면 앱 소리까지 담기 위해 필요한 권한을 확인한 뒤 안드로이드의
-     * "화면 녹화를 시작할까요?" 창을 띄웁니다. 허용하면 [ScreenRecordService] 가 녹화를 맡습니다.
-     */
-    private fun toggleScreenRecording() {
-        if (ScreenRecordService.isRecording) {
-            try {
-                ScreenRecordService.stop(this)
-            } catch (t: Throwable) {
-                toast("녹화를 멈추지 못했어요")
+    /** 포커스 녹화 화면(⏹ 정지 단추 하나만 남는 판). */
+    private var focusOverlay: RecordingOverlay? = null
+
+    /** 녹화를 시작하기 전에 계산해 둔, 잘라 낼 영상 네모(화면 좌표). */
+    private var pendingRecordCrop: android.graphics.Rect? = null
+
+    /** 녹화가 밖에서(알림의 ⏹) 끝났을 때 포커스 화면도 같이 걷어 내려고 도는지 확인. */
+    private val focusWatch = object : Runnable {
+        override fun run() {
+            if (focusOverlay == null) return
+            if (!ScreenRecordService.isRecording) {
+                exitFocusRecording()
                 return
             }
-            toast("녹화를 멈췄어요. Download 폴더에 저장했습니다")
+            handler.postDelayed(this, 700)
+        }
+    }
+
+    /**
+     * 🔴 포커스 녹화 시작 (v2.1.8, 요구사항 5).
+     * 영상 전체화면·재생 창 안의 🔴 를 누를 때 불립니다. 앱 소리까지 담는 권한이 없으면 먼저 묻고,
+     * 안드로이드의 "화면 녹화를 시작할까요?" 창을 띄웁니다. 허용하면 [ScreenRecordService] 가
+     * [crop] 영역만 녹화합니다.
+     */
+    private fun startFocusRecording(crop: android.graphics.Rect?) {
+        if (ScreenRecordService.isRecording) {
+            toast("지금 녹화 중이에요. ⏹ 정지 로 끝낼 수 있어요")
             return
         }
+        pendingRecordCrop = crop
         if (Build.VERSION.SDK_INT >= 23 &&
             checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
         ) {
@@ -3421,6 +3592,60 @@ class MainActivity : Activity() {
             return
         }
         askScreenRecordPermission()
+    }
+
+    /** 녹화를 시작한 뒤 화면을 포커스 녹화 모드로 바꿉니다(⏹ 하나만 남김). */
+    private fun enterFocusRecording() {
+        if (focusOverlay != null) return
+        val overlay = RecordingOverlay(this)
+        overlay.onStop = { stopFocusRecording() }
+        focusOverlay = overlay
+        overlay.attach()
+        // 앱 안 재생 창이 떠 있으면 그쪽 단추·손짓도 잠급니다.
+        try {
+            VideoPlayerDialog.active?.setFocusRecording(true)
+        } catch (t: Throwable) {
+        }
+        // 녹화 중에 화면이 돌아가면 잘라 낼 네모가 어긋나므로 방향을 잠깁니다.
+        try {
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_LOCKED
+        } catch (t: Throwable) {
+        }
+        handler.removeCallbacks(focusWatch)
+        handler.postDelayed(focusWatch, 700)
+    }
+
+    /** ⏹ 정지: 녹화를 끝내고 포커스 화면을 걷어 냅니다. */
+    private fun stopFocusRecording() {
+        val name = ScreenRecordService.lastName
+        try {
+            ScreenRecordService.stop(this)
+        } catch (t: Throwable) {
+            toast("녹화를 멈추지 못했어요")
+        }
+        exitFocusRecording()
+        toast(
+            if (name.isNotBlank()) "녹화를 저장했어요 · 다운로드 탐색기의 🔴 Recording 폴더에 있어요"
+            else "녹화를 멈췄어요"
+        )
+    }
+
+    /** 포커스 녹화 화면을 걷어 내고 원래 조작을 돌려줍니다. */
+    private fun exitFocusRecording() {
+        handler.removeCallbacks(focusWatch)
+        try {
+            focusOverlay?.detach()
+        } catch (t: Throwable) {
+        }
+        focusOverlay = null
+        try {
+            VideoPlayerDialog.active?.setFocusRecording(false)
+        } catch (t: Throwable) {
+        }
+        try {
+            requestedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+        } catch (t: Throwable) {
+        }
     }
 
     /** 안드로이드의 화면 캡처 허용 창을 띄웁니다. */
@@ -3435,6 +3660,12 @@ class MainActivity : Activity() {
                 "이 폰에서는 화면 녹화 권한 창을 열지 못했어요.\n잠시 뒤에 다시 시도해 주세요."
             )
         }
+    }
+
+    /** 전체화면 영상에서 잘라 낼 네모(가운데 기준, 영상 비율). */
+    private fun fullscreenRecordCrop(): android.graphics.Rect? {
+        val view = customView ?: fullscreenHolder ?: return null
+        return VideoRect.onScreen(view, fullscreenVideoAspect)
     }
 
     override fun onRequestPermissionsResult(
@@ -3494,12 +3725,22 @@ class MainActivity : Activity() {
         }
         if (requestCode == REQ_SCREEN_RECORD) {
             if (resultCode != RESULT_OK || data == null) {
+                pendingRecordCrop = null
                 toast("화면 녹화를 취소했어요")
                 return
             }
             try {
-                ScreenRecordService.start(this, resultCode, data, withAudio = recordAudioAllowed)
-                toast("녹화를 시작했어요. 알림의 ⏹ 정지 로 끝냅니다")
+                // v2.1.8 (요구사항 5): 순수 영상 뷰만 잘라 담고, 포커스 녹화 모드로 들어갑니다.
+                ScreenRecordService.start(
+                    this,
+                    resultCode,
+                    data,
+                    withAudio = recordAudioAllowed,
+                    crop = pendingRecordCrop
+                )
+                pendingRecordCrop = null
+                enterFocusRecording()
+                toast("포커스 녹화를 시작했어요. 화면의 ⏹ 정지 로 끝냅니다")
             } catch (t: Throwable) {
                 toast("화면 녹화를 시작하지 못했어요")
             }
@@ -4168,19 +4409,8 @@ class MainActivity : Activity() {
             toast(if (on) "이제 영상을 여러 갈래로 나눠 받아요" else "다시 한 줄기로 받아요")
         }
 
-        // --- v2.1.7 (요구사항 2): 🔴 화면 녹화
-        val recordRow = settingRow(
-            "🔴 화면 녹화",
-            if (ScreenRecordService.isRecording) "녹화 중 · 눌러서 정지" else "눌러서 시작"
-        ) { toggleScreenRecording() }
-        box.addView(recordRow)
-        box.addView(TextView(this).apply {
-            text = "지금 보이는 화면과 앱에서 나는 소리를 MP4 로 담아 Download 폴더에 저장합니다. " +
-                "녹화를 시작할 때 안드로이드가 한 번 물어봅니다. 녹화 중에는 알림의 ⏹ 정지 로 끝냅니다."
-            textSize = 11.5f
-            setTextColor(inkSoft)
-            setPadding(dp(2), 0, dp(2), dp(10))
-        })
+        // --- v2.1.8 (요구사항 5): 설정의 `🔴 화면 녹화` 메뉴는 없앴습니다.
+        // 이제는 영상 전체화면과 앱 안 재생 창 안에서 바로 🔴 를 누릅니다.
 
         // --- v1.7.0: 새 버전 확인 · 설치
         val updateStatus = TextView(this).apply {
@@ -4215,6 +4445,9 @@ class MainActivity : Activity() {
                 "백그라운드 재생을 켜면 다른 앱으로 넘어가거나 화면을 꺼도 영상 소리가 이어집니다.\n\n" +
                 "다운로드 목록의 파일을 길게 누르면 4자리 비밀번호로 잠글 수 있어요. 잠근 파일은 " +
                 "공개 Download 폴더에서 빼서 '내 파일'·갤러리에는 보이지 않습니다.\n\n" +
+                "v2.1.8 부터는 받은 파일과 화면 녹화도 처음부터 앱 보관함에 넣어 갤러리·내 파일에 보이지 않습니다. " +
+                "다운로드 탐색기에서 파일을 길게 눌러 📤 폰으로 내보내면 그때만 공개 폴더에 사본이 생깁니다. " +
+                "화면 녹화는 영상 전체화면이나 앱 안 재생 창의 🔴 로 시작하고, 보관함의 🔴 Recording 폴더에 저장됩니다.\n\n" +
                 "HTTPS 우회연결은 통신사가 사이트 이름(SNI)을 보고 막는 연결을 기기 안에서 한 번 갈라 보내 " +
                 "뚫는 기능입니다. 유튜브나 은행처럼 정상적으로 열리는 사이트에서 문제가 생기면 꺼 주세요."
             textSize = 12f
@@ -4227,7 +4460,11 @@ class MainActivity : Activity() {
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(accent)
             setPadding(0, dp(14), 0, dp(4))
-            setOnClickListener { showDownloadsList() }
+            // v2.1.8 (요구사항 1): 목록을 열면서 이 설정 창은 반드시 닫습니다(뒤에 남지 않게).
+            setOnClickListener {
+                closeAllModals()
+                handler.post { showDownloadsList() }
+            }
         }
         val allowedInfo = TextView(this).apply {
             text = if (allowedHosts.isEmpty()) {
@@ -4263,13 +4500,20 @@ class MainActivity : Activity() {
         box.addView(version)
 
         sleepLabel = sleepCountdown
-        Dialogs.show(
-            this,
-            "🛡 지니브라우저 설정",
-            box,
-            listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
-            maxHeightFraction = 0.72f
+        settingsDialog = trackModal(
+            "settings",
+            Dialogs.show(
+                this,
+                "🛡 지니브라우저 설정",
+                box,
+                listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
+                maxHeightFraction = 0.72f
+            )
         )
+        settingsDialog?.setOnDismissListener {
+            modals.forget("settings")
+            if (settingsDialog != null) settingsDialog = null
+        }
         // 콤보 박스의 첫 선택 콜백(창이 뜨면서 한 번 오는 것)이 끝난 뒤에 사용자의 선택으로 봅니다.
         handler.postDelayed({ sleepSpinnerReady = true }, 450)
     }
@@ -4692,7 +4936,11 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(10) }
-            setOnClickListener { showDownloadsList() }
+            // v2.1.8 (요구사항 1): 목록을 열기 전에 이 창을 **반드시** 닫습니다.
+            setOnClickListener {
+                closeAllModals()
+                handler.post { showDownloadsList() }
+            }
         }
         body.addView(folderBtn)
 
@@ -4716,7 +4964,10 @@ class MainActivity : Activity() {
                 buttons.add(DlgButton("영상 페이지 열기") { webView.loadUrl(unsupported.url) })
             }
             buttons.add(DlgButton("닫기", DlgButton.Role.PRIMARY))
-            Dialogs.show(this, "⬇ 다운로드", body, buttons, maxHeightFraction = 0.5f)
+            videoSheetDialog = trackModal(
+                "video_sheet",
+                Dialogs.show(this, "⬇ 다운로드", body, buttons, maxHeightFraction = 0.5f)
+            )
             return
         }
 
@@ -4796,6 +5047,7 @@ class MainActivity : Activity() {
             listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
             maxHeightFraction = 0.7f
         )
+        videoSheetDialog = trackModal("video_sheet", dialog)
     }
 
     private fun kindLabel(kind: VideoRegistry.Kind): String {
@@ -4834,7 +5086,7 @@ class MainActivity : Activity() {
             }
             else -> {
                 val ok = DownloadHelper.startDirect(this, item.url, pageUrl, ua, cookie)
-                if (ok) toast("다운로드를 시작했어요. 내 파일 > Download 폴더에 저장됩니다.")
+                if (ok) toast("다운로드를 시작했어요. 다운로드 탐색기에서 볼 수 있어요")
                 else toast("다운로드를 시작하지 못했어요")
             }
         }

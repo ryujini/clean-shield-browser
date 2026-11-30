@@ -19,11 +19,13 @@ import android.os.IBinder
  * 화면 녹화는 앱을 나가도 계속되어야 해서 전경 서비스로 돕니다. 녹화 중에는 알림에
  * **⏹ 정지** 단추가 늘 떠 있어, 어떤 화면에 있든 한 번에 끝낼 수 있습니다.
  *
- * 녹화 권한(MediaProjection)은 사용자가 🛡 설정에서 `🔴 화면 녹화` 를 눌렀을 때 안드로이드가
+ * 녹화 권한(MediaProjection)은 사용자가 영상 전체화면·재생 창의 `🔴` 를 눌렀을 때 안드로이드가
  * 띄우는 "화면 녹화를 시작할까요?" 창에서 받습니다. 이 서비스는 그 결과(코드·데이터)만 넘겨
  * 받아 실제 녹화([ScreenRecorder])를 만듭니다.
  *
- * 파일은 Download 폴더에 `지니녹화_날짜_시간.mp4` 로 저장됩니다.
+ * v2.1.8 (요구사항 5): 순수 영상 뷰만 잘라 담습니다([ScreenRecorder] 의 crop).
+ * 파일은 앱 비공개 보관함의 `Recording` 폴더(`filesDir/archive/Recording`)에
+ * `지니녹화_날짜_시간.mp4` 로 저장됩니다 — 갤러리·내 파일에는 보이지 않습니다.
  */
 class ScreenRecordService : Service() {
 
@@ -35,6 +37,7 @@ class ScreenRecordService : Service() {
         private const val EXTRA_RESULT_CODE = "result_code"
         private const val EXTRA_DATA = "data"
         private const val EXTRA_AUDIO = "audio"
+        private const val EXTRA_CROP = "crop"
 
         /** 지금 녹화 중인지 (🛡 설정 줄의 글자를 바꾸는 데 씁니다). */
         @Volatile
@@ -47,11 +50,12 @@ class ScreenRecordService : Service() {
             private set
 
         /** 사용자가 화면 녹화 권한 창에서 "허용"을 누른 결과를 넘겨 녹화를 시작합니다. */
-        fun start(ctx: Context, resultCode: Int, data: Intent, withAudio: Boolean) {
+        fun start(ctx: Context, resultCode: Int, data: Intent, withAudio: Boolean, crop: android.graphics.Rect? = null) {
             val intent = Intent(ctx, ScreenRecordService::class.java).apply {
                 putExtra(EXTRA_RESULT_CODE, resultCode)
                 putExtra(EXTRA_DATA, data)
                 putExtra(EXTRA_AUDIO, withAudio)
+                if (crop != null) putExtra(EXTRA_CROP, crop)
             }
             ctx.startForegroundService(intent)
         }
@@ -112,6 +116,12 @@ class ScreenRecordService : Service() {
             intent.getParcelableExtra(EXTRA_DATA)
         }
         val withAudio = intent.getBooleanExtra(EXTRA_AUDIO, true)
+        val crop: android.graphics.Rect? = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            intent.getParcelableExtra(EXTRA_CROP, android.graphics.Rect::class.java)
+        } else {
+            @Suppress("DEPRECATION")
+            intent.getParcelableExtra(EXTRA_CROP)
+        }
         if (data == null) {
             failed("화면 녹화 권한을 받지 못했어요")
             return START_NOT_STICKY
@@ -130,7 +140,7 @@ class ScreenRecordService : Service() {
             } catch (t: Throwable) {
             }
             projection = made
-            val cast = ScreenRecorder(this, made, withAudio)
+            val cast = ScreenRecorder(this, made, withAudio, crop)
             if (!cast.start()) {
                 try {
                     made.stop()
@@ -159,17 +169,19 @@ class ScreenRecordService : Service() {
         super.onDestroy()
     }
 
-    /** 녹화를 끝내고 파일을 Download 폴더에 보이게 한 뒤 알립니다. */
+    /** 녹화를 끝내고 보관함 Recording 폴더에 둔 뒤 알립니다. */
     private fun finishRecording() {
         if (stopping) return
         stopping = true
         val cast = recorder
         recorder = null
-        val savedName = cast?.fileName ?: lastName
         try {
             cast?.stop()
         } catch (t: Throwable) {
         }
+        // 파일 이름은 stop() 뒤에 읽습니다. 아무 장면도 담지 못했으면 [ScreenRecorder] 가
+        // 이름을 비우고 깨진 파일을 지우기 때문입니다.
+        val savedName = cast?.fileName?.takeIf { it.isNotBlank() } ?: lastName
         isRecording = false
         try {
             projection?.unregisterCallback(projectionCallback)
@@ -226,13 +238,14 @@ class ScreenRecordService : Service() {
 
     private fun notifyRecording(fileName: String, withAudio: Boolean) {
         val text = (if (withAudio) "화면과 앱 소리를 담는 중" else "화면을 담는 중") +
-            " · " + fileName + " · Download 폴더"
+            " · " + fileName + " · 앱 보관함"
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("🔴 화면 녹화 중")
             .setContentText(text)
             .setStyle(
                 Notification.BigTextStyle().bigText(
-                    text + "\n\n끝내려면 아래 ⏹ 정지 를 누르세요. 녹화한 영상은 Download 폴더에 저장됩니다."
+                    text + "\n\n끝내려면 아래 ⏹ 정지 를 누르세요. 녹화한 영상은 앱 보관함의 " +
+                        "Recording 폴더에 저장됩니다(다운로드 탐색기에서 볼 수 있어요)."
                 )
             )
             .setSmallIcon(android.R.drawable.presence_video_online)
@@ -258,7 +271,7 @@ class ScreenRecordService : Service() {
     private fun notifyDone(fileName: String) {
         val notification = Notification.Builder(this, CHANNEL_ID)
             .setContentTitle("녹화를 저장했어요")
-            .setContentText(fileName + " · Download 폴더")
+            .setContentText(fileName + " · 앱 보관함 · Recording")
             .setSmallIcon(android.R.drawable.stat_sys_download_done)
             .setAutoCancel(true)
             .build()

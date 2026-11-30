@@ -58,7 +58,7 @@ object DownloadHelper {
     }
 
     /**
-     * 파일 하나를 내려받기 시작합니다 (v2.1.7).
+     * 파일 하나를 내려받기 시작합니다 (v2.1.7 → v2.1.8).
      * 영상·음원·그 밖의 자료는 나눠 받기 엔진(DownloadService)으로, APK 는 기본 내려받기로 갑니다.
      */
     fun startDirect(activity: Activity, url: String, referer: String, userAgent: String, cookie: String?): Boolean {
@@ -69,19 +69,25 @@ object DownloadHelper {
                 true
             } catch (t: Throwable) {
                 // 전경 서비스를 못 올리는 상황(권한·메모리)에서는 기본 내려받기로 내려갑니다.
-                startWithDownloadManager(activity, url, referer, userAgent, cookie)
+                // v2.1.8 (요구사항 2): 그때도 공용 Download 폴더가 아니라 앱 전용 영역에 넣습니다.
+                startWithDownloadManager(activity, url, referer, userAgent, cookie, privateFile = true)
             }
         }
-        return startWithDownloadManager(activity, url, referer, userAgent, cookie)
+        return startWithDownloadManager(activity, url, referer, userAgent, cookie, privateFile = false)
     }
 
-    /** 안드로이드 기본 내려받기 (APK·비상용). */
+    /**
+     * 안드로이드 기본 내려받기 (APK · 비상용).
+     * [privateFile] 이 true 면 공용 Download 폴더 대신 앱 전용 외부 저장소
+     * (`Android/data/…/files`)에 받아 갤러리·내 파일에 보이지 않게 합니다(v2.1.8).
+     */
     fun startWithDownloadManager(
         activity: Activity,
         url: String,
         referer: String,
         userAgent: String,
-        cookie: String?
+        cookie: String?,
+        privateFile: Boolean = false
     ): Boolean {
         return try {
             val manager = activity.getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
@@ -91,7 +97,11 @@ object DownloadHelper {
             request.setDescription("지니브라우저에서 내려받는 중")
             request.setMimeType(mimeFor(url))
             request.setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-            request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            if (privateFile) {
+                request.setDestinationInExternalFilesDir(activity, null, name)
+            } else {
+                request.setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+            }
             if (referer.isNotBlank()) request.addRequestHeader("Referer", referer)
             if (userAgent.isNotBlank()) request.addRequestHeader("User-Agent", userAgent)
             if (!cookie.isNullOrBlank()) request.addRequestHeader("Cookie", cookie)
