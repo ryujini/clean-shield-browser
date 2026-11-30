@@ -2,6 +2,34 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v2.1.7 새 소식 (⚡ 멀티스레드 · 🔴 화면 녹화 · 여러 파일 동시 · 핀치만으로 배율)
+
+- **⚡ 영상을 여러 갈래로 나눠 더 빨리 받습니다** (`RangeDownloader`, `DownloadService`, `DownloadHelper`)
+  - 서버가 `Accept-Ranges: bytes` 를 알려 주고 파일이 1MB 이상이면 **4~8조각으로 나눠 동시에** 받습니다(크기별로 4/6/8스레드). 조각마다 따로 받아 잇는 대신, 크기를 미리 잡아 둔 임시 파일의 제자리에 각 스레드가 써서 병합 복사가 없습니다.
+  - `Range: bytes=…` 탐색(`probe`)으로 지원 여부와 전체 크기를 먼저 확인하고, 206 이 아니거나 조각 받기가 도중에 실패하면 **자동으로 한 줄기 다운로드로 다시** 받습니다(실패 없이).
+  - 영상·음원·자료 파일은 `DownloadHelper.startDirect` 가 `DownloadService` 로 보냅니다. APK 는 완료 알림 → 설치 화면 흐름을 그대로 쓰려고 안드로이드 기본 내려받기(DownloadManager)로 남겼습니다.
+  - 🛡 설정의 **`⚡ 멀티스레드 고속 다운로드`** 스위치(기본 켜짐, 누르면 즉시 `clean_shield` 프리퍼런스 `multithread_download` 에 저장)로 끌 수 있습니다. 끄면 곧바로 한 줄기로 받습니다.
+  - HLS 조각도 4개씩 미리 받아 차례대로 이어 붙입니다(`SEGMENT_THREADS`).
+- **🧵 여러 파일을 동시에 내려받습니다** (`DownloadService`, `DownloadCenter`, `DownloadsSheet`)
+  - 서비스가 파일마다 스레드를 만들지 않고 **최대 4개 파일을 동시에 받는 고정 스레드 풀**(`DownloadCenter.MAX_PARALLEL_FILES = 4`)을 씁니다. 앞 파일이 끝나기를 기다리지 않고, 한 파일이 끝나도 다른 파일은 계속 받습니다(`running` 카운터가 0 이 될 때만 서비스 종료).
+  - 알림 하나에 받는 중인 파일들을 `InboxStyle` 로 최대 5줄까지 진행률과 함께 보여 주고, 전체 진행률 막대도 함께 그립니다(0.6초에 한 번만 갱신).
+  - 다운로드 탐색기 맨 위에 **파일마다 진행률 막대**가 뜹니다(`renderProgress`, 0.8초마다 갱신). 다 받은 파일이 생기면 목록도 자동으로 새로 그립니다.
+- **🔴 화면 녹화** (`ScreenRecordService`, `ScreenRecorder`)
+  - 🛡 설정의 `🔴 화면 녹화` 를 누르면 안드로이드의 화면 캡처 허용 창이 뜨고, 허용하면 **지금 화면과 앱에서 나는 소리**를 MP4 로 담아 `Download/지니녹화_날짜_시간.mp4` 로 저장합니다(`MediaStore` + `IS_PENDING`).
+  - `MediaProjection` + `MediaCodec`(H.264) + `AudioPlaybackCapture`(API 29+, `AudioRecord`) + AAC + `MediaMuxer` 로 담습니다. MediaRecorder 는 앱 소리(재생 캡처)를 입력으로 받을 수 없어 쓰지 않았습니다.
+  - 앱 소리를 담지 못하는 기기·상황에서는 **화면만 조용히 녹화**합니다(마이크로 주변 소리를 녹음하지 않습니다). 소리 트랙 형식이 늦게 와도 화면이 사라지지 않도록 0.7초만 기다렸다가 합치기를 시작합니다.
+  - 녹화 중에는 전경 서비스 알림에 **⏹ 정지** 단추가 늘 떠 있고(`FOREGROUND_SERVICE_MEDIA_PROJECTION`), 파일 저장이 끝나면 "녹화를 저장했어요" 알림으로 바뀝니다. 화면 공유 표시에서 멈춰도 `MediaProjection.Callback.onStop` 이 정리합니다.
+- **📱 폰 영상을 고를 때 목록 창이 확실히 닫힙니다** (`DownloadsSheet.pickPhoneVideo`, `MainActivity.pickPhoneVideo`)
+  - `📱 폰 영상` 은 이제 **파일 선택기를 열기 전에** `dismiss()` 로 목록 창을 닫고 참조를 비웁니다(`onClosed`). 돌아온 뒤 `openPhoneVideo` 에서도 한 번 더 닫아, 재생을 마치고 돌아와도 뒤에 목록 창이 남지 않습니다.
+  - 자동 검증: `DownloadsSheetTest` — 선택기를 여는 그 순간 이미 창이 닫혀 있는지, 닫힘을 한 번만 알리는지 확인합니다.
+- **🤏 핀치만으로 `원본 ↔ 꽉찬화면 ↔ 8배`** (`PinchZoom`, `PlayerBox.onPinchEnd`, `FullscreenHolder`, `VideoPlayerDialog`)
+  - 웹 전체화면(`MainActivity.FullscreenHolder`)과 앱 안 재생 창(`VideoPlayerDialog`) **양쪽에서 `⛶ 꽉찬화면` 단추를 없앴습니다.**
+  - 벌리는 동안은 손가락을 그대로 따라가고(최대 8배), 손을 떼면 `PinchZoom.snapTarget` 이 `1.0배(원본)` · `꽉찬화면 배율(fillScale)` · 확대 배율 중 알맞은 곳을 골라 `ValueAnimator` 로 200ms 동안 부드럽게 맞춥니다. 오므리면 꽉찬화면을 거쳐 원본으로 돌아옵니다.
+  - 꽉찬화면 배율은 영상 비율과 화면 비율로 계산합니다(`PinchZoom.fillScaleFor`, 16:9 영상이 20:9 화면에 들어오면 최소 1.25배).
+  - 자동 검증: `PinchZoomTest`(배율 규칙 9개) + `PlayerBoxTouchTest` 에 핀치로 꽉찬화면에 맞춰지는지, 8배에서 오므리면 원본으로 돌아오는지 2개를 더했습니다.
+- 자동 테스트: `gradle :app:testDebugUnitTest` **25개 전부 통과** (PlayerBoxTouchTest 8 · PinchZoomTest 9 · RangeDownloaderTest 5 · DownloadsSheetTest 3).
+- 버전: `versionCode = 19`, `versionName = "2.1.7"`. 고정 서명 키(`9d42d778…`)·`GEMINI_API_KEY`(CI secret) 그대로. `REQUEST_INSTALL_PACKAGES` 는 넣지 않았습니다.
+
 ## v2.1.6 새 소식 (탭 유지 · 🕒 최근 본 영상 · 재생 창 터치 전면 수정)
 
 - **🗂 앱을 껐다 켜도 탭이 그대로** (`MainActivity.saveTabSession` / `restoreTabSession`)
