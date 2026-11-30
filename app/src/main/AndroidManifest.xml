@@ -27,6 +27,22 @@
         <intent>
             <action android:name="android.intent.action.TTS_SERVICE" />
         </intent>
+        <!-- v2.2.1 (요구사항 3): 다운로드 폴더를 열 파일 탐색기(내 파일·DocumentsUI)를 찾아보기 위한
+             패키지 가시성. 이게 없으면 Android 11+ 에서 목록이 비어 엉뚱한 앱(크롬 등)에 보냅니다. -->
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data
+                android:host="com.android.externalstorage.documents"
+                android:mimeType="vnd.android.document/directory"
+                android:scheme="content" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW" />
+            <data android:mimeType="resource/folder" />
+        </intent>
+        <intent>
+            <action android:name="android.intent.action.VIEW_DOWNLOADS" />
+        </intent>
     </queries>
 
     <application

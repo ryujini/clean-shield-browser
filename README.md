@@ -2,6 +2,22 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v2.2.1 새 소식 (목록 열 때 앱이 꺼지던 진짜 원인 수정 · 크롬으로 새던 다운로드 목록 · 요정 녹색 아이콘)
+
+v2.2.0 을 실제로 써 보니 **다운로드 목록을 열면 앱이 꺼지는** 일이 남아 있었고, 아이콘은 아직 핑크였습니다. 이번 판에서 셋을 고쳤습니다.
+
+- **💥 목록이 꺼지던 진짜 원인 (NullPointerException)** — `MainActivity`
+  - `TextView(this).apply { … }` 안에서 `handler` 라고만 쓰면 액티비티의 핸들러가 아니라 **그 뷰의 `View.getHandler()`** 가 잡힙니다. `closeAllModals()` 로 창을 닫아 뷰가 화면에서 떨어져 나가면 그 값이 `null` 이 되어, `📁 다운로드 목록 열기` 를 누를 때 `NullPointerException` 으로 앱이 꺼졌습니다(오류 기록 `MainActivity.kt:5038`).
+  - 설정 창(4562행) · 영상 다운로드 창(5038행) · 탭 격자의 `✕`(1704행) 세 곳을 `this@MainActivity.handler` 로 바꿨습니다. `MainActivity` 전체와 다른 파일(`VideoPlayerDialog` · `AiChatDialog` · `FocusRecording` 등)의 같은 모양도 전부 확인해, 뷰 블록 안에서 `handler` 를 쓰는 곳이 더 없다는 것을 테스트로 고정했습니다.
+- **🌐 '다운로드 목록 열기'가 크롬으로 가던 문제** — `DownloadsFolder`, `DownloadService`
+  - 예전에는 `DownloadManager.ACTION_VIEW_DOWNLOADS` 를 **맨 먼저** 보냈는데, 크롬도 그 신호를 받아 자기 다운로드 화면을 열었습니다. 이제 **파일 탐색기(DocumentsUI · 내 파일)를 먼저** 보내고, 크롬 같은 브라우저는 후보에서 빼며, 고른 앱에만(`setPackage`) 인텐트를 보냅니다. Android 11+ 에서도 탐색기를 찾을 수 있게 매니페스트에 `<queries>` 를 넣었습니다.
+  - 다운로드 **완료 알림**을 누르면 크롬이 아니라 지니브라우저가 열리며, 앱 안 다운로드 목록이 바로 펼쳐집니다(`MainActivity.EXTRA_OPEN_DOWNLOADS` · `onNewIntent`).
+- **🧚 설치 아이콘: 핑크 → 요정 녹색**
+  - 런처 아이콘 그림(mipmap 5개 밀도 · `ic_launcher` · `ic_launcher_round` · `ic_launcher_foreground`)의 색만 **에메랄드 몸통 · 민트 날개**로 바꿨습니다. 모양과 안티에일리어싱은 그대로입니다(`tools/recolor_launcher_icon.py`).
+  - 흰 바탕은 그대로라 홈 화면·설치 화면 어디서나 같은 모습입니다.
+- 버전: `versionCode = 23`, `versionName = "2.2.1"` — v2.2.0 위에 덮어 설치할 수 있습니다.
+- 자동 테스트: `gradle :app:testDebugUnitTest` **82개 전부 통과** (새로 13개: `DownloadsFolderV221` 5 · `LauncherIconV221` 6 · `VersionV221` 2 — 아이콘 핑크 잔여 0 · 초록 비율 98% 이상 · 뷰 블록 핸들러 재발 감시 포함).
+
 ## v2.2.0 새 소식 (v2.1.8 의 포커스 녹화·부드러운 전환을 되살리고, 목록이 꺼지던 원인을 막음)
 
 v2.1.9 에서 되돌렸던 v2.1.8 의 기능을 다시 넣었습니다. 이번에는 **다운로드 목록을 열면 앱이 꺼지던 문제**를 코드로 막고 넣었습니다.

@@ -19,8 +19,10 @@ android {
         applicationId = "com.ryujini.cleanshieldbrowser"
         minSdk = 29
         targetSdk = 34
-        versionCode = 22
-        versionName = "2.2.0"
+        // v2.2.1 (요구사항 5): 창을 닫은 뒤 목록을 열 때 나던 종료(NullPointerException)를 고치고,
+        // 다운로드 목록이 크롬으로 가지 않게 하고, 아이콘을 요정 녹색으로 바꾼 판.
+        versionCode = 23
+        versionName = "2.2.1"
 
         // v2.1.0: 지니 AI 가 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 넣습니다.

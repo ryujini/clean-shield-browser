@@ -685,9 +685,19 @@ class DownloadService : Service() {
 
     private fun notifyDone(savedName: String) {
         try {
-            val intent = Intent(DownloadManager.ACTION_VIEW_DOWNLOADS)
+            // v2.2.1 (요구사항 3): 예전에는 `DownloadManager.ACTION_VIEW_DOWNLOADS` 를 보냈습니다.
+            // 그런데 그 신호를 크롬이 가로채 크롬 다운로드 화면이 열렸습니다. 이제는 지니브라우저를
+            // 열면서 '앱 안 다운로드 목록을 펴라'고만 알려 줍니다 (`MainActivity.openDownloadsIfAsked`).
+            val intent = Intent(this, MainActivity::class.java).apply {
+                addFlags(
+                    Intent.FLAG_ACTIVITY_NEW_TASK or
+                        Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                        Intent.FLAG_ACTIVITY_SINGLE_TOP
+                )
+                putExtra(MainActivity.EXTRA_OPEN_DOWNLOADS, true)
+            }
             val pending = PendingIntent.getActivity(
-                this, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                this, 1, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
             val notification = Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("다운로드 완료")

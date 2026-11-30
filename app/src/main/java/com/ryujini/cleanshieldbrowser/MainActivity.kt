@@ -349,6 +349,42 @@ class MainActivity : Activity() {
 
         // v2.1.9: 지난번 실행에서 앱이 예기치 않게 꺼졌다면 그 기록을 보여 줍니다.
         showLastCrashIfAny()
+
+        // v2.2.1 (요구사항 3): 다운로드 완료 알림을 눌러 들어왔으면 앱 안 목록을 바로 엽니다.
+        openDownloadsIfAsked(intent)
+    }
+
+    /**
+     * v2.2.1 (요구사항 3): 이미 앱이 떠 있는 상태에서 완료 알림을 눌렀을 때.
+     * (launchMode=singleTop 이라 onCreate 대신 여기가 불립니다.)
+     */
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        openDownloadsIfAsked(intent)
+    }
+
+    /** 알림이 `open_downloads` 를 들고 왔으면 잠깐 뒤에 앱 안 다운로드 목록을 엽니다. */
+    private fun openDownloadsIfAsked(intent: Intent?) {
+        if (intent == null) return
+        val asked = try {
+            intent.getBooleanExtra(EXTRA_OPEN_DOWNLOADS, false)
+        } catch (t: Throwable) {
+            false
+        }
+        if (!asked) return
+        // 같은 인텐트로 화면을 다시 만들 때 또 열리지 않도록 표시를 지웁니다.
+        try {
+            intent.removeExtra(EXTRA_OPEN_DOWNLOADS)
+        } catch (t: Throwable) {
+        }
+        this@MainActivity.handler.postDelayed({
+            try {
+                showDownloadsList()
+            } catch (t: Throwable) {
+                CrashLog.record(this, t, "완료 알림에서 다운로드 목록 열기")
+            }
+        }, 350)
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
@@ -1701,7 +1737,9 @@ class MainActivity : Activity() {
                 }
                 closeTab(index)
                 // 하나 닫은 뒤에도 격자를 이어서 보여 주어 여러 탭을 연달아 닫을 수 있게 합니다.
-                handler.postDelayed({ if (!isFinishing && !isDestroyed) showTabSwitcher() }, 200)
+                // v2.2.1: 이 코드는 TextView 의 apply 블록 안이라 `handler` 가 View.getHandler() 로
+                // 잡힙니다. 창을 닫으며 뷰가 떨어져 나가면 null 이 되어 앱이 꺼졌습니다.
+                this@MainActivity.handler.postDelayed({ if (!isFinishing && !isDestroyed) showTabSwitcher() }, 200)
             }
         })
 
@@ -4557,9 +4595,11 @@ class MainActivity : Activity() {
             setTextColor(accent)
             setPadding(0, dp(14), 0, dp(4))
             // v2.1.8 (요구사항 1): 목록을 열면서 이 설정 창은 반드시 닫습니다(뒤에 남지 않게).
+            // v2.2.1: 이 블록 안의 `handler` 는 View.getHandler() 입니다. closeAllModals() 로 창이
+            // 닫히며 이 뷰가 떨어져 나가면 null 이 되어, 누를 때마다 앱이 꺼졌습니다.
             setOnClickListener {
                 closeAllModals()
-                handler.post { showDownloadsList() }
+                this@MainActivity.handler.post { showDownloadsList() }
             }
         }
         val allowedInfo = TextView(this).apply {
@@ -5033,9 +5073,10 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.WRAP_CONTENT
             ).apply { bottomMargin = dp(10) }
             // v2.1.8 (요구사항 1): 목록을 열기 전에 이 창을 **반드시** 닫습니다.
+            // v2.2.1: 여기도 View.getHandler() 를 잡고 있었습니다. 창을 닫아 뷰가 떨어지면 null → 앱 종료.
             setOnClickListener {
                 closeAllModals()
-                handler.post { showDownloadsList() }
+                this@MainActivity.handler.post { showDownloadsList() }
             }
         }
         body.addView(folderBtn)
@@ -5892,6 +5933,13 @@ class MainActivity : Activity() {
     }
 
     companion object {
+        /**
+         * v2.2.1 (요구사항 3): 완료 알림에게 '앱 안 다운로드 목록을 열어라' 라고 알려 주는 표시.
+         * 예전에는 `DownloadManager.ACTION_VIEW_DOWNLOADS` 를 보냈는데, 그 신호를 크롬이 받아
+         * 크롬 다운로드 화면이 열렸습니다.
+         */
+        const val EXTRA_OPEN_DOWNLOADS = "open_downloads"
+
         private const val START_ORIGIN = "https://start.clean.shield/"
 
         /** 앱 안 assets 글꼴을 웹페이지에 내주는 주소 (WebViewAssetLoader). */
