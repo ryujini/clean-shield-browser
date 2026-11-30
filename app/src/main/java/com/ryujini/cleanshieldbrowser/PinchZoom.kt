@@ -1,0 +1,75 @@
+package com.ryujini.cleanshieldbrowser
+
+/**
+ * 두 손가락만으로 `원본 → 꽉찬화면 → 최대 8배` 를 오가는 배율 규칙 (v2.1.7, 요구사항 5).
+ *
+ * v2.1.6 까지는 구석에 `⛶ 꽉찬화면` 단추를 두어 눌러서 배율을 돌렸습니다. v2.1.7 부터는
+ * 그 단추를 없애고, **손가락을 벌리고 오므리는 것만으로** 세 단계를 오갑니다.
+ *
+ *  - 1.0배(원본)에서 조금 벌리면 → 꽉찬화면 배율([fillScale])에 딱 맞춰집니다.
+ *  - 꽉찬화면에서 더 벌리면 → 그 배율 그대로 최대 8배까지 커집니다.
+ *  - 8배에서 오므리면 → 꽉찬화면에서 한 번 잠깐 멈춘 듯 맞춰지고, 더 오므리면 1.0배로 돌아옵니다.
+ *
+ * 손을 떼는 순간 어디에 맞출지는 [snapTarget] 이 정합니다. 배율 계산만 하는 순수 함수라
+ * 기기 없이 단위 테스트로도 그대로 확인할 수 있습니다. (PlayerBoxTouchTest)
+ */
+object PinchZoom {
+
+    const val MIN_SCALE = 1f
+    const val MAX_SCALE = 8f
+
+    /** 원본으로 볼지 꽉찬화면으로 볼지 가르는 경계 비율 (꽉찬화면 배율까지의 55%). */
+    private const val TO_ORIGINAL = 0.55f
+
+    /** 꽉찬화면에 맞출지 더 확대한 상태로 둘지 가르는 배수 (꽉찬화면 × 1.35). */
+    private const val TO_FILL = 1.35f
+
+    fun clamp(value: Float): Float {
+        if (!value.isFinite()) return MIN_SCALE
+        return value.coerceIn(MIN_SCALE, MAX_SCALE)
+    }
+
+    /**
+     * 손을 뗄 때 맞출 배율.
+     *
+     * @param zoom 지금 배율
+     * @param fillScale 화면을 꽉 채우는 배율 (영상 비율과 화면 비율로 계산한 값, 보통 1.2~1.6)
+     */
+    fun snapTarget(zoom: Float, fillScale: Float): Float {
+        val z = clamp(zoom)
+        if (z <= 1.02f) return MIN_SCALE
+        val fill = fillScale.coerceIn(1.05f, MAX_SCALE)
+        // 원본과 꽉찬화면 사이에서 조금만 움직였으면 원본으로 돌아갑니다.
+        if (z < MIN_SCALE + (fill - MIN_SCALE) * TO_ORIGINAL) return MIN_SCALE
+        // 꽉찬화면 언저리면 꽉찬화면에 맞춥니다(최대 배율 근처는 그대로).
+        if (z < fill * TO_FILL && z < MAX_SCALE * 0.9f) return fill
+        return z
+    }
+
+    /** 두 손가락을 벌리던 중의 다음 배율(8배를 넘지 않게). */
+    fun duringPinch(zoom: Float, factor: Float): Float {
+        if (!factor.isFinite() || factor <= 0f) return clamp(zoom)
+        return clamp(zoom * factor)
+    }
+
+    /** 화면 비율과 영상 비율로 "꽉찬화면" 배율을 계산합니다(레터박스 기준). */
+    fun fillScaleFor(holderWidth: Float, holderHeight: Float, videoAspect: Float): Float {
+        val w = holderWidth.coerceAtLeast(1f)
+        val h = holderHeight.coerceAtLeast(1f)
+        val aspect = if (videoAspect.isFinite() && videoAspect > 0.01f) videoAspect else 16f / 9f
+        val holderRatio = w / h
+        val fittedW: Float
+        val fittedH: Float
+        if (aspect >= holderRatio) {
+            fittedW = w
+            fittedH = w / aspect
+        } else {
+            fittedH = h
+            fittedW = h * aspect
+        }
+        var fill = maxOf(w / fittedW.coerceAtLeast(1f), h / fittedH.coerceAtLeast(1f))
+        // 16:9 영상이 20:9 처럼 긴 화면에 들어오면 1.25배보다 작게 잡히지 않게 합니다.
+        if (aspect in 1.5f..2.0f && holderRatio > 1.9f && fill < 1.25f) fill = 1.25f
+        return fill.coerceIn(MIN_SCALE, MAX_SCALE)
+    }
+}

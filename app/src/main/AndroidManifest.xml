@@ -9,6 +9,11 @@
     <!-- 유튜브 백그라운드 재생: 화면이 꺼져도 앱이 얼지 않도록 전경 서비스 + WakeLock -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK" />
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- v2.1.7 (요구사항 2): 화면 녹화. 전경 서비스 + 화면 캡처(MediaProjection).
+         앱이 내는 소리를 함께 담으려면 재생 캡처에 RECORD_AUDIO 가 필요합니다.
+         (설치를 막거나 Play 프로텍트 경고를 부르는 권한이 아니라, 필요할 때 묻는 일반 권한입니다.) -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <!-- 앱 안 다운로드 목록: Android 12 이하에서 Download 폴더를 읽기 위해 필요한 권한만 받습니다. -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -60,6 +65,12 @@
             android:name=".MediaPlayService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!-- v2.1.7 (요구사항 2): 화면 녹화. MediaProjection 은 전경 서비스에서만 캡처할 수 있습니다. -->
+        <service
+            android:name=".ScreenRecordService"
+            android:exported="false"
+            android:foregroundServiceType="mediaProjection" />
 
         <!-- 다운로드 목록에서 받아 둔 파일을 열기·공유할 때 쓰는 content:// 통로 -->
         <provider

@@ -19,37 +19,90 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.net.URI
+import java.util.concurrent.Callable
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import javax.crypto.Cipher
 import javax.crypto.spec.IvParameterSpec
 import javax.crypto.spec.SecretKeySpec
 
 /**
- * Downloads HLS (.m3u8) streams: picks the highest-bandwidth variant, decrypts AES-128
- * segments when the playlist asks for it, concatenates the segments and saves the result in
- * the public Download folder through MediaStore, with a progress notification.
+ * 영상·파일 내려받기 서비스 (v1.4.0 → v2.1.7).
  *
- * Everything runs in a foreground service so the download survives leaving the app.
+ * 두 가지를 한 서비스가 맡습니다.
+ *  - **HLS (.m3u8) 스트림**: 가장 좋은 화질을 고르고, AES-128 로 잠긴 조각은 풀어서 이어 붙인 뒤
+ *    Download 폴더에 MP4/TS 로 저장합니다.
+ *  - **일반 파일 (mp4/webm/mkv/음원 등)**: 새로 생긴 [RangeDownloader] 로 내려받습니다.
+ *
+ * v2.1.7 의 세 가지 변화 (요구사항 1·3):
+ *  - ⚡ **멀티스레드**: 서버가 `Accept-Ranges: bytes` 를 알려 주면 4~8조각으로 나눠 동시에 받습니다.
+ *    안 되는 서버는 자동으로 한 줄기로 내려갑니다. 🛡 설정의 스위치로 끌 수 있습니다.
+ *  - 🧵 **여러 파일 동시에**: 파일마다 스레드를 따로 두지 않고 **최대 4개 파일을 동시에** 받는
+ *    고정 스레드 풀을 씁니다. 앞 파일이 끝나기를 기다리지 않습니다.
+ *  - 📊 **진행률 알림·목록**: 알림 하나에 받는 중인 파일들을 줄줄이 보여 주고, 앱 안 다운로드
+ *    탐색기가 [DownloadCenter] 를 읽어 파일마다 진행률 막대를 그립니다.
+ *
+ * 모두 전경 서비스에서 돌기 때문에 앱을 나가도 이어집니다.
  */
 class DownloadService : Service() {
 
     companion object {
         private const val CHANNEL_ID = "clean_shield_downloads"
-        private const val NOTIF_PROGRESS = 4201
-        private const val NOTIF_DONE = 4202
+        private const val NOTIF_SUMMARY = 4201
+        private const val NOTIF_DONE_BASE = 4300
         private const val EXTRA_URL = "url"
         private const val EXTRA_PAGE = "page"
         private const val EXTRA_UA = "ua"
         private const val EXTRA_COOKIE = "cookie"
         private const val EXTRA_NAME = "name"
+        private const val EXTRA_KIND = "kind"
 
+        const val KIND_HLS = "hls"
+        const val KIND_DIRECT = "direct"
+
+        /** 🛡 설정의 ⚡ 멀티스레드 스위치 (기본 켜짐, v2.1.7). */
+        const val PREF_MULTI_THREAD = "multithread_download"
+
+        /** HLS 조각을 한꺼번에 몇 개까지 미리 받을지. */
+        private const val SEGMENT_THREADS = 4
+
+        /** HLS 스트림을 원래 이름 그대로(확장자 유지) 저장합니다. */
         fun start(ctx: Context, url: String, page: String, userAgent: String, cookie: String?, name: String) {
+            enqueue(ctx, url, page, userAgent, cookie, name, KIND_HLS)
+        }
+
+        /** 일반 파일(mp4·mkv·음원 등)을 나눠 받기 엔진으로 받습니다 (v2.1.7). */
+        fun startDirect(ctx: Context, url: String, page: String, userAgent: String, cookie: String?, name: String) {
+            enqueue(ctx, url, page, userAgent, cookie, name, KIND_DIRECT)
+        }
+
+        fun isMultiThreadOn(ctx: Context): Boolean {
+            return try {
+                ctx.getSharedPreferences("clean_shield", Context.MODE_PRIVATE)
+                    .getBoolean(PREF_MULTI_THREAD, true)
+            } catch (t: Throwable) {
+                true
+            }
+        }
+
+        private fun enqueue(
+            ctx: Context,
+            url: String,
+            page: String,
+            userAgent: String,
+            cookie: String?,
+            name: String,
+            kind: String
+        ) {
             val intent = Intent(ctx, DownloadService::class.java).apply {
                 putExtra(EXTRA_URL, url)
                 putExtra(EXTRA_PAGE, page)
                 putExtra(EXTRA_UA, userAgent)
                 putExtra(EXTRA_COOKIE, cookie ?: "")
                 putExtra(EXTRA_NAME, name)
+                putExtra(EXTRA_KIND, kind)
             }
             ctx.startForegroundService(intent)
         }
@@ -65,49 +118,105 @@ class DownloadService : Service() {
             .build()
     }
 
-    private var referer: String = ""
-    private var userAgent: String = ""
-    private var cookie: String = ""
+    /** 파일 최대 4개를 동시에 받는 스레드 풀 (요구사항 3). */
+    private val filePool = Executors.newFixedThreadPool(DownloadCenter.MAX_PARALLEL_FILES)
+
+    private val running = AtomicInteger(0)
+    private var foregroundStarted = false
+    private var lastSummaryAt = 0L
+    private var doneCounter = 0
 
     override fun onBind(intent: Intent?): IBinder? = null
 
-    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        if (intent == null) {
-            stopSelf()
-            return START_NOT_STICKY
-        }
-        val url = intent.getStringExtra(EXTRA_URL) ?: ""
-        referer = intent.getStringExtra(EXTRA_PAGE) ?: ""
-        userAgent = intent.getStringExtra(EXTRA_UA) ?: ""
-        cookie = intent.getStringExtra(EXTRA_COOKIE) ?: ""
-        val name = intent.getStringExtra(EXTRA_NAME) ?: "video"
-
+    override fun onCreate() {
+        super.onCreate()
         createChannel()
-        startForeground(NOTIF_PROGRESS, progressNotification("영상 준비 중…", 0))
+    }
 
-        if (url.isEmpty()) {
-            finishWithError("주소가 비어 있어요")
+    override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        if (intent == null) return START_NOT_STICKY
+
+        // 첫 파일이면 곧바로 전경 서비스로 올립니다(안드로이드가 5초 안에 요구합니다).
+        if (!foregroundStarted) {
+            foregroundStarted = true
+            try {
+                startForeground(NOTIF_SUMMARY, summaryNotification())
+            } catch (t: Throwable) {
+            }
+        }
+
+        val url = intent.getStringExtra(EXTRA_URL) ?: ""
+        val referer = intent.getStringExtra(EXTRA_PAGE) ?: ""
+        val userAgent = intent.getStringExtra(EXTRA_UA) ?: ""
+        val cookie = intent.getStringExtra(EXTRA_COOKIE) ?: ""
+        val name = intent.getStringExtra(EXTRA_NAME) ?: "video"
+        val kind = intent.getStringExtra(EXTRA_KIND) ?: KIND_HLS
+
+        val id = DownloadCenter.newJobId()
+        val job = DownloadCenter.Job(id = id, url = url, name = name)
+        DownloadCenter.add(job)
+
+        if (url.isBlank()) {
+            DownloadCenter.finish(id, false, "주소가 비어 있어요")
+            afterJob()
             return START_NOT_STICKY
         }
 
-        Thread {
-            try {
-                val saved = runDownload(url, name)
-                notifyDone(saved)
-            } catch (t: Throwable) {
-                finishWithError(t.message ?: "다운로드에 실패했어요")
-            } finally {
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
+        running.incrementAndGet()
+        try {
+            filePool.execute {
+                try {
+                    val saved = if (kind == KIND_DIRECT) {
+                        runDirect(url, name, referer, userAgent, cookie, id)
+                    } else {
+                        runDownload(url, name, referer, userAgent, cookie, id)
+                    }
+                    DownloadCenter.finish(id, true, saved)
+                    notifyDone(saved)
+                } catch (t: Throwable) {
+                    val message = t.message ?: "다운로드에 실패했어요"
+                    DownloadCenter.finish(id, false, message)
+                    finishWithError(name, message)
+                } finally {
+                    afterJob()
+                }
             }
-        }.start()
-
+        } catch (t: Throwable) {
+            running.decrementAndGet()
+            DownloadCenter.finish(id, false, "다운로드를 시작하지 못했어요")
+            afterJob()
+        }
+        notifySummary(force = true)
         return START_NOT_STICKY
+    }
+
+    override fun onDestroy() {
+        try {
+            filePool.shutdownNow()
+        } catch (t: Throwable) {
+        }
+        super.onDestroy()
+    }
+
+    /** 한 파일이 끝났을 때: 남은 파일이 없으면 서비스를 내리고, 있으면 알림만 고칩니다. */
+    private fun afterJob() {
+        val left = running.decrementAndGet()
+        if (left <= 0) {
+            running.set(0)
+            notifySummary(force = true)
+            try {
+                stopForeground(STOP_FOREGROUND_REMOVE)
+            } catch (t: Throwable) {
+            }
+            stopSelf()
+        } else {
+            notifySummary(force = true)
+        }
     }
 
     // ---------------------------------------------------------------- network helpers
 
-    private fun requestHeaders(): Headers {
+    private fun requestHeaders(referer: String, userAgent: String, cookie: String): Headers {
         val builder = Headers.Builder()
         if (referer.isNotBlank()) builder.add("Referer", referer)
         if (userAgent.isNotBlank()) builder.add("User-Agent", userAgent)
@@ -115,8 +224,8 @@ class DownloadService : Service() {
         return builder.build()
     }
 
-    private fun getBytes(url: String): ByteArray {
-        val request = Request.Builder().url(url).headers(requestHeaders()).build()
+    private fun getBytes(url: String, headers: Headers): ByteArray {
+        val request = Request.Builder().url(url).headers(headers).build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 throw RuntimeException("HTTP " + response.code + " · " + shorten(url))
@@ -125,8 +234,8 @@ class DownloadService : Service() {
         }
     }
 
-    private fun getText(url: String): Pair<String, String> {
-        val request = Request.Builder().url(url).headers(requestHeaders()).build()
+    private fun getText(url: String, headers: Headers): Pair<String, String> {
+        val request = Request.Builder().url(url).headers(headers).build()
         client.newCall(request).execute().use { response ->
             if (!response.isSuccessful) {
                 throw RuntimeException("HTTP " + response.code + " · " + shorten(url))
@@ -136,32 +245,103 @@ class DownloadService : Service() {
         }
     }
 
-    // ---------------------------------------------------------------- download
+    // ---------------------------------------------------------------- 일반 파일 (멀티스레드)
 
-    private fun runDownload(startUrl: String, baseName: String): String {
-        var playlistUrl = startUrl
-        var pair = getText(startUrl)
+    /**
+     * mp4·mkv·음원 같은 **일반 파일**을 받습니다 (v2.1.7, 요구사항 1).
+     * 서버가 나눠 받기를 허용하면 4~8스레드로, 아니면 한 줄기로 받고 Download 폴더에 저장합니다.
+     */
+    private fun runDirect(
+        url: String,
+        baseName: String,
+        referer: String,
+        userAgent: String,
+        cookie: String,
+        id: Long
+    ): String {
+        val headers = requestHeaders(referer, userAgent, cookie)
+        val multiThread = isMultiThreadOn(this)
+        val tmp = File(cacheDir, "cs_direct_" + id + ".part")
+        try {
+            val threads = if (multiThread) RangeDownloader.MAX_THREADS else 1
+            val received = RangeDownloader.download(
+                client, url, headers, tmp, multiThread, threads
+            ) { bytes, total ->
+                DownloadCenter.update(id, bytes = bytes, total = total)
+                notifySummary()
+            }
+            if (received == 0L && (!tmp.exists() || tmp.length() == 0L)) {
+                throw RuntimeException("내려받은 내용이 없어요")
+            }
+            val mime = DownloadHelper.mimeFor(url)
+            val fileName = ensureExtension(baseName, extensionFor(mime, url))
+            val saved = save(tmp, fileName, mime) ?: throw RuntimeException("다운로드 폴더에 저장하지 못했어요")
+            return saved
+        } finally {
+            try {
+                tmp.delete()
+            } catch (t: Throwable) {
+            }
+        }
+    }
+
+    private fun extensionFor(mime: String, url: String): String {
+        val fromUrl = url.substringBefore('?').substringBefore('#').substringAfterLast('.', "")
+        if (fromUrl.length in 2..5) return "." + fromUrl.lowercase()
+        return when {
+            mime == "video/webm" -> ".webm"
+            mime == "video/x-matroska" -> ".mkv"
+            mime == "audio/mpeg" -> ".mp3"
+            mime == "audio/mp4" -> ".m4a"
+            else -> ".mp4"
+        }
+    }
+
+    // ---------------------------------------------------------------- HLS
+
+    private fun runDownload(
+        startUrl: String,
+        baseName: String,
+        referer: String,
+        userAgent: String,
+        cookie: String,
+        id: Long
+    ): String {
+        val headers = requestHeaders(referer, userAgent, cookie)
+        var pair = getText(startUrl, headers)
         var text = pair.first
-        playlistUrl = pair.second
+        var playlistUrl = pair.second
 
         var level = 0
         while (text.contains("#EXT-X-STREAM-INF") && level < 3) {
             val best = pickBestVariant(text, playlistUrl) ?: break
-            pair = getText(best)
+            pair = getText(best, headers)
             text = pair.first
             playlistUrl = pair.second
             level++
         }
 
         if (!text.contains("#EXTINF") && !text.contains("#EXT-X-MAP")) {
-            // Not really a playlist (some servers serve mp4 behind an .m3u8 name).
-            val bytes = getBytes(startUrl)
-            val tmp = File(cacheDir, "cs_raw_" + System.currentTimeMillis() + ".part")
-            FileOutputStream(tmp).use { out -> out.write(bytes) }
-            val mime = DownloadHelper.mimeFor(baseName)
-            val saved = save(tmp, ensureExtension(baseName, ".mp4"), mime) ?: "video_" + System.currentTimeMillis() + ".mp4"
-            tmp.delete()
-            return saved
+            // 재생목록이 아니라 .m3u8 이름을 단 파일(mp4 등)입니다: 나눠 받기 엔진으로 받습니다.
+            val tmp = File(cacheDir, "cs_raw_" + id + ".part")
+            try {
+                val multiThread = isMultiThreadOn(this)
+                RangeDownloader.download(
+                    client, playlistUrl, headers, tmp, multiThread, RangeDownloader.MAX_THREADS
+                ) { bytes, total ->
+                    DownloadCenter.update(id, bytes = bytes, total = total)
+                    notifySummary()
+                }
+                val mime = DownloadHelper.mimeFor(baseName)
+                val saved = save(tmp, ensureExtension(baseName, ".mp4"), mime)
+                    ?: throw RuntimeException("다운로드 폴더에 저장하지 못했어요")
+                return saved
+            } finally {
+                try {
+                    tmp.delete()
+                } catch (t: Throwable) {
+                }
+            }
         }
 
         val parsed = parseMediaPlaylist(text, playlistUrl)
@@ -170,31 +350,53 @@ class DownloadService : Service() {
             throw RuntimeException("이 영상은 사이트에서 암호화해 보내는 스트림이라 저장할 수 없어요")
         }
 
-        val tmp = File(cacheDir, "cs_hls_" + System.currentTimeMillis() + ".part")
-        val keyCache = HashMap<String, ByteArray>()
+        val tmp = File(cacheDir, "cs_hls_" + id + ".part")
+        val keyCache = ConcurrentHashMap<String, ByteArray>()
+        val total = parsed.segments.size
         var written = 0
 
-        FileOutputStream(tmp).use { out ->
-            if (parsed.mapUri != null) {
-                val initBytes = getBytes(parsed.mapUri)
-                out.write(initBytes)
-            }
-            for ((index, segment) in parsed.segments.withIndex()) {
-                var data = getBytes(segment.uri)
-                if (segment.keyUri != null) {
-                    val resolvedKey = resolve(playlistUrl, segment.keyUri)
-                    val key = keyCache.getOrPut(resolvedKey) { getBytes(resolvedKey) }
-                    if (key.size != 16) {
-                        throw RuntimeException("이 영상은 암호화되어 저장할 수 없어요 (열쇠 형식이 달라요)")
+        // v2.1.7: 조각을 4개씩 미리 받아 두고 차례대로 씁니다(요구사항 1의 멀티스레드).
+        val segmentPool = Executors.newFixedThreadPool(SEGMENT_THREADS)
+        try {
+            FileOutputStream(tmp).use { out ->
+                if (parsed.mapUri != null) {
+                    out.write(getBytes(parsed.mapUri, headers))
+                }
+                var index = 0
+                while (index < total) {
+                    val end = minOf(index + SEGMENT_THREADS, total)
+                    val tasks = ArrayList<Callable<ByteArray>>(end - index)
+                    for (i in index until end) {
+                        val segment = parsed.segments[i]
+                        tasks.add(Callable {
+                            var data = getBytes(segment.uri, headers)
+                            if (segment.keyUri != null) {
+                                val resolvedKey = resolve(playlistUrl, segment.keyUri)
+                                val key = keyCache[resolvedKey] ?: getBytes(resolvedKey, headers).also {
+                                    keyCache[resolvedKey] = it
+                                }
+                                if (key.size != 16) {
+                                    throw RuntimeException("이 영상은 암호화되어 저장할 수 없어요 (열쇠 형식이 달라요)")
+                                }
+                                data = decrypt(data, key, deriveIv(segment.iv, segment.sequence))
+                            }
+                            data
+                        })
                     }
-                    data = decrypt(data, key, deriveIv(segment.iv, segment.sequence))
+                    val fetched = segmentPool.invokeAll(tasks)
+                    for (future in fetched) {
+                        out.write(future.get())
+                        written++
+                        DownloadCenter.update(id, bytes = written.toLong(), total = total.toLong())
+                        updateProgress(id, written, total)
+                    }
+                    index = end
                 }
-                out.write(data)
-                written = index + 1
-                if (written % 2 == 0 || written == parsed.segments.size) {
-                    val percent = (written * 100) / parsed.segments.size
-                    updateProgress(percent, written, parsed.segments.size)
-                }
+            }
+        } finally {
+            try {
+                segmentPool.shutdownNow()
+            } catch (t: Throwable) {
             }
         }
 
@@ -203,14 +405,17 @@ class DownloadService : Service() {
         val mime = if (isMp4) "video/mp4" else "video/mp2t"
         val fileName = ensureExtension(baseName, extension)
         val saved = save(tmp, fileName, mime)
-        tmp.delete()
+        try {
+            tmp.delete()
+        } catch (t: Throwable) {
+        }
         if (saved == null) throw RuntimeException("다운로드 폴더에 저장하지 못했어요")
         return saved
     }
 
     private fun ensureExtension(name: String, extension: String): String {
         val lower = name.lowercase()
-        val known = listOf(".mp4", ".ts", ".mkv", ".webm")
+        val known = listOf(".mp4", ".ts", ".mkv", ".webm", ".mp3", ".m4a", ".aac", ".mov", ".avi", ".flv", ".wmv")
         if (known.any { lower.endsWith(it) }) return name
         if (lower.endsWith(".m3u8")) return name.dropLast(5) + extension
         return name + extension
@@ -427,33 +632,63 @@ class DownloadService : Service() {
         manager.createNotificationChannel(channel)
     }
 
-    private fun progressNotification(text: String, percent: Int): Notification {
-        return Notification.Builder(this, CHANNEL_ID)
-            .setContentTitle("영상 다운로드")
-            .setContentText(text)
+    /**
+     * 받는 중인 파일들을 한 알림에 모아 보여 줍니다 (v2.1.7, 요구사항 3).
+     * 파일이 하나면 "이름 · 45%", 여럿이면 최대 5줄까지 줄줄이 적습니다.
+     */
+    private fun summaryNotification(): Notification {
+        val builder = Notification.Builder(this, CHANNEL_ID)
+            .setContentTitle("지니브라우저 다운로드")
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setProgress(100, percent.coerceIn(0, 100), false)
-            .build()
+
+        val jobs = DownloadCenter.active()
+        if (jobs.isEmpty()) {
+            builder.setContentText("마무리 중…")
+            builder.setProgress(100, 0, true)
+            return builder.build()
+        }
+        val totalBytes = jobs.sumOf { job -> if (job.total > 0L) job.total else 0L }
+        val doneBytes = jobs.sumOf { job -> if (job.total > 0L) job.bytes else 0L }
+        val many = jobs.size > 1
+        builder.setContentText(
+            if (many) jobs.size.toString() + "개 파일을 동시에 내려받는 중" else DownloadCenter.progressText(jobs[0])
+        )
+        if (totalBytes > 0L) {
+            val percent = ((doneBytes * 100L) / totalBytes).toInt().coerceIn(0, 100)
+            builder.setProgress(100, percent, false)
+        } else {
+            builder.setProgress(100, 0, true)
+        }
+        val style = Notification.InboxStyle()
+        for ((index, job) in jobs.withIndex()) {
+            if (index >= 5) {
+                style.addLine("… 외 " + (jobs.size - 5) + "개")
+                break
+            }
+            style.addLine(job.name + " · " + DownloadCenter.progressText(job))
+        }
+        builder.setStyle(style)
+        return builder.build()
     }
 
-    private fun updateProgress(percent: Int, done: Int, total: Int) {
+    /** 진행률 알림은 0.6초에 한 번만 고칩니다(여러 파일이 동시에 고치기 때문). */
+    private fun notifySummary(force: Boolean = false) {
+        val now = System.currentTimeMillis()
+        if (!force && now - lastSummaryAt < 600L) return
+        lastSummaryAt = now
         try {
-            val manager = getSystemService(NotificationManager::class.java)
-            manager.notify(NOTIF_PROGRESS, progressNotification(done.toString() + " / " + total + " 조각 (" + percent + "%)", percent))
-            if (done == total) refreshLastProgress(percent)
+            getSystemService(NotificationManager::class.java).notify(NOTIF_SUMMARY, summaryNotification())
         } catch (t: Throwable) {
-            // notification failures must never stop the download
+            // 알림 실패가 다운로드를 멈추면 안 됩니다.
         }
     }
 
-    private fun refreshLastProgress(percent: Int) {
-        try {
-            getSystemService(NotificationManager::class.java)
-                .notify(NOTIF_PROGRESS, progressNotification("마무리 중…", percent))
-        } catch (t: Throwable) {
-        }
+    /** HLS 조각 진행률(몇 조각 중 몇 조각)을 알림에 적습니다. */
+    private fun updateProgress(id: Long, done: Int, total: Int) {
+        DownloadCenter.update(id, note = done.toString() + " / " + total + " 조각")
+        notifySummary()
     }
 
     private fun notifyDone(savedName: String) {
@@ -469,20 +704,22 @@ class DownloadService : Service() {
                 .setAutoCancel(true)
                 .setContentIntent(pending)
                 .build()
-            getSystemService(NotificationManager::class.java).notify(NOTIF_DONE, notification)
+            val id = NOTIF_DONE_BASE + (doneCounter++ % 40)
+            getSystemService(NotificationManager::class.java).notify(id, notification)
         } catch (t: Throwable) {
         }
     }
 
-    private fun finishWithError(message: String) {
+    private fun finishWithError(name: String, message: String) {
         try {
             val notification = Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("다운로드 실패")
-                .setContentText(message)
+                .setContentText(name + " · " + message)
                 .setSmallIcon(android.R.drawable.stat_notify_error)
                 .setAutoCancel(true)
                 .build()
-            getSystemService(NotificationManager::class.java).notify(NOTIF_DONE, notification)
+            val id = NOTIF_DONE_BASE + (doneCounter++ % 40)
+            getSystemService(NotificationManager::class.java).notify(id, notification)
         } catch (t: Throwable) {
         }
     }

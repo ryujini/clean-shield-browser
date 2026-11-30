@@ -43,6 +43,13 @@ class PlayerBox(context: Context) : FrameLayout(context) {
     /** 두 손가락으로 벌리거나 오므렸을 때의 배율(1보다 크면 확대). */
     var onZoom: ((Float) -> Unit)? = null
 
+    /**
+     * 두 손가락을 다 떼었을 때 (v2.1.7, 요구사항 5).
+     * 재생 창은 이때 [PinchZoom.snapTarget] 으로 `원본 · 꽉찬화면 · 최대 8배` 중 알맞은 배율로
+     * 부드럽게 맞춥니다.
+     */
+    var onPinchEnd: (() -> Unit)? = null
+
     /** 확대한 영상을 끌어 옮길 때의 이동 거리(px). */
     var onPan: ((Float, Float) -> Unit)? = null
 
@@ -77,6 +84,9 @@ class PlayerBox(context: Context) : FrameLayout(context) {
 
     /** 이번 손짓에서 두 손가락 확대를 했는지 (손을 뗄 때 톡으로 오해하지 않게). */
     private var pinched = false
+
+    /** 이번 손짓에서 [onPinchEnd] 를 이미 알렸는지 (안드로이드가 두 번 알려도 한 번만). */
+    private var pinchEndNotified = false
     private var pinchX = 0f
     private var pinchY = 0f
 
@@ -122,6 +132,12 @@ class PlayerBox(context: Context) : FrameLayout(context) {
 
             override fun onScaleEnd(detector: ScaleGestureDetector) {
                 pinched = true
+                // v2.1.7: 손을 뗀 순간 원본/꽉찬화면/확대 중 알맞은 배율로 맞춥니다.
+                // 안드로이드가 한 손짓에 두 번 알려 오므로 한 번만 부릅니다.
+                if (!pinchEndNotified) {
+                    pinchEndNotified = true
+                    onPinchEnd?.invoke()
+                }
             }
         }
     ).apply { isQuickScaleEnabled = false }
@@ -178,6 +194,7 @@ class PlayerBox(context: Context) : FrameLayout(context) {
                 side = 0
                 dragging = false
                 pinched = false
+                pinchEndNotified = false
                 maxMove = 0f
                 downAt = ev.eventTime
                 startX = ev.x

@@ -19,8 +19,8 @@ android {
         applicationId = "com.ryujini.cleanshieldbrowser"
         minSdk = 29
         targetSdk = 34
-        versionCode = 18
-        versionName = "2.1.6"
+        versionCode = 19
+        versionName = "2.1.7"
 
         // v2.1.0: 지니 AI 가 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 넣습니다.
@@ -78,6 +78,10 @@ android {
             val tmp = layout.buildDirectory.dir("test-tmp").get().asFile.apply { mkdirs() }
             it.systemProperty("java.io.tmpdir", tmp.absolutePath)
             it.systemProperty("user.home", tmp.absolutePath)
+            // v2.1.7: 이 개발 환경은 프로세스 수 한도가 낮아, 테스트 JVM 하나만 띄웁니다.
+            it.maxHeapSize = "1024m"
+            it.maxParallelForks = 1
+            it.forkEvery = 0
         }
     }
 

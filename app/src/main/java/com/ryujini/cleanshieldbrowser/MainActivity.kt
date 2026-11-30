@@ -17,6 +17,7 @@ import android.graphics.RenderEffect
 import android.graphics.Shader
 import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.media.projection.MediaProjectionManager
 import android.net.Uri
 import android.net.http.SslError
 import android.os.Build
@@ -212,6 +213,12 @@ class MainActivity : Activity() {
     /** v2.0.0: 읽어 주기가 본문을 요약해서 읽을지 (기본 켜짐). */
     private var ttsSummaryOn = true
 
+    /** v2.1.7 (요구사항 1): ⚡ 멀티스레드 고속 다운로드 (기본 켜짐). */
+    private var multiThreadDownloadOn = true
+
+    /** v2.1.7 (요구사항 2): 화면 녹화에 앱 소리도 담을 수 있는지(마이크 권한 허용 여부). */
+    private var recordAudioAllowed = true
+
     /** v2.0.0: 취침 타이머 콤보 박스가 처음 값을 고르는 중인지 (알림이 잘못 뜨지 않게). */
     private var sleepSpinnerReady = false
     private var sleepSpinnerIndex = 0
@@ -285,6 +292,7 @@ class MainActivity : Activity() {
         sniBypassOn = prefs.getBoolean("snibypass", true)
         swipeBackOn = prefs.getBoolean("swipeback", true)
         ttsSummaryOn = prefs.getBoolean("tts_summary", true)
+        multiThreadDownloadOn = prefs.getBoolean(DownloadService.PREF_MULTI_THREAD, true)
         prefs.getStringSet("allowed_hosts", null)?.let { allowedHosts.addAll(it) }
 
         window.statusBarColor = barBg
@@ -2062,8 +2070,8 @@ class MainActivity : Activity() {
             customView = view
             customViewCallback = callback
 
-            // 영상 위에 손가락 두 개로 확대(최대 5배)·한 손가락 이동, 그리고 구석의
-            // "꽉찬화면" 단추를 얹습니다 (v1.6.0, 요청 2).
+            // 영상 위에 손가락 두 개로 확대(최대 8배)·한 손가락 이동을 얹습니다.
+            // v2.1.7 (요구사항 5): 구석의 `꽉찬화면` 단추는 없앴습니다.
             val holder = FullscreenHolder(this@MainActivity)
             holder.setBackgroundColor(Color.BLACK)
             holder.addView(
@@ -2073,9 +2081,10 @@ class MainActivity : Activity() {
                     ViewGroup.LayoutParams.MATCH_PARENT
                 )
             )
-            holder.addView(zoomPill(holder))
+            // v2.1.7 (요구사항 5): 구석의 `⛶ 꽉찬화면` 단추 없이 두 손가락만으로 배율을 바꿉니다.
             // v2.1.3 (요청 6): 재생 초반에 뜨는 넷플릭스 스타일 `오프닝 건너뛰기` 단추.
             holder.addView(fullscreenSkipButton())
+            holder.bindVideo(view)
             fullscreenHolder = holder
             contentHolder.addView(
                 holder,
@@ -2234,6 +2243,10 @@ class MainActivity : Activity() {
     }
 
     private fun exitFullscreen() {
+        try {
+            fullscreenHolder?.let { holder -> holder.cancelZoomAnimation() }
+        } catch (t: Throwable) {
+        }
         val holder = fullscreenHolder ?: return
         stopFullscreenWatch()
         // v2.1.4: 전체 화면을 나가면 자동 PiP 도 끕니다 (재생 창이 떠 있으면 그쪽 설정을 지킵니다).
@@ -2648,7 +2661,9 @@ class MainActivity : Activity() {
         private var lastX = 0f
         private var lastY = 0f
         private var moving = false
-        private var step = 0
+
+        /** v2.1.7: 손을 뗀 뒤 배율을 부드럽게 옮기는 애니메이션. */
+        private var zoomAnim: android.animation.ValueAnimator? = null
 
         // v2.1.2: 짧은 누르기(사이트에 그대로 넘길지)를 가늠하려고 두는 값들.
         private var downAt = 0L
@@ -2660,8 +2675,6 @@ class MainActivity : Activity() {
         private var pinched = false
 
         private var videoView: View? = null
-        private var pill: TextView? = null
-        private var pendingFill = false
 
         /**
          * v1.9.0: `꽉찬화면` 배율(1.25~1.35배). 이 배율까지는 한 손가락 위아래로
@@ -2685,42 +2698,6 @@ class MainActivity : Activity() {
                 hud?.visibility = View.GONE
             } catch (t: Throwable) {
             }
-        }
-
-        /**
-         * v2.1.2: 배율 단추는 계속 떠 있지 않고 2초 뒤에 스르르 사라집니다.
-         * 전체 화면에 들어올 때·확대할 때·단추를 누를 때·화면을 짧게 누를 때만 잠깐 보입니다.
-         */
-        private val pillHide = Runnable {
-            val label = pill ?: return@Runnable
-            try {
-                label.animate().cancel()
-                label.animate().alpha(0f).setDuration(180).withEndAction(Runnable {
-                    try {
-                        if (label.alpha < 0.05f) label.visibility = View.GONE
-                    } catch (t: Throwable) {
-                    }
-                }).start()
-            } catch (t: Throwable) {
-                try {
-                    label.visibility = View.GONE
-                } catch (t2: Throwable) {
-                }
-            }
-        }
-
-        /** 배율 단추를 잠깐 보여 주고 2초 뒤에 숨깁니다. */
-        fun showPill() {
-            if (pipMode) return
-            val label = pill ?: return
-            try {
-                label.animate().cancel()
-                label.alpha = 0.9f
-                label.visibility = View.VISIBLE
-            } catch (t: Throwable) {
-            }
-            removeCallbacks(pillHide)
-            postDelayed(pillHide, 2000)
         }
 
         /** 지금 창 밝기(0~1). 창 밝기가 -1(시스템 따름)이면 시스템 설정 값을 씁니다. */
@@ -2806,9 +2783,8 @@ class MainActivity : Activity() {
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                setZoom(zoom * detector.scaleFactor)
-                // 손가락으로 직접 키운 뒤에는 단추를 누르면 원래 크기로 돌아가게 합니다.
-                step = if (zoom > 1.02f) 2 else 0
+                // v2.1.7 (요구사항 5): 벌리는 동안은 손가락을 그대로 따라갑니다(최대 8배).
+                setZoom(PinchZoom.duringPinch(zoom, detector.scaleFactor))
                 // v1.7.0 (요청 11): 두 손가락을 함께 옴기면 그 움직임만큼 영상을 끌어 옮깁니다.
                 // (손가락 두 개로 확대하면서 동시에 이동하는, 사진 앱과 같은 방식)
                 if (zoom > 1f) {
@@ -2824,14 +2800,18 @@ class MainActivity : Activity() {
                 pinchY = detector.focusY
                 return true
             }
+
+            override fun onScaleEnd(detector: ScaleGestureDetector) {
+                // 손을 떼면 원본 ↔ 꽉찬화면 ↔ 확대 중 알맞은 배율로 부드럽게 맞춥니다.
+                animateZoomTo(PinchZoom.snapTarget(zoom, fillScale))
+            }
         })
 
-        fun bindVideo(view: View, pillView: TextView) {
+        fun bindVideo(view: View) {
             videoView = view
-            pill = pillView
-            updateLabel()
-            // 전체 화면에 들어오면 단추를 잠깐 보여 주고 2초 뒤에 숨깁니다 (v2.1.2).
-            pillView.postDelayed({ showPill() }, 150)
+            // v2.1.7 (요구사항 5): 꽉찬화면 배율을 미리 재 두어야, 두 손가락을 벌렸을 때
+            // 곧바로 그 배율에 맞출 수 있습니다.
+            measureFillScale()
         }
 
         /** v2.1.3: 작은 창(PiP) 안에서는 배율 단추·안내를 숨깁니다. */
@@ -2839,55 +2819,26 @@ class MainActivity : Activity() {
 
         fun setPipMode(value: Boolean) {
             pipMode = value
-            val label = pill
             if (value) {
                 try {
-                    label?.animate()?.cancel()
-                    label?.visibility = View.GONE
                     hud?.visibility = View.GONE
                 } catch (t: Throwable) {
                 }
-            } else {
-                showPill()
             }
         }
 
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             super.onLayout(changed, l, t, r, b)
-            if (pendingFill) {
-                pendingFill = false
-                applyFillZoom()
-            }
+            if (changed && width >= dp(20) && height >= dp(20)) measureFillScale()
             applyTransform()
         }
 
         /**
-         * 단추를 누를 때마다 1배 → 꽉찬화면 → 8배 → 1배 로 돕니다 (v2.1.2).
-         * 손가락으로 확대해 둔 상태에서 누르면 곧바로 1배로 돌아갑니다.
+         * 화면을 꽉 채우는 배율(꽉찬화면)을 영상 비율로 계산해 둡니다 (v2.1.7, 요구사항 5).
+         * 단추 대신 두 손가락으로 그 배율에 맞추므로, 들어올 때·화면 크기가 바뀔 때 재 둡니다.
          */
-        fun cycle() {
-            when (step) {
-                0 -> {
-                    step = 1
-                    if (width < dp(20) || height < dp(20)) {
-                        pendingFill = true
-                    } else {
-                        applyFillZoom()
-                    }
-                }
-                1 -> {
-                    step = 2
-                    setZoom(8f)
-                }
-                else -> {
-                    step = 0
-                    setZoom(1f)
-                }
-            }
-            showPill()
-        }
-
-        private fun applyFillZoom() {
+        fun measureFillScale() {
+            if (width < dp(20) || height < dp(20)) return
             webView.evaluateJavascript(Scripts.VIDEO_ASPECT) { raw ->
                 val text = decodeJsString(raw)
                 var videoW = 0f
@@ -2901,42 +2852,65 @@ class MainActivity : Activity() {
                     videoW = 16f
                     videoH = 9f
                 }
-                val holderW = width.toFloat().coerceAtLeast(1f)
-                val holderH = height.toFloat().coerceAtLeast(1f)
-                val videoRatio = videoW / videoH
-                val holderRatio = holderW / holderH
-                // 영상이 비율을 지키며 화면 안에 들어갈 때의 크기(레터박스 기준).
-                val fittedW: Float
-                val fittedH: Float
-                if (videoRatio >= holderRatio) {
-                    fittedW = holderW
-                    fittedH = holderW / videoRatio
-                } else {
-                    fittedH = holderH
-                    fittedW = holderH * videoRatio
-                }
-                // 화면을 꽉 채우려면 두 방향 중 더 크게 늘려야 하는 쪽을 따릅니다.
-                var fill = maxOf(holderW / fittedW.coerceAtLeast(1f), holderH / fittedH.coerceAtLeast(1f))
-                // 16:9 영상이 20:9 이상 긴 화면에 들어오면 1.25배보다 작게 잡히지 않게 합니다.
-                if (videoRatio in 1.5f..2.0f && holderRatio > 1.9f && fill < 1.25f) fill = 1.25f
-                val target = fill.coerceIn(1f, 8f)
-                // v1.9.0: 지금 화면의 꽉찬화면 배율을 기억해 두고, 밝기·볼륨 제스처의 한계로 씁니다.
-                fillScale = target
-                setZoom(target)
+                fillScale = PinchZoom.fillScaleFor(
+                    width.toFloat(),
+                    height.toFloat(),
+                    videoW / videoH
+                )
             }
         }
 
         fun setZoom(value: Float) {
-            zoom = value.coerceIn(1f, 8f)
+            zoom = PinchZoom.clamp(value)
             if (zoom <= 1.02f) {
                 zoom = 1f
                 transX = 0f
                 transY = 0f
-                step = 0
             }
             applyTransform()
-            // 확대할 때도 단추를 잠깐 보여 줍니다 (2초 뒤 사라짐, v2.1.2).
-            showPill()
+        }
+
+        /**
+         * 손을 뗀 뒤 알맞은 배율(원본 · 꽉찬화면 · 확대)로 부드럽게 옮깁니다 (v2.1.7, 요구사항 5).
+         */
+        fun animateZoomTo(target: Float) {
+            val to = PinchZoom.clamp(target)
+            val from = zoom
+            try {
+                zoomAnim?.cancel()
+            } catch (t: Throwable) {
+            }
+            if (Math.abs(to - from) < 0.01f) {
+                setZoom(to)
+                return
+            }
+            val anim = android.animation.ValueAnimator.ofFloat(from, to)
+            anim.duration = 200L
+            anim.interpolator = android.view.animation.DecelerateInterpolator()
+            anim.addUpdateListener { value ->
+                zoom = (value.animatedValue as Float).coerceIn(1f, 8f)
+                applyTransform()
+            }
+            anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    setZoom(to)
+                }
+            })
+            zoomAnim = anim
+            try {
+                anim.start()
+            } catch (t: Throwable) {
+                setZoom(to)
+            }
+        }
+
+        /** 전체 화면을 나갈 때 남아 있는 배율 애니메이션을 멈춥니다. */
+        fun cancelZoomAnimation() {
+            try {
+                zoomAnim?.cancel()
+            } catch (t: Throwable) {
+            }
+            zoomAnim = null
         }
 
         private fun applyTransform() {
@@ -2952,16 +2926,6 @@ class MainActivity : Activity() {
             transY = transY.coerceIn(-maxY, maxY)
             target.translationX = transX
             target.translationY = transY
-            updateLabel()
-        }
-
-        private fun updateLabel() {
-            val text = when {
-                zoom <= 1.02f -> "⛶ 꽉찬화면"
-                zoom >= 7.9f -> "1x 되돌리기"
-                else -> "×" + String.format(Locale.KOREA, "%.1f", zoom)
-            }
-            pill?.text = text
         }
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
@@ -3045,7 +3009,7 @@ class MainActivity : Activity() {
                         !pinched && !scaleDetector.isInProgress &&
                         elapsed in 0L..249L && maxMove < dp(10).toFloat()
                     ) {
-                        showPill()
+                        // 짧은 누르기는 사이트 플레이어가 받아 재생/멈춤이 됩니다.
                     }
                 }
 
@@ -3065,31 +3029,6 @@ class MainActivity : Activity() {
                 false
             }
         }
-    }
-
-    private fun zoomPill(holder: FullscreenHolder): TextView {
-        val pill = TextView(this).apply {
-            text = "⛶ 꽉찬화면"
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = Skin.rounded(0x66000000, 15, this@MainActivity)
-            setPadding(dp(11), dp(6), dp(11), dp(6))
-            alpha = 0.9f
-            isClickable = true
-            setOnClickListener { holder.cycle() }
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END
-            ).apply {
-                rightMargin = dp(14)
-                bottomMargin = dp(20)
-            }
-        }
-        val content = customView
-        if (content != null) holder.bindVideo(content, pill)
-        return pill
     }
 
     private fun blockedResponse(): WebResourceResponse {
@@ -3380,6 +3319,13 @@ class MainActivity : Activity() {
      * 고르면(content://...) 바로 앱 안 재생 창([VideoPlayerDialog])으로 엽니다.
      */
     private fun pickPhoneVideo() {
+        // v2.1.7 (요구사항 4): 영상을 고르러 가기 전에 목록 창을 확실히 닫고 참조도 비웁니다.
+        // 그래야 재생을 마치고 돌아와도 뒤에 목록 창이 다시 남지 않습니다.
+        try {
+            downloadsSheet?.dismiss()
+        } catch (t: Throwable) {
+        }
+        downloadsSheet = null
         val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
             addCategory(Intent.CATEGORY_OPENABLE)
             type = "video/*"
@@ -3408,7 +3354,11 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
         }
         // 📱 로 고른 영상도 앱 안 재생 창(확대·PiP·오프닝 건너뛰기)에서 그대로 봅니다.
-        downloadsSheet?.dismiss()
+        // v2.1.7 (요구사항 4): 여기서도 한 번 더 닫아, 어떤 경로로 들어와도 목록 창이 남지 않게 합니다.
+        try {
+            downloadsSheet?.dismiss()
+        } catch (t: Throwable) {
+        }
         downloadsSheet = null
         try {
             // v2.1.6 (요청 2·4): 고른 폰 영상을 🕒 최근 본 영상에서 다시 열 수 있도록,
@@ -3446,12 +3396,79 @@ class MainActivity : Activity() {
         downloadsSheet?.reload()
     }
 
+    // ---------------------------------------------------------------- 화면 녹화 (v2.1.7)
+
+    /**
+     * 🛡 설정의 `🔴 화면 녹화` (v2.1.7, 요구사항 2).
+     * 녹화 중이면 멈추고, 아니면 앱 소리까지 담기 위해 필요한 권한을 확인한 뒤 안드로이드의
+     * "화면 녹화를 시작할까요?" 창을 띄웁니다. 허용하면 [ScreenRecordService] 가 녹화를 맡습니다.
+     */
+    private fun toggleScreenRecording() {
+        if (ScreenRecordService.isRecording) {
+            try {
+                ScreenRecordService.stop(this)
+            } catch (t: Throwable) {
+                toast("녹화를 멈추지 못했어요")
+                return
+            }
+            toast("녹화를 멈췄어요. Download 폴더에 저장했습니다")
+            return
+        }
+        if (Build.VERSION.SDK_INT >= 23 &&
+            checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), REQ_RECORD_AUDIO)
+            return
+        }
+        askScreenRecordPermission()
+    }
+
+    /** 안드로이드의 화면 캡처 허용 창을 띄웁니다. */
+    private fun askScreenRecordPermission() {
+        try {
+            val manager = getSystemService(MediaProjectionManager::class.java)
+            startActivityForResult(manager.createScreenCaptureIntent(), REQ_SCREEN_RECORD)
+        } catch (t: Throwable) {
+            Dialogs.note(
+                this,
+                "화면 녹화를 시작하지 못했어요",
+                "이 폰에서는 화면 녹화 권한 창을 열지 못했어요.\n잠시 뒤에 다시 시도해 주세요."
+            )
+        }
+    }
+
     override fun onRequestPermissionsResult(
         requestCode: Int,
         permissions: Array<out String>,
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == REQ_RECORD_AUDIO) {
+            val granted = grantResults.isNotEmpty() &&
+                grantResults[0] == PackageManager.PERMISSION_GRANTED
+            if (granted) {
+                recordAudioAllowed = true
+                askScreenRecordPermission()
+            } else {
+                recordAudioAllowed = false
+                // 소리를 담지 못해도 화면은 녹화할 수 있습니다(조용한 영상).
+                Dialogs.show(
+                    this,
+                    "앱 소리 없이 녹화할까요?",
+                    null,
+                    listOf(
+                        DlgButton("화면만 녹화", DlgButton.Role.PRIMARY) {
+                            recordAudioAllowed = false
+                            askScreenRecordPermission()
+                        },
+                        DlgButton("취소")
+                    ),
+                    "녹화하려면 마이크 권한이 필요해요. 이 권한은 앱에서 나는 **소리**를 담는 데만 쓰고, " +
+                        "마이크로 주변 소리를 녹음하지는 않습니다.\n허용하지 않으면 화면만 녹화됩니다."
+                )
+            }
+            return
+        }
         if (requestCode != REQ_STORAGE) return
         val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
         if (granted) {
@@ -3473,6 +3490,19 @@ class MainActivity : Activity() {
             } catch (t: Throwable) {
             }
             openPhoneVideo(uri)
+            return
+        }
+        if (requestCode == REQ_SCREEN_RECORD) {
+            if (resultCode != RESULT_OK || data == null) {
+                toast("화면 녹화를 취소했어요")
+                return
+            }
+            try {
+                ScreenRecordService.start(this, resultCode, data, withAudio = recordAudioAllowed)
+                toast("녹화를 시작했어요. 알림의 ⏹ 정지 로 끝냅니다")
+            } catch (t: Throwable) {
+                toast("화면 녹화를 시작하지 못했어요")
+            }
             return
         }
         if (requestCode == REQ_VOICE) {
@@ -4125,6 +4155,32 @@ class MainActivity : Activity() {
                 else "이제 본문을 통째로 읽어요"
             )
         }
+
+        // --- v2.1.7 (요구사항 1): ⚡ 멀티스레드 고속 다운로드
+        addSwitch(
+            "⚡ 멀티스레드 고속 다운로드",
+            multiThreadDownloadOn,
+            "서버가 나눠 받기를 허용하면 4~8갈래로 동시에 받아 더 빨리 받습니다. " +
+                "안 되는 서버는 그대로 한 줄기로 받습니다."
+        ) { on ->
+            multiThreadDownloadOn = on
+            save(DownloadService.PREF_MULTI_THREAD, on)
+            toast(if (on) "이제 영상을 여러 갈래로 나눠 받아요" else "다시 한 줄기로 받아요")
+        }
+
+        // --- v2.1.7 (요구사항 2): 🔴 화면 녹화
+        val recordRow = settingRow(
+            "🔴 화면 녹화",
+            if (ScreenRecordService.isRecording) "녹화 중 · 눌러서 정지" else "눌러서 시작"
+        ) { toggleScreenRecording() }
+        box.addView(recordRow)
+        box.addView(TextView(this).apply {
+            text = "지금 보이는 화면과 앱에서 나는 소리를 MP4 로 담아 Download 폴더에 저장합니다. " +
+                "녹화를 시작할 때 안드로이드가 한 번 물어봅니다. 녹화 중에는 알림의 ⏹ 정지 로 끝냅니다."
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setPadding(dp(2), 0, dp(2), dp(10))
+        })
 
         // --- v1.7.0: 새 버전 확인 · 설치
         val updateStatus = TextView(this).apply {
@@ -5504,6 +5560,12 @@ class MainActivity : Activity() {
 
         /** 다운로드 탐색기 📱 폰 영상 고르기 요청 번호 (v2.1.5). */
         private const val REQ_PICK_VIDEO = 1040
+
+        /** v2.1.7 (요구사항 2): 화면 녹화 권한(MediaProjection) 요청 번호. */
+        private const val REQ_SCREEN_RECORD = 1050
+
+        /** v2.1.7: 화면 녹화를 할 때 앱 소리까지 담으려고 묻는 마이크 권한 번호. */
+        private const val REQ_RECORD_AUDIO = 1060
 
         /** 탭은 12개까지 (v1.8.0). */
         private const val MAX_TABS = 12

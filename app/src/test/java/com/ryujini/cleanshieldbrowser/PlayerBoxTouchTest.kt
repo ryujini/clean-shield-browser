@@ -26,12 +26,18 @@ import java.time.Duration
  * 겹쳐 놓고 실제 `MotionEvent` 를 부모 화면에 던집니다. 상자가 ACTION_DOWN 을 소비하지 않으면
  * 안드로이드는 뒤쪽 뷰를 손짓의 주인으로 잡고, 두 번째 손가락·이동은 상자에 오지 않습니다.
  *
- * 검증하는 다섯 가지:
+ * v2.1.7 (요구사항 5) 에서는 구석의 `⛶ 꽉찬화면` 단추를 없애고, 두 손가락만으로
+ * `원본 → 꽉찬화면 → 최대 8배` 를 오갑니다. 손을 떼는 순간 알맞은 배율로 맞추는 일은
+ * [PinchZoom] 이 하고, 이 상자는 그 순간([onPinchEnd])을 알려 줍니다.
+ *
+ * 검증하는 일곱 가지:
  *  1. [touchNeverReachesTheBrowserBehind]  — 뒤쪽 뷰 터치 미전달
  *  2. [twoFingerPinchZoomsTheVideo]        — 두 손가락 핀치 확대
  *  3. [doubleTapLeftRewindsAndRightForwards] — 좌/우 더블탭 ±10초
  *  4. [verticalDragOnLeftIsBrightnessAndOnRightIsVolume] — 좌/우 세로 드래그 밝기·볼륨
  *  5. [singleTapTogglesPlayback]           — 한 번 탭 재생/정지
+ *  6. [pinchOutEndsOnTheFillScreenScale]   — 벌렸다 떼면 꽉찬화면 배율에 맞춰짐
+ *  7. [pinchInFromEightReturnsToOriginal]  — 8배에서 오므렸다 떼면 원본으로 돌아옴
  */
 @RunWith(RobolectricTestRunner::class)
 @Config(sdk = [33])
@@ -199,6 +205,58 @@ class PlayerBoxTouchTest {
         assertEquals(0, behindClicks)
     }
 
+    // ------------------------------------------------------------ 6·7. 핀치만으로 배율 전환 (v2.1.7)
+
+    /**
+     * 손을 떼는 순간의 배율을 재생 창처럼 [PinchZoom] 으로 맞추는 상자를 만듭니다.
+     * (실제 재생 창도 onPinchEnd 에서 같은 함수를 부릅니다.)
+     */
+    private fun installPinchSnap(fillScale: Float, startZoom: Float = 1f): () -> Float {
+        var zoom = startZoom
+        box.onZoom = { factor -> zoom = PinchZoom.duringPinch(zoom, factor) }
+        box.onPinchEnd = { zoom = PinchZoom.snapTarget(zoom, fillScale) }
+        box.panAllowed = { false }
+        box.adjustAllowed = { false }
+        return { zoom }
+    }
+
+    @Test
+    fun pinchOutEndsOnTheFillScreenScale() {
+        val fill = 1.3f
+        val zoom = installPinchSnap(fill)
+        var pinchEnds = 0
+        val previous = box.onPinchEnd
+        box.onPinchEnd = {
+            pinchEnds++
+            previous?.invoke()
+        }
+
+        // 1.0배에서 1.6배쯤 벌렸다가 손을 뗍니다: 꽉찬화면(1.3배)에 맞춰져야 합니다.
+        pinch(540f, 400f, 640f)
+
+        assertEquals("두 손가락을 떼는 순간(onPinchEnd)이 오지 않았습니다", 1, pinchEnds)
+        assertEquals("꽉찬화면 배율에 맞춰져야 합니다", fill, zoom(), 0.02f)
+        assertEquals(0, behindClicks)
+    }
+
+    @Test
+    fun pinchInFromEightReturnsToOriginal() {
+        val fill = 1.3f
+        // 8배까지 확대해 둔 상태에서 오므립니다.
+        val zoom = installPinchSnap(fill, startZoom = 8f)
+
+        // 크게 오므리면 꽉찬화면이나 원본, 또는 그 사이 확대 중 하나에 맞춰집니다.
+        pinch(540f, 900f, 260f)
+        val afterFirst = zoom()
+        assertTrue("오므린 뒤에도 8배 그대로입니다", afterFirst < 7.9f)
+        assertEquals(0, behindClicks)
+
+        // 한 번 더 오므리면 원본(1배)으로 돌아옵니다.
+        pinch(540f, 900f, 150f)
+        assertEquals("다 오므리면 원본(1배)으로 돌아와야 합니다", 1f, zoom(), 0.02f)
+        assertEquals(0, behindClicks)
+    }
+
     /** 재생 막대·✕ 위에서 시작한 누르기는 톡(재생/멈춤)으로 보지 않습니다. */
     @Test
     fun tapOnControlsDoesNotTogglePlayback() {
@@ -270,6 +328,28 @@ class PlayerBoxTouchTest {
             0,
             0
         )
+    }
+
+    /** 가운데를 기준으로 두 손가락을 [fromSpan] → [toSpan] 만큼 벌리거나 오므립니다. */
+    private fun pinch(centerX: Float, fromSpan: Float, toSpan: Float, steps: Int = 4) {
+        val t = SystemClock.uptimeMillis()
+        fun points(span: Float): List<Pair<Float, Float>> = listOf(
+            (centerX - span / 2f) to 900f,
+            (centerX + span / 2f) to 900f
+        )
+        send(multi(MotionEvent.ACTION_DOWN, listOf((centerX - fromSpan / 2f) to 900f), t, t))
+        send(multi(MotionEvent.ACTION_POINTER_DOWN, points(fromSpan), t, t + 16, 1))
+        var span = fromSpan
+        var elapsed = 16L
+        val step = (toSpan - fromSpan) / steps
+        for (i in 1..steps) {
+            span += step
+            elapsed += 40
+            send(multi(MotionEvent.ACTION_MOVE, points(span), t, t + elapsed))
+        }
+        send(multi(MotionEvent.ACTION_POINTER_UP, points(span), t, t + elapsed + 16, 1))
+        send(multi(MotionEvent.ACTION_UP, listOf((centerX - span / 2f) to 900f), t, t + elapsed + 32))
+        idle(500)
     }
 
     private fun tapAt(x: Float, y: Float) {

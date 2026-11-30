@@ -20,6 +20,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
+import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
 import java.util.concurrent.ExecutorService
@@ -64,6 +65,22 @@ class DownloadsSheet(
 
     private var dialog: AlertDialog? = null
     private val ui = Handler(Looper.getMainLooper())
+
+    /** v2.1.7 (요구사항 3): 지금 내려받는 중인 파일들의 진행률 막대가 들어가는 칸. */
+    private var progressBox: LinearLayout? = null
+
+    /** 진행률 칸을 다시 그리는 동안 마지막으로 보이던 파일 수(다 받았는지 알아채는 데 씁니다). */
+    private var lastActiveDownloads = 0
+
+    private val progressTicker = object : Runnable {
+        override fun run() {
+            try {
+                renderProgress()
+            } catch (t: Throwable) {
+            }
+            if (dialog?.isShowing == true) ui.postDelayed(this, 800)
+        }
+    }
 
     private lateinit var listBox: LinearLayout
     private lateinit var countLabel: TextView
@@ -118,7 +135,8 @@ class DownloadsSheet(
         // v2.1.6 (요청 2): 🕒 최근 본 영상. 누르면 최근에 본 영상 목록이 열립니다.
         top.addView(chip("🕒") { showRecentVideos() })
         if (onPickPhoneVideo != null) {
-            top.addView(chip("📱 폰 영상") { onPickPhoneVideo?.invoke() })
+            // v2.1.7 (요구사항 4): 누르면 이 목록 창을 확실히 닫고 나서 파일 선택기를 엽니다.
+            top.addView(chip("📱 폰 영상") { pickPhoneVideo() })
         }
         body.addView(top)
 
@@ -142,6 +160,14 @@ class DownloadsSheet(
         tabs.addView(publicTab)
         tabs.addView(lockedTab)
         body.addView(tabs)
+
+        // v2.1.7 (요구사항 3): 여러 파일을 동시에 받는 모습을 목록 맨 위에 보여 줍니다.
+        progressBox = LinearLayout(activity).apply {
+            orientation = LinearLayout.VERTICAL
+            visibility = View.GONE
+            setPadding(0, 0, 0, Skin.dp(activity, 2))
+        }
+        body.addView(progressBox)
 
         countLabel = TextView(activity).apply {
             text = ""
@@ -174,9 +200,12 @@ class DownloadsSheet(
             onDismiss = { dialog = null }
         )
         reload()
+        lastActiveDownloads = DownloadCenter.activeCount()
+        ui.post(progressTicker)
     }
 
     fun dismiss() {
+        ui.removeCallbacks(progressTicker)
         try {
             dialog?.dismiss()
         } catch (t: Throwable) {
@@ -196,6 +225,93 @@ class DownloadsSheet(
             } catch (t: Throwable) {
             }
         }
+    }
+
+    /** 창이 떠 있는지 (테스트·앱에서 확인할 때). */
+    val isShowing: Boolean
+        get() = try {
+            dialog?.isShowing == true
+        } catch (t: Throwable) {
+            false
+        }
+
+    /**
+     * 📱 폰 영상 (v2.1.7, 요구사항 4).
+     *
+     * 파일 선택기를 열기 **전에** 이 목록 창을 닫습니다. 창을 닫으면 앱이 들고 있는 참조도
+     * [onClosed] 로 비워지므로, 영상을 다 보고 돌아와도 뒤에 목록 창이 다시 남지 않습니다.
+     */
+    fun pickPhoneVideo() {
+        val pick = onPickPhoneVideo ?: return
+        dismiss()
+        dialog = null
+        pick()
+    }
+
+    /**
+     * 지금 내려받는 중인 파일들의 진행률을 목록 맨 위에 그립니다 (v2.1.7, 요구사항 3).
+     * 다 받은 파일이 있으면 목록도 한 번 새로 고칩니다.
+     */
+    private fun renderProgress() {
+        val box = progressBox ?: return
+        if (dialog?.isShowing != true) return
+        val jobs = DownloadCenter.active()
+        if (jobs.isEmpty()) {
+            box.removeAllViews()
+            box.visibility = View.GONE
+            if (lastActiveDownloads > 0) {
+                lastActiveDownloads = 0
+                reload()
+            }
+            return
+        }
+        box.visibility = View.VISIBLE
+        box.removeAllViews()
+        if (jobs.size < lastActiveDownloads) {
+            // 하나가 다 받아졌습니다: 목록에 새 파일이 나타나게 다시 그립니다.
+            lastActiveDownloads = jobs.size
+            reload()
+        } else {
+            lastActiveDownloads = jobs.size
+        }
+        val title = TextView(activity).apply {
+            text = if (jobs.size > 1) "⬇ 내려받는 중 " + jobs.size + "개" else "⬇ 내려받는 중"
+            textSize = 12f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Skin.ACCENT)
+            setPadding(Skin.dp(activity, 2), Skin.dp(activity, 2), 0, Skin.dp(activity, 4))
+        }
+        box.addView(title)
+        for (job in jobs) {
+            val row = LinearLayout(activity).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(Skin.dp(activity, 2), Skin.dp(activity, 4), Skin.dp(activity, 2), Skin.dp(activity, 8))
+            }
+            row.addView(TextView(activity).apply {
+                text = job.name
+                textSize = 12.5f
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(Skin.text(activity))
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.MIDDLE
+            })
+            row.addView(TextView(activity).apply {
+                text = DownloadCenter.progressText(job)
+                textSize = 11f
+                setTextColor(Skin.muted(activity))
+                setPadding(0, Skin.dp(activity, 1), 0, Skin.dp(activity, 3))
+            })
+            row.addView(ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                progress = if (job.state == DownloadCenter.STATE_QUEUED) 0 else job.percent
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, Skin.dp(activity, 6)
+                )
+            })
+            box.addView(row)
+        }
+        box.addView(divider())
+        Skin.skin(box)
     }
 
     /** 파일 목록을 다시 읽고 지금 폴더를 다시 그립니다. */

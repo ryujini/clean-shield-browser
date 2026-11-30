@@ -53,8 +53,9 @@ import java.util.Locale
  *
  * - ▶ ⏸ · 남은 시간 · 끌어서 이동하는 막대
  * - 화면 왼쪽을 위아래로 끌면 밝기, 오른쪽을 끌면 소리 (가운데에 잠깐 안내)
- * - 두 손가락으로 확대·축소 (1~8배), 꽉찬화면보다 더 확대하면 한 손가락으로 끌어 이동
- * - 구석의 `⛶ 꽉찬화면` 단추(1배 → 꽉찬화면 → 8배, 2초 뒤에 저절로 사라짐) — 전체 화면 영상과 같습니다
+ * - 두 손가락만으로 `원본 → 꽉찬화면 → 최대 8배` (v2.1.7, 요구사항 5) — 별도 배율 단추 없음
+ *   · 조금 벌리면 꽉찬화면 배율에 맞춰지고, 더 벌리면 최대 8배, 오므리면 원본으로 돌아옵니다
+ *   · 꽉찬화면보다 더 확대하면 한 손가락으로 끌어 이동
  * - 화면을 톡 누르면 재생/멈춤
  * - 오른쪽 위 ✕ 로 닫으면 원래 밝기로 돌아가고 재생이 멈춥니다.
  *
@@ -114,7 +115,6 @@ class VideoPlayerDialog(
     private var hud: TextView? = null
     private var controls: View? = null
     private var topBar: View? = null
-    private var pill: TextView? = null
     private var skipBtn: TextView? = null
     private var speedBtn: TextView? = null
     private var playerBox: PlayerBox? = null
@@ -149,11 +149,13 @@ class VideoPlayerDialog(
     private var speed = 1f
     private var speedIndex = 1
 
-    // v2.1.2: 확대한 영상을 끌어 옮길 때의 위치와, 꽉찬화면 배율·단추 차례.
+    // v2.1.2: 확대한 영상을 끌어 옮길 때의 위치와, 꽉찬화면 배율.
     private var transX = 0f
     private var transY = 0f
     private var fillScale = 1.3f
-    private var step = 0
+
+    /** v2.1.7: 손을 뗀 뒤 배율을 부드럽게 옮기는 애니메이션. */
+    private var zoomAnim: android.animation.ValueAnimator? = null
 
     /** 영상의 가로/세로 비율. 꽉찬화면 배율을 실제 영상 비율로 계산할 때 씁니다. */
     private var videoAspect = 16f / 9f
@@ -295,30 +297,8 @@ class VideoPlayerDialog(
         root.addView(bar)
         controls = bar
 
-        // v2.1.2: 전체 화면 영상과 같은 구석 배율 단추. 1배 → 꽉찬화면 → 8배로 돌고,
-        // 2초 뒤에 저절로 사라집니다(들어올 때·확대할 때·단추를 누를 때·화면을 톡 누를 때 다시 나옵니다).
-        val pillView = TextView(activity).apply {
-            text = "⛶ 꽉찬화면"
-            textSize = 11f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            background = Skin.rounded(0x66000000, 15, activity)
-            setPadding(dp(11), dp(6), dp(11), dp(6))
-            alpha = 0.9f
-            isClickable = true
-            setOnClickListener { cycleZoom() }
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                ViewGroup.LayoutParams.WRAP_CONTENT,
-                Gravity.BOTTOM or Gravity.END
-            ).apply {
-                rightMargin = dp(14)
-                // 아래쪽 재생 막대를 가리지 않게 그 위에 얹습니다.
-                bottomMargin = dp(54)
-            }
-        }
-        root.addView(pillView)
-        pill = pillView
+        // v2.1.7 (요구사항 5): `⛶ 꽉찬화면` 단추를 없앴습니다. 두 손가락만으로
+        // 원본 → 꽉찬화면 → 최대 8배를 오갑니다.
 
         // v2.1.3 (요청 6): 넷플릭스 스타일 `오프닝 건너뛰기`. 누르면 +40초.
         val skip = TextView(activity).apply {
@@ -363,7 +343,6 @@ class VideoPlayerDialog(
 
         // v2.1.6: 한 번 톡 = 재생/멈춤 + HUD, 두 번 톡 = 왼쪽 -10초 / 오른쪽 +10초.
         root.onSingleTap = {
-            showPill()
             togglePlay()
             showHud(if (isPlaying()) "▶ 재생" else "⏸ 멈춤")
         }
@@ -372,9 +351,13 @@ class VideoPlayerDialog(
             showHud(if (left) "⏪ -10초" else "+10초 ⏩")
         }
         root.onZoom = { factor ->
-            setZoom(zoom * factor)
-            // 손가락으로 직접 키운 뒤에는 단추를 누르면 원래 크기로 돌아가게 합니다.
-            step = if (zoom > 1.02f) 2 else 0
+            // v2.1.7 (요구사항 5): 벌리는 동안은 손가락을 따라가고, 떼면 알맞은 배율로 맞춥니다.
+            setZoom(PinchZoom.duringPinch(zoom, factor))
+        }
+        root.onPinchEnd = {
+            val target = PinchZoom.snapTarget(zoom, fillScale)
+            animateZoomTo(target)
+            showHud(zoomLabel(target))
         }
         root.onPan = { dx, dy -> panBy(dx, dy) }
         root.panAllowed = { zoom > fillScale + 0.05f }
@@ -418,7 +401,6 @@ class VideoPlayerDialog(
         startBrightness = currentBrightness()
         startVolume = currentVolume()
         hideControlsBriefly()
-        handler.postDelayed({ showPill() }, 200)
 
         // 창이 화면에 붙은 뒤에 SurfaceTexture 가 준비되므로, 여기서도 한 번 시도합니다.
         handler.post { prepareIfPossible() }
@@ -676,7 +658,6 @@ class VideoPlayerDialog(
             timeLabel?.text = clock(target.toLong())
         } catch (t: Throwable) {
         }
-        showPill()
     }
 
     /** 0.75x → 1x → 1.25x → 1.5x → 2x → 0.75x (v2.1.3). */
@@ -834,13 +815,10 @@ class VideoPlayerDialog(
         }
         if (isInPip) {
             try {
-                pill?.visibility = View.GONE
                 skipBtn?.visibility = View.GONE
                 hud?.visibility = View.GONE
             } catch (t: Throwable) {
             }
-        } else {
-            showPill()
         }
     }
 
@@ -870,9 +848,8 @@ class VideoPlayerDialog(
             tv.layoutParams = lp
         }
         applyZoom()
-        // 화면을 꽉 채우는 배율을 영상 비율로 다시 계산해 둡니다.
-        val fill = maxOf(boxW / w.toFloat(), boxH / h.toFloat())
-        fillScale = if (fill.isFinite() && fill > 1f) fill.coerceIn(1f, 8f) else 1.3f
+        // 화면을 꽉 채우는 배율을 영상 비율로 다시 계산해 둡니다 (핀치로 맞출 기준).
+        fillScale = PinchZoom.fillScaleFor(boxW, boxH, aspect)
     }
 
     private fun hideControlsBriefly() {
@@ -884,15 +861,56 @@ class VideoPlayerDialog(
      * 1배로 돌아가면 끌어 둔 위치도 처음으로 돌립니다. 최대 8배.
      */
     private fun setZoom(value: Float) {
-        zoom = value.coerceIn(1f, 8f)
+        zoom = PinchZoom.clamp(value)
         if (zoom <= 1.02f) {
             zoom = 1f
             transX = 0f
             transY = 0f
-            step = 0
         }
         applyZoom()
-        showPill()
+    }
+
+    /**
+     * 손을 뗀 뒤 배율을 [target] 으로 부드럽게 옮깁니다 (v2.1.7, 요구사항 5).
+     * 원본 → 꽉찬화면 → 확대가 순간이동하지 않고 스르르 이어지게 합니다.
+     */
+    private fun animateZoomTo(target: Float) {
+        val to = PinchZoom.clamp(target)
+        val from = zoom
+        try {
+            zoomAnim?.cancel()
+        } catch (t: Throwable) {
+        }
+        if (Math.abs(to - from) < 0.01f) {
+            setZoom(to)
+            return
+        }
+        val anim = android.animation.ValueAnimator.ofFloat(from, to)
+        anim.duration = 200L
+        anim.interpolator = android.view.animation.DecelerateInterpolator()
+        anim.addUpdateListener { value ->
+            zoom = (value.animatedValue as Float).coerceIn(1f, 8f)
+            applyZoom()
+        }
+        anim.addListener(object : android.animation.AnimatorListenerAdapter() {
+            override fun onAnimationEnd(animation: android.animation.Animator) {
+                setZoom(to)
+            }
+        })
+        zoomAnim = anim
+        try {
+            anim.start()
+        } catch (t: Throwable) {
+            setZoom(to)
+        }
+    }
+
+    /** HUD 에 쓰는 배율 글 ("원본" · "꽉찬화면" · "×2.4"). */
+    private fun zoomLabel(value: Float): String = when {
+        value <= 1.02f -> "원본 크기"
+        value >= 7.9f -> "×8 최대"
+        Math.abs(value - fillScale) < 0.05f -> "꽉찬화면"
+        else -> "×" + String.format(Locale.KOREA, "%.1f", value)
     }
 
     /** 확대한 영상을 한 손가락으로 끌어 옮깁니다. 영상 밖으로 나가지 않게 막습니다. */
@@ -917,111 +935,17 @@ class VideoPlayerDialog(
         transY = transY.coerceIn(-maxY, maxY)
         target.translationX = transX
         target.translationY = transY
-        updatePillLabel()
-    }
-
-    private fun updatePillLabel() {
-        val label = pill ?: return
-        label.text = when {
-            zoom <= 1.02f -> "⛶ 꽉찬화면"
-            zoom >= 7.9f -> "1x 되돌리기"
-            else -> "×" + String.format(Locale.KOREA, "%.1f", zoom)
-        }
-    }
-
-    /**
-     * 배율 단추: 1배 → 꽉찬화면 → 8배 → 1배 (v2.1.2).
-     * 손가락으로 확대해 둔 상태에서 누르면 곧바로 1배로 돌아갑니다.
-     */
-    private fun cycleZoom() {
-        when (step) {
-            0 -> {
-                step = 1
-                applyFillZoom()
-            }
-            1 -> {
-                step = 2
-                setZoom(8f)
-            }
-            else -> {
-                step = 0
-                setZoom(1f)
-            }
-        }
-        showPill()
-    }
-
-    /** 화면을 꽉 채우는 배율을 영상 비율과 화면 비율로 계산해 적용합니다. */
-    private fun applyFillZoom() {
-        val boxW = (overlay?.width ?: 0).toFloat()
-        val boxH = (overlay?.height ?: 0).toFloat()
-        if (boxW < dp(20).toFloat() || boxH < dp(20).toFloat()) {
-            // 아직 크기를 재기 전이면 익숙한 정도로만 늘려 둡니다.
-            setZoom(1.3f)
-            step = if (zoom > 1.02f) 1 else 0
-            return
-        }
-        val aspect = if (videoAspect > 0.01f) videoAspect else 16f / 9f
-        val holderRatio = boxW / boxH
-        val fittedW: Float
-        val fittedH: Float
-        if (aspect >= holderRatio) {
-            fittedW = boxW
-            fittedH = boxW / aspect
-        } else {
-            fittedH = boxH
-            fittedW = boxH * aspect
-        }
-        var fill = maxOf(boxW / fittedW.coerceAtLeast(1f), boxH / fittedH.coerceAtLeast(1f))
-        // 16:9 영상이 20:9 이상 긴 화면에 들어오면 1.25배보다 작게 잡히지 않게 합니다.
-        if (aspect in 1.5f..2.0f && holderRatio > 1.9f && fill < 1.25f) fill = 1.25f
-        fillScale = fill.coerceIn(1f, 8f)
-        setZoom(fillScale)
-        step = if (zoom > 1.02f) 1 else 0
     }
 
     /** 이 자리가 ✕·재생 막대·배율·건너뛰기 단추처럼 화면 위 부품 위인지 (v2.1.2). */
     private fun onOverlay(x: Float, y: Float): Boolean {
-        return insideView(pill, x, y) || insideView(topBar, x, y) ||
-            insideView(controls, x, y) || insideView(skipBtn, x, y)
+        return insideView(topBar, x, y) || insideView(controls, x, y) ||
+            insideView(skipBtn, x, y)
     }
 
     private fun insideView(view: View?, x: Float, y: Float): Boolean {
         if (view == null || view.visibility != View.VISIBLE) return false
         return x >= view.left && x <= view.right && y >= view.top && y <= view.bottom
-    }
-
-    /** 배율 단추를 잠깐 보여 주고 2초 뒤에 스르르 숨깁니다. */
-    private fun showPill() {
-        val label = pill ?: return
-        if (inPip) return
-        try {
-            label.animate().cancel()
-            label.alpha = 0.9f
-            label.visibility = View.VISIBLE
-        } catch (t: Throwable) {
-        }
-        handler.removeCallbacks(pillHide)
-        handler.postDelayed(pillHide, 2000)
-    }
-
-    private val pillHide = Runnable {
-        val label = pill ?: return@Runnable
-        if (inPip) return@Runnable
-        try {
-            label.animate().cancel()
-            label.animate().alpha(0f).setDuration(180).withEndAction(Runnable {
-                try {
-                    if (label.alpha < 0.05f) label.visibility = View.GONE
-                } catch (t: Throwable) {
-                }
-            }).start()
-        } catch (t: Throwable) {
-            try {
-                label.visibility = View.GONE
-            } catch (t2: Throwable) {
-            }
-        }
     }
 
     private fun showHud(text: String) {
@@ -1131,6 +1055,11 @@ class VideoPlayerDialog(
         overlay = null
         if (active === this) active = null
         prepared = false
+        try {
+            zoomAnim?.cancel()
+        } catch (t: Throwable) {
+        }
+        zoomAnim = null
         releasePlayer()
         // v2.1.5: 폰 영상을 임시로 복사해 둔 파일은 닫을 때 지웁니다.
         try {
@@ -1141,7 +1070,6 @@ class VideoPlayerDialog(
         // v2.1.4: 창을 닫으면 자동 PiP 도 끕니다.
         setPipAutoEnter(false)
         handler.removeCallbacks(ticker)
-        handler.removeCallbacks(pillHide)
         handler.removeCallbacks(hideHud)
         handler.removeCallbacks(skipHide)
         if (root != null) {
