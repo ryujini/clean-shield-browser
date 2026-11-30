@@ -3436,23 +3436,29 @@ class MainActivity : Activity() {
         return dialog
     }
 
+    /** Android 12 이하에서 예전 공개 파일까지 보여 주려고 파일 읽기 권한을 **한 번만** 묻습니다. */
+    private var askedLegacyStorage = false
+
+    private fun requestLegacyStorageOnce() {
+        if (askedLegacyStorage) return
+        askedLegacyStorage = true
+        try {
+            requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), REQ_STORAGE)
+        } catch (t: Throwable) {
+        }
+    }
+
     /**
      * ⬇ 시트·첫 화면·🛡 설정에서 여는 앱 안 다운로드 목록 (v1.5.0 → v2.1.8).
-     * Android 12 이하에서 예전 공개 파일까지 보려면 권한이 필요할 수 있어, 없으면 먼저 묻습니다.
      * v2.1.8 (요구사항 1): 열기 전에 열려 있는 다른 창(설정·영상 다운로드·목록)을 **모두** 닫습니다.
      */
     private fun showDownloadsList() {
         if (isFinishing || isDestroyed) return
         closeAllModals()
-        if (DownloadsStore.needsLegacyPermission(this)) {
-            try {
-                requestPermissions(arrayOf(Manifest.permission.READ_EXTERNAL_STORAGE), REQ_STORAGE)
-                toast("저장한 파일을 보려면 파일 접근을 허용해 주세요")
-            } catch (t: Throwable) {
-                toast("다운로드 목록을 열지 못했어요")
-            }
-            return
-        }
+        // v2.1.8 (요구사항 2): 새로 받은 파일은 앱 보관함에 있어 권한이 없어도 보입니다.
+        // Android 12 이하에서 **예전에 공개 Download 폴더에 받아 둔 파일**까지 함께 보려면
+        // 파일 읽기 권한이 필요하므로, 한 번만 조용히 묻고 거절해도 목록은 엽니다.
+        if (DownloadsStore.needsLegacyPermission(this)) requestLegacyStorageOnce()
         try {
             val sheet = DownloadsSheet(
                 activity = this,
@@ -3703,9 +3709,10 @@ class MainActivity : Activity() {
         if (requestCode != REQ_STORAGE) return
         val granted = grantResults.isNotEmpty() && grantResults[0] == PackageManager.PERMISSION_GRANTED
         if (granted) {
-            showDownloadsList()
+            // 권한이 생겼으면 열려 있는 목록을 예전 공개 파일까지 다시 그립니다.
+            if (downloadsSheet != null) downloadsSheet?.reload() else showDownloadsList()
         } else {
-            toast("권한을 허용하지 않으면 목록이 비어 보일 수 있어요")
+            toast("예전에 공개 폴더에 받은 파일은 목록에 안 보일 수 있어요")
         }
     }
 
