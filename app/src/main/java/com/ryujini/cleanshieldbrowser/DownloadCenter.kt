@@ -103,7 +103,7 @@ object DownloadCenter {
     fun progressText(job: Job): String {
         if (job.state == STATE_QUEUED) return "기다리는 중"
         if (job.state == STATE_FAILED) return if (job.note.isBlank()) "실패" else job.note
-        if (job.state == STATE_DONE) return "완료 · 다운로드 폴더에 저장했어요"
+        if (job.state == STATE_DONE) return "완료 · 앱 보관함에 저장했어요"
         val percent = job.percent
         return if (job.total > 0L) {
             DownloadsStore.formatSize(job.bytes) + " / " + DownloadsStore.formatSize(job.total) +

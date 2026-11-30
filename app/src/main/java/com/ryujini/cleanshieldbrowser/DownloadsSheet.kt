@@ -23,6 +23,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.TextView
 import android.widget.Toast
+import java.io.File
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
@@ -48,7 +49,9 @@ class DownloadsSheet(
     private val onNeedsDeleteApproval: (List<Uri>) -> Unit = {},
     private val onPickPhoneVideo: (() -> Unit)? = null,
     /** 🕒 최근 본 영상에서 웹 영상을 골랐을 때 그 페이지로 보내는 일 (v2.1.6). */
-    private val onOpenWeb: ((String) -> Unit)? = null
+    private val onOpenWeb: ((String) -> Unit)? = null,
+    /** v2.1.8 (요구사항 5): 재생 창의 🔴 를 누를 때 포커스 녹화를 시작하는 일. */
+    private val onRecordVideo: ((android.graphics.Rect?) -> Unit)? = null
 ) {
 
     /**
@@ -93,6 +96,9 @@ class DownloadsSheet(
     private var files: List<DownloadedFile> = emptyList()
     private var locked: List<LockedFile> = emptyList()
 
+    /** v2.1.8 (요구사항 5): 화면 녹화 파일(보관함의 Recording 폴더). */
+    private var recordings: List<DownloadedFile> = emptyList()
+
     private var vault = DownloadLibrary.VAULT_PUBLIC
     private var currentPath = ""
     private var sort = SORT_RECENT
@@ -110,6 +116,20 @@ class DownloadsSheet(
     // ---------------------------------------------------------------- 열기
 
     fun show() {
+        // v2.2.0: 목록을 여는 도중에 무슨 일이 생겨도 앱 전체를 끄지 않습니다.
+        // (v2.1.8 에서는 목록을 열자마자 앱이 까무러지는 일이 있었습니다.)
+        try {
+            showSheet()
+        } catch (t: Throwable) {
+            CrashLog.record(activity, t, "다운로드 목록 열기")
+            try {
+                toast("다운로드 목록을 여는 중에 문제가 생겼어요. 기록을 남겼습니다")
+            } catch (ignored: Throwable) {
+            }
+        }
+    }
+
+    private fun showSheet() {
         val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
 
         // 위쪽: ⬆ 상위 · 경로(breadcrumb) · 📱 폰 영상
@@ -133,7 +153,7 @@ class DownloadsSheet(
         }
         top.addView(crumbLabel)
         // v2.1.6 (요청 2): 🕒 최근 본 영상. 누르면 최근에 본 영상 목록이 열립니다.
-        // v2.1.9: 아이콘만 있던 단추에 `최근영상` 이름을 붙여 무엇을 여는 단추인지 알 수 있게 했습니다.
+        // v2.1.8 (요구사항 3): 아이콘만 있던 단추에 `최근영상` 이름을 붙였습니다.
         top.addView(chip("🕒 최근영상") { showRecentVideos() })
         if (onPickPhoneVideo != null) {
             // v2.1.7 (요구사항 4): 누르면 이 목록 창을 확실히 닫고 나서 파일 선택기를 엽니다.
@@ -182,8 +202,10 @@ class DownloadsSheet(
         body.addView(listBox)
 
         val footer = TextView(activity).apply {
-            text = "🗂 시스템 파일 앱으로 열기"
-            textSize = 13f
+            // v2.1.8 (요구사항 2): 받은 파일·녹화는 앱 보관함에 있어 갤러리·내 파일에 안 보입니다.
+            // 필요한 파일만 📤 폰으로 내보내기 로 공용 폴더에 내보낼 수 있습니다.
+            text = "🗂 폰의 Download 폴더 열기 · 보관함 파일은 갤러리에 안 보여요 (📤 로 내보내기)"
+            textSize = 12f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Skin.ACCENT)
             gravity = Gravity.CENTER
@@ -322,6 +344,15 @@ class DownloadsSheet(
 
     /** 파일 목록을 다시 읽고 지금 폴더를 다시 그립니다. */
     fun reload() {
+        // v2.2.0: 목록을 다시 읽고 그리는 동안의 어떤 예외도 앱을 끄지 않게 막습니다.
+        try {
+            reloadNow()
+        } catch (t: Throwable) {
+            CrashLog.record(activity, t, "다운로드 목록 다시 읽기")
+        }
+    }
+
+    private fun reloadNow() {
         files = try {
             DownloadsStore.list(activity)
         } catch (t: Throwable) {
@@ -329,6 +360,12 @@ class DownloadsSheet(
         }
         locked = try {
             LockedStore.list(activity)
+        } catch (t: Throwable) {
+            emptyList()
+        }
+        // v2.1.8 (요구사항 5): 녹화 파일은 목록의 🔴 Recording 폴더에서 따로 보여 줍니다.
+        recordings = try {
+            PrivateStore.listRecordings(activity).mapNotNull { PrivateStore.asDownloaded(activity, it) }
         } catch (t: Throwable) {
             emptyList()
         }
@@ -352,6 +389,16 @@ class DownloadsSheet(
     // ---------------------------------------------------------------- 그리기
 
     private fun render() {
+        // v2.2.0: 폴더 이동·정렬·보관함 전환은 모두 render 로 끝나므로, 어느 길로 들어와도
+        // 예외가 나면 화면만 멈추고 앱은 살아 있게 합니다.
+        try {
+            renderNow()
+        } catch (t: Throwable) {
+            CrashLog.record(activity, t, "다운로드 목록 그리기")
+        }
+    }
+
+    private fun renderNow() {
         if (!this::listBox.isInitialized) return
         if (dialog?.isShowing != true) return
         val snap = DownloadLibrary.snapshot(activity, vault)
@@ -369,11 +416,15 @@ class DownloadsSheet(
         listBox.removeAllViews()
 
         val folderRows = snap.children(currentPath)
-        val publicHere = if (vault == DownloadLibrary.VAULT_PUBLIC) {
+        // v2.1.8 (요구사항 5): 일반 보관함 맨 위에 🔴 Recording 폴더를 늘 보여 줍니다.
+        val showRecordingFolder = vault == DownloadLibrary.VAULT_PUBLIC && currentPath.isEmpty()
+        val inRecordingFolder = vault == DownloadLibrary.VAULT_PUBLIC && currentPath == PrivateStore.RECORDING
+        val publicHere = if (vault == DownloadLibrary.VAULT_PUBLIC && !inRecordingFolder) {
             files.filter { snap.folderOf(keyOf(it)) == currentPath }
         } else {
             emptyList()
         }
+        val recordingHere = if (inRecordingFolder) recordings else emptyList<DownloadedFile>()
         val lockedHere = if (vault == DownloadLibrary.VAULT_LOCKED) {
             locked.filter { snap.folderOf(it.name) == currentPath }
         } else {
@@ -382,23 +433,31 @@ class DownloadsSheet(
 
         val fileRows = ArrayList<Any>()
         fileRows.addAll(publicHere)
+        fileRows.addAll(recordingHere)
         fileRows.addAll(lockedHere)
         sortRows(fileRows)
 
-        val total = folderRows.size + fileRows.size
+        val folderCount = folderRows.size + (if (showRecordingFolder) 1 else 0)
+        val total = folderCount + fileRows.size
         countLabel.text = when {
+            inRecordingFolder && fileRows.isEmpty() ->
+                "🔴 Recording 폴더는 비어 있어요. 영상 전체화면이나 재생 창에서 🔴 를 눌러 녹화하세요."
             total == 0 -> if (vault == DownloadLibrary.VAULT_LOCKED) {
                 "이 폴더는 비어 있어요. 잠근 파일은 여기에만 보입니다."
             } else {
                 "이 폴더는 비어 있어요."
             }
-            else -> "폴더 " + folderRows.size + " · 파일 " + fileRows.size + " · " + sortLabel()
+            else -> "폴더 " + folderCount + " · 파일 " + fileRows.size + " · " + sortLabel()
         }
 
         if (currentPath.isNotEmpty()) {
             listBox.addView(upRow())
         }
 
+        if (showRecordingFolder) {
+            listBox.addView(divider())
+            listBox.addView(folderRow(PrivateStore.RECORDING, recordings.size, label = "🔴 " + PrivateStore.RECORDING))
+        }
         for (child in folderRows) {
             listBox.addView(divider())
             listBox.addView(folderRow(child, snap.fileCount(child)))
@@ -500,21 +559,21 @@ class DownloadsSheet(
         return row
     }
 
-    private fun folderRow(path: String, count: Int): View {
+    private fun folderRow(path: String, count: Int, label: String? = null): View {
         val row = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
             setPadding(Skin.dp(activity, 2), Skin.dp(activity, 10), Skin.dp(activity, 2), Skin.dp(activity, 10))
             isClickable = true
         }
-        row.addView(iconBox("📁"))
+        row.addView(iconBox(if (label != null) "🔴" else "📁"))
         val texts = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             setPadding(Skin.dp(activity, 10), 0, 0, 0)
         }
         texts.addView(TextView(activity).apply {
-            text = DownloadLibrary.nameOf(path)
+            text = label ?: DownloadLibrary.nameOf(path)
             textSize = 13.5f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Skin.text(activity))
@@ -522,28 +581,40 @@ class DownloadsSheet(
             ellipsize = TextUtils.TruncateAt.END
         })
         texts.addView(TextView(activity).apply {
-            text = "폴더 · 파일 " + count + "개"
+            text = if (label != null) "화면 녹화 · 파일 " + count + "개" else "폴더 · 파일 " + count + "개"
             textSize = 11.5f
             setTextColor(Skin.muted(activity))
         })
         row.addView(texts)
-        row.addView(moreButton { folderMenu(path) })
+        // 녹화 폴더는 갈피(폴더 갈피)가 아니라 앱 보관함의 실제 폴더라, 이름 바꾸기·옮기기가 없습니다.
+        if (label == null) row.addView(moreButton { folderMenu(path) })
         row.setOnClickListener { enterFolder(path) }
-        row.setOnLongClickListener {
-            folderMenu(path)
-            true
+        if (label == null) {
+            row.setOnLongClickListener {
+                folderMenu(path)
+                true
+            }
         }
         return row
     }
 
     private fun publicRow(file: DownloadedFile): View {
+        val when_ = DownloadsStore.formatDate(file.modified)
+        val mark = when {
+            file.recording -> "🔴 화면 녹화"
+            file.private -> "🔐 앱 보관함"
+            else -> ""
+        }
         val row = fileRowShell(
             name = file.name,
             subtitle = DownloadsStore.formatSize(file.size) +
-                DownloadsStore.formatDate(file.modified).let { if (it.isBlank()) "" else " · " + it },
+                (if (when_.isBlank()) "" else " · " + when_) +
+                (if (mark.isBlank()) "" else " · " + mark),
             uri = file.uri,
             video = isVideo(file.name, file.mime),
             lockedMark = false,
+            // v2.2.0: 보관함 파일은 실제 경로를 함께 넘겨, 첫 장면을 뽑아도 되는지 미리 봅니다.
+            filePath = file.path,
             onMore = { menuForPublic(file) }
         )
         row.setOnClickListener { openPublic(file) }
@@ -579,6 +650,7 @@ class DownloadsSheet(
         uri: Uri?,
         video: Boolean,
         lockedMark: Boolean,
+        filePath: String? = null,
         onMore: () -> Unit
     ): LinearLayout {
         val row = LinearLayout(activity).apply {
@@ -587,7 +659,7 @@ class DownloadsSheet(
             setPadding(Skin.dp(activity, 2), Skin.dp(activity, 9), Skin.dp(activity, 2), Skin.dp(activity, 9))
             isClickable = true
         }
-        row.addView(fileIcon(name, uri, video))
+        row.addView(fileIcon(name, uri, video, filePath))
         val texts = LinearLayout(activity).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -612,7 +684,7 @@ class DownloadsSheet(
     }
 
     /** 영상이면 첫 장면 썸네일, 아니면(또는 못 읽으면) 종류 아이콘. */
-    private fun fileIcon(name: String, uri: Uri?, video: Boolean): View {
+    private fun fileIcon(name: String, uri: Uri?, video: Boolean, filePath: String? = null): View {
         val size = Skin.dp(activity, 44)
         val box = FrameLayout(activity).apply {
             layoutParams = LinearLayout.LayoutParams(size, size)
@@ -635,7 +707,7 @@ class DownloadsSheet(
                 scaleType = ImageView.ScaleType.CENTER_CROP
             }
             box.addView(image)
-            loadThumb(name + "|" + uri, uri, image)
+            loadThumb(name + "|" + uri, uri, image, filePath)
         }
         return box
     }
@@ -684,7 +756,7 @@ class DownloadsSheet(
 
     // ---------------------------------------------------------------- 썸네일
 
-    private fun loadThumb(key: String, uri: Uri, target: ImageView) {
+    private fun loadThumb(key: String, uri: Uri, target: ImageView, filePath: String? = null) {
         val cached = thumbs.get(key)
         if (cached != null) {
             target.setImageBitmap(cached)
@@ -692,6 +764,10 @@ class DownloadsSheet(
         }
         target.tag = key
         if (thumbPending.contains(key)) return
+        // v2.2.0: 끝나지 않았거나 깨진 영상(화면 녹화가 도중에 끝난 파일 등)은 해독기에
+        // 넘기지 않습니다. 넘기면 네이티브 해독기가 앱을 통째로 꺼 버릴 수 있습니다.
+        val local = localFileOf(uri, filePath)
+        if (!VideoFileCheck.thumbSafe(local)) return
         thumbPending.add(key)
         try {
             thumbPool.execute {
@@ -701,14 +777,20 @@ class DownloadsSheet(
                 CrashLog.step(activity, "다운로드 목록 · 첫 장면 읽기: " + key.substringBefore("|"))
                 val bitmap = try {
                     makeThumb(uri)
+                } catch (t: Throwable) {
+                    null
                 } finally {
                     CrashLog.clearStep(activity)
                 }
                 ui.post {
                     thumbPending.remove(key)
-                    if (bitmap != null) {
-                        thumbs.put(key, bitmap)
-                        if (target.tag == key) target.setImageBitmap(bitmap)
+                    try {
+                        if (bitmap != null) {
+                            thumbs.put(key, bitmap)
+                            if (target.tag == key) target.setImageBitmap(bitmap)
+                        }
+                    } catch (t: Throwable) {
+                        // 창이 이미 닫혀 뷰가 떨어져 나갔을 수 있습니다. 무시합니다.
                     }
                 }
             }
@@ -717,20 +799,65 @@ class DownloadsSheet(
         }
     }
 
+    /**
+     * 영상에서 첫 장면을 뽑습니다 (v2.1.8 → v2.1.9).
+     *
+     * MediaMetadataRetriever 는 깨졌거나 아직 다 안 써진 영상에서 앱을 통째로 죽일 수 있는
+     * 네이티브 코드를 부릅니다. 그래서 모든 단계를 Throwable 까지 잡는 try/catch 로 감싸고,
+     * 어느 단계에서 실패했는지 남기도록 했습니다. 실패하면 썸네일 없이(🎬 아이콘으로) 그립니다.
+     */
+    /**
+     * 화면 녹화에서 첫 장면을 뽑습니다 (v2.2.0: 해독기가 부르는 모든 단계를 하나씩 감쌌습니다).
+     *
+     * MediaMetadataRetriever 는 깨졌거나 아직 다 안 써진 영상에서 앱을 통째로 죽일 수 있는
+     * 네이티브 코드를 부릅니다. 그래서 모든 단계를 Throwable 까지 잡는 try/catch 로 감싸고,
+     * 어느 단계에서 실패했는지 남기도록 했습니다. 실패하면 썸네일 없이(🎬 아이콘으로) 그립니다.
+     */
     private fun makeThumb(uri: Uri): Bitmap? {
-        val retriever = MediaMetadataRetriever()
+        var retriever: MediaMetadataRetriever? = null
         return try {
+            CrashLog.step(activity, "썸네일 · 해독기 열기")
+            retriever = MediaMetadataRetriever()
             retriever.setDataSource(activity, uri)
-            val frame = retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
-                ?: retriever.frameAtTime
-            frame?.let { squareThumb(it) }
+            CrashLog.step(activity, "썸네일 · 첫 장면 뽑기")
+            val frame = try {
+                retriever.getFrameAtTime(1_000_000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (t: Throwable) {
+                null
+            } ?: try {
+                retriever.frameAtTime
+            } catch (t: Throwable) {
+                null
+            }
+            if (frame == null) return null
+            CrashLog.step(activity, "썸네일 · 정사각형으로 줄이기")
+            squareThumb(frame)
         } catch (t: Throwable) {
             null
         } finally {
             try {
-                retriever.release()
+                retriever?.release()
             } catch (t: Throwable) {
             }
+        }
+    }
+
+    /**
+     * 해독기에 넘길 수 있는 실제 파일이면 그 파일을, 아니면 null 을 돌려줍니다.
+     * 앱 보관함 파일은 목록이 들고 있는 경로를 그대로 쓰고, content:// 는 판단하지 않습니다.
+     */
+    private fun localFileOf(uri: Uri, filePath: String?): File? {
+        if (!filePath.isNullOrBlank()) {
+            return try {
+                File(filePath)
+            } catch (t: Throwable) {
+                null
+            }
+        }
+        return try {
+            if (uri.scheme == "file") File(uri.path ?: return null) else null
+        } catch (t: Throwable) {
+            null
         }
     }
 
@@ -990,13 +1117,16 @@ class DownloadsSheet(
             // 다운로드 목록 창(다른 창)이 영상을 가리지 않도록 먼저 닫습니다.
             // v2.1.6: 닫힘을 앱에도 알려, 재생 창을 닫았을 때 탐색기가 뒤에 다시 뜨지 않게 합니다.
             dismiss()
-            VideoPlayerDialog(
+            val player = VideoPlayerDialog(
                 activity = activity,
                 title = name,
                 uri = uri,
                 // 잠금 보관함의 비밀 영상은 🕒 최근 기록에 남기지 않습니다.
                 recordRecent = !secret
-            ).show()
+            )
+            // v2.1.8 (요구사항 5): 재생 창 안의 🔴 로 포커스 녹화를 시작합니다.
+            if (onRecordVideo != null) player.onRecord = onRecordVideo
+            player.show()
         } catch (t: Throwable) {
             toast("영상을 열지 못했어요")
         }
@@ -1166,15 +1296,34 @@ class DownloadsSheet(
 
     private fun menuForPublic(file: DownloadedFile) {
         var menu: AlertDialog? = null
-        val items = listOf(
-            "📂 열기" to { openPublic(file) },
-            "📤 공유" to { sharePublic(file) },
-            "📁 이동" to { moveFileFlow(keyOf(file), file.name) },
-            "✏️ 이름 바꾸기" to { renamePublic(file) },
-            "🔒 4자리 비밀번호로 잠금" to { lockFile(file) },
-            "🗑️ 삭제" to { confirmDeletePublic(file) }
-        )
+        val items = ArrayList<Pair<String, () -> Unit>>()
+        items.add("📂 열기" to { openPublic(file) })
+        items.add("📤 공유" to { sharePublic(file) })
+        // v2.1.8 (요구사항 2): 앱 보관함 파일은 사용자가 원할 때만 폰(갤러리·내 파일)으로 내보냅니다.
+        if (file.private) items.add("📤 폰으로 내보내기" to { exportToPhone(file) })
+        items.add("📁 이동" to { moveFileFlow(keyOf(file), file.name) })
+        items.add("✏️ 이름 바꾸기" to { renamePublic(file) })
+        items.add("🔒 4자리 비밀번호로 잠금" to { lockFile(file) })
+        items.add("🗑️ 삭제" to { confirmDeletePublic(file) })
         menu = actionMenu(file.name, items) { menu?.dismiss() }
+    }
+
+    /** 📤 폰으로 내보내기 (v2.1.8, 요구사항 2) — 보관함 원본은 그대로 두고 공용 Download 로 사본을 냅니다. */
+    private fun exportToPhone(file: DownloadedFile) {
+        val uri = try {
+            PrivateStore.export(activity, file)
+        } catch (t: Throwable) {
+            null
+        }
+        if (uri != null) {
+            toast("폰의 Download/CleanShield 폴더로 내보냈어요. 갤러리·내 파일에서 볼 수 있어요")
+        } else {
+            Dialogs.note(
+                activity,
+                "내보내지 못했어요",
+                "이 파일을 폰의 공용 폴더로 복사하지 못했어요. 저장 공간을 확인한 뒤 다시 시도해 주세요."
+            )
+        }
     }
 
     private fun menuForLocked(item: LockedFile) {

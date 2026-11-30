@@ -33,7 +33,7 @@ import javax.crypto.spec.SecretKeySpec
  *
  * 두 가지를 한 서비스가 맡습니다.
  *  - **HLS (.m3u8) 스트림**: 가장 좋은 화질을 고르고, AES-128 로 잠긴 조각은 풀어서 이어 붙인 뒤
- *    Download 폴더에 MP4/TS 로 저장합니다.
+ *    앱 비공개 보관함([PrivateStore])에 MP4/TS 로 저장합니다.
  *  - **일반 파일 (mp4/webm/mkv/음원 등)**: 새로 생긴 [RangeDownloader] 로 내려받습니다.
  *
  * v2.1.7 의 세 가지 변화 (요구사항 1·3):
@@ -249,7 +249,7 @@ class DownloadService : Service() {
 
     /**
      * mp4·mkv·음원 같은 **일반 파일**을 받습니다 (v2.1.7, 요구사항 1).
-     * 서버가 나눠 받기를 허용하면 4~8스레드로, 아니면 한 줄기로 받고 Download 폴더에 저장합니다.
+     * 서버가 나눠 받기를 허용하면 4~8스레드로, 아니면 한 줄기로 받아 앱 비공개 보관함에 저장합니다.
      */
     private fun runDirect(
         url: String,
@@ -275,7 +275,8 @@ class DownloadService : Service() {
             }
             val mime = DownloadHelper.mimeFor(url)
             val fileName = ensureExtension(baseName, extensionFor(mime, url))
-            val saved = save(tmp, fileName, mime) ?: throw RuntimeException("다운로드 폴더에 저장하지 못했어요")
+            val saved = save(tmp, fileName, mime) ?: throw RuntimeException("앱 보관함에 저장하지 못했어요")
+            DownloadCenter.update(id, note = "보관함에 저장됨")
             return saved
         } finally {
             try {
@@ -334,7 +335,7 @@ class DownloadService : Service() {
                 }
                 val mime = DownloadHelper.mimeFor(baseName)
                 val saved = save(tmp, ensureExtension(baseName, ".mp4"), mime)
-                    ?: throw RuntimeException("다운로드 폴더에 저장하지 못했어요")
+                    ?: throw RuntimeException("앱 보관함에 저장하지 못했어요")
                 return saved
             } finally {
                 try {
@@ -409,7 +410,7 @@ class DownloadService : Service() {
             tmp.delete()
         } catch (t: Throwable) {
         }
-        if (saved == null) throw RuntimeException("다운로드 폴더에 저장하지 못했어요")
+        if (saved == null) throw RuntimeException("앱 보관함에 저장하지 못했어요")
         return saved
     }
 
@@ -600,23 +601,14 @@ class DownloadService : Service() {
 
     // ---------------------------------------------------------------- saving
 
+    /**
+     * 받은 파일을 **앱 비공개 보관함**에 넣습니다 (v2.1.8, 요구사항 2).
+     * v2.1.7 까지는 공용 Download 폴더(MediaStore)에 넣어 삼성 갤러리·내 파일에 그대로 보였습니다.
+     * 이제는 filesDir/archive 로 옮겨, 다른 앱에는 보이지 않습니다(앱 다운로드 탐색기에서만).
+     */
     private fun save(tmp: File, displayName: String, mime: String): String? {
         return try {
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, displayName)
-                put(MediaStore.MediaColumns.MIME_TYPE, mime)
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val resolver = contentResolver
-            val uri: Uri = resolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return null
-            resolver.openOutputStream(uri)?.use { output ->
-                tmp.inputStream().use { input -> input.copyTo(output) }
-            }
-            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-            resolver.update(uri, done, null, null)
-            displayName
+            PrivateStore.importFile(this, tmp, displayName, recording = false)
         } catch (t: Throwable) {
             null
         }
@@ -699,7 +691,7 @@ class DownloadService : Service() {
             )
             val notification = Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("다운로드 완료")
-                .setContentText(savedName + " · 다운로드 폴더에 저장했어요")
+                .setContentText(savedName + " · 앱 다운로드 목록에 저장했어요")
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setAutoCancel(true)
                 .setContentIntent(pending)

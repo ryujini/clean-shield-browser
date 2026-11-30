@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  창이 닫힐 때의 움직임 (v2.2.0).
+  v2.1.8 은 열 때만 부드럽게 떠올랐고(Pop.appear), 닫을 때는 그대로 사라졌습니다.
+  이제 모든 팝업이 180ms 동안 흐려지며 아주 조금 작아진 뒤 사라집니다.
+-->
+<set xmlns:android="http://schemas.android.com/apk/res/android"
+    android:interpolator="@android:anim/decelerate_interpolator"
+    android:fillAfter="true">
+    <alpha
+        android:fromAlpha="1.0"
+        android:toAlpha="0.0"
+        android:duration="180" />
+    <scale
+        android:fromXScale="1.0"
+        android:toXScale="0.97"
+        android:fromYScale="1.0"
+        android:toYScale="0.97"
+        android:pivotX="50%"
+        android:pivotY="50%"
+        android:duration="180" />
+</set>

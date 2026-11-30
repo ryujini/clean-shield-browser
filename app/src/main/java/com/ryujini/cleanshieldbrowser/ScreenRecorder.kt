@@ -22,6 +22,7 @@ import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import android.view.Surface
 import android.view.WindowManager
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -44,7 +45,12 @@ import java.util.Locale
 class ScreenRecorder(
     private val context: Context,
     private val projection: MediaProjection,
-    private val recordAudio: Boolean
+    private val recordAudio: Boolean,
+    /**
+     * v2.1.8 (요구사항 5): 순수 영상 뷰만 잘라 담을 네모(화면 좌표, 픽셀).
+     * null 이면 예전처럼 화면 전체를 담습니다.
+     */
+    private val crop: android.graphics.Rect? = null
 ) {
 
     companion object {
@@ -64,9 +70,16 @@ class ScreenRecorder(
     private var audioRecord: AudioRecord? = null
     private var virtualDisplay: VirtualDisplay? = null
     private var inputSurface: Surface? = null
-    private var fileDescriptor: ParcelFileDescriptor? = null
-    private var outputUri: Uri? = null
     private var drainThread: HandlerThread? = null
+
+    /** v2.1.8: 영상 영역만 잘라 그리는 도우미(화면 전체 표면 대신). */
+    private var cropCapture: CropCapture? = null
+
+    /** v2.1.8: 녹화 파일은 앱 비공개 보관함(filesDir/archive/Recording)에 만듭니다. */
+    private var outputFile: File? = null
+    private var screenWidth = 0
+    private var screenHeight = 0
+    private var screenDpi = 0
 
     private var videoTrack = -1
     private var audioTrack = -1
@@ -81,7 +94,7 @@ class ScreenRecorder(
     private var videoThread: Thread? = null
     private var audioThread: Thread? = null
 
-    /** Download 폴더에 저장한 파일 이름 (녹화가 시작되었을 때 정해집니다). */
+    /** 보관함 Recording 폴더에 저장한 파일 이름 (녹화가 시작되었을 때 정해집니다). */
     var fileName: String = ""
         private set
 
@@ -103,6 +116,9 @@ class ScreenRecorder(
         val height = size.second
         val density = size.third
         if (width < 16 || height < 16) return false
+        screenWidth = width
+        screenHeight = height
+        screenDpi = density
 
         if (!openOutput()) return false
         if (!setupVideo(width, height)) {
@@ -115,7 +131,7 @@ class ScreenRecorder(
             releaseQuietly()
             return false
         }
-        if (!createVirtualDisplay(width, height, density)) {
+        if (!createDisplay(width, height, density)) {
             releaseQuietly()
             return false
         }
@@ -135,6 +151,12 @@ class ScreenRecorder(
     fun stop() {
         if (!running && muxer == null) return
         running = false
+        // v2.1.8: 영상 영역만 그리던 표면을 먼저 놓아야 마지막 장면까지 들어갑니다.
+        try {
+            cropCapture?.stop()
+        } catch (t: Throwable) {
+        }
+        cropCapture = null
         try {
             virtualDisplay?.release()
         } catch (t: Throwable) {
@@ -202,23 +224,15 @@ class ScreenRecorder(
         return Triple(width.coerceAtLeast(16), height.coerceAtLeast(16), density)
     }
 
-    /** Download 폴더에 빈 MP4 를 만들고 그리로 씁니다(녹화 중에는 목록에 보이지 않게 숨김). */
+    /**
+     * 앱 비공개 보관함의 Recording 폴더에 빈 MP4 를 만들고 그리로 씁니다 (v2.1.8, 요구사항 2·5).
+     * 갤러리·내 파일에는 보이지 않고, 다운로드 탐색기의 🔴 Recording 폴더에서 봅니다.
+     */
     private fun openOutput(): Boolean {
         return try {
-            val stamp = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.KOREA).format(Date())
-            val name = "지니녹화_" + stamp + ".mp4"
-            val values = ContentValues().apply {
-                put(MediaStore.MediaColumns.DISPLAY_NAME, name)
-                put(MediaStore.MediaColumns.MIME_TYPE, "video/mp4")
-                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
-                put(MediaStore.MediaColumns.IS_PENDING, 1)
-            }
-            val uri = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
-                ?: return false
-            val pfd = context.contentResolver.openFileDescriptor(uri, "rw") ?: return false
-            outputUri = uri
-            fileDescriptor = pfd
-            fileName = name
+            val file = PrivateStore.newRecordingFile(context)
+            outputFile = file
+            fileName = file.name
             true
         } catch (t: Throwable) {
             false
@@ -305,13 +319,41 @@ class ScreenRecorder(
     }
 
     private fun setupMuxer(): Boolean {
-        val pfd = fileDescriptor ?: return false
+        val file = outputFile ?: return false
         return try {
-            muxer = MediaMuxer(pfd.fileDescriptor, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            file.parentFile?.mkdirs()
+            muxer = MediaMuxer(file.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
             true
         } catch (t: Throwable) {
             false
         }
+    }
+
+    /**
+     * 화면 받기를 시작합니다 (v2.1.8, 요구사항 5).
+     *
+     * 잘라 낼 네모가 있으면 [CropCapture] 가 화면 전체를 받아 **영상 영역만** 부호화기에 그립니다.
+     * GL 을 못 쓰는 기기에서는 예전처럼 화면 전체를 그대로 담습니다(녹화가 실패하지 않게).
+     */
+    private fun createDisplay(width: Int, height: Int, density: Int): Boolean {
+        val rect = crop
+        if (rect != null && rect.width() >= 16 && rect.height() >= 16 &&
+            (rect.width() < width - 8 || rect.height() < height - 8)
+        ) {
+            val surface = inputSurface
+            if (surface != null) {
+                val capture = CropCapture(projection, width, height, density, rect, surface)
+                if (capture.start()) {
+                    cropCapture = capture
+                    return true
+                }
+                try {
+                    capture.stop()
+                } catch (t: Throwable) {
+                }
+            }
+        }
+        return createVirtualDisplay(width, height, density)
     }
 
     /**
@@ -546,8 +588,9 @@ class ScreenRecorder(
 
     // ---------------------------------------------------------------- 정리
 
-    /** 녹화한 파일을 다운로드 폴더에 보이게 하고 모든 자원을 놓아 줍니다. */
+    /** 녹화 파일을 닫고 모든 자원을 놓아 줍니다 (v2.1.8: 보관함 Recording 폴더에 바로 둡니다). */
     private fun finalizeOutput() {
+        val started = muxerStarted
         try {
             if (muxerStarted) muxer?.stop()
         } catch (t: Throwable) {
@@ -592,6 +635,11 @@ class ScreenRecorder(
         }
         virtualDisplay = null
         try {
+            cropCapture?.stop()
+        } catch (t: Throwable) {
+        }
+        cropCapture = null
+        try {
             projection.stop()
         } catch (t: Throwable) {
         }
@@ -600,22 +648,15 @@ class ScreenRecorder(
         } catch (t: Throwable) {
         }
         drainThread = null
-        // 녹화가 끝난 파일을 Download 폴더의 목록에 보이게 합니다.
-        val uri = outputUri
-        val pfd = fileDescriptor
-        try {
-            pfd?.close()
-        } catch (t: Throwable) {
-        }
-        fileDescriptor = null
-        if (uri != null) {
+        // 아무 장면도 담지 못했으면(바로 멈춘 경우) 깨진 파일을 남기지 않고 지웁니다.
+        if (!started) {
             try {
-                val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
-                context.contentResolver.update(uri, done, null, null)
+                outputFile?.delete()
             } catch (t: Throwable) {
             }
+            fileName = ""
         }
-        outputUri = null
+        outputFile = null
         running = false
     }
 

@@ -2,6 +2,33 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
+## v2.2.0 새 소식 (v2.1.8 의 포커스 녹화·부드러운 전환을 되살리고, 목록이 꺼지던 원인을 막음)
+
+v2.1.9 에서 되돌렸던 v2.1.8 의 기능을 다시 넣었습니다. 이번에는 **다운로드 목록을 열면 앱이 꺼지던 문제**를 코드로 막고 넣었습니다.
+
+- **🛡 목록이 꺼지지 않게 고친 곳** (`DownloadsSheet`, `VideoFileCheck`, `PrivateStore`, `MainActivity`)
+  - 첫 장면(썸네일)을 뽑기 전에 파일 모양을 싸게 확인합니다(`VideoFileCheck`). 화면 녹화가 도중에 끝나 **MP4 꼬리(`moov`)가 없는 파일**은 `MediaMetadataRetriever` 에 넘기지 않고 🎬 아이콘으로만 그립니다. 예전에는 그 해독기가 예외가 아니라 신호로 죽어 앱 전체가 사라졌습니다.
+  - 파일이 없거나 1KB 보다 작은 경우도 건너뜁니다.
+  - 썸네일 추출의 모든 단계(해독기 열기 → 첫 장면 → 정사각형 줄이기)를 `try/catch (Throwable)` 로 감싸고 `CrashLog.step(...)` 로 하던 일을 적습니다.
+  - 목록 열기(`show`) · 다시 읽기(`reload`) · 그리기(`render`) 전체를 `try/catch` 로 감싸, 안에서 무슨 일이 생겨도 앱은 살아 있고 `CrashLog.record(...)` 로 기록만 남깁니다.
+  - `PrivateStore` 의 폴더 만들기(`filesDir/archive`, `.../Recording`)를 예외 없이 넘어가게 했습니다.
+  - 자동 검증: `VideoFileCheckTest` 7개 — 1KB 미만 · 없는 파일 · 꼬리에 `moov` 가 있는 완성본 · `moov` 없는 중단된 녹화 · 다른 형식 · 확장자 판별.
+- **🔴 Aloha 스타일 포커스 녹화** (`FocusRecording` · `CropCapture` · `ScreenRecorder` · `VideoPlayerDialog`)
+  - 🛡 설정의 `🔴 화면 녹화` 메뉴 대신, **웹 전체화면 오른쪽 위**와 **앱 안 재생 창 위쪽**의 `🔴` 로 바로 녹화합니다.
+  - 녹화가 시작되면 화면 전체를 덮는 판이 모든 터치를 받아 탐색바·재생 단추·핀치를 잠그고 `⏹ 정지` 하나만 남깁니다. 3초 손대지 않으면 단추가 30% 로 흐려지고, 만지면 다시 선명해집니다.
+  - 화면 전체가 아니라 **순수 영상 영역만 잘라** 앱 소리와 함께 MP4 로 담습니다(GL 이 안 되는 기기는 화면 전체로 자동 대체).
+- **🔐 파일은 앱 비공개 보관함에** (`PrivateStore`)
+  - 새로 받은 파일은 `filesDir/archive`, 화면 녹화는 `filesDir/archive/Recording` 에 들어가 갤러리·내 파일에 보이지 않습니다. 다운로드 탐색기 맨 위의 **`🔴 Recording` 폴더**에서 봅니다.
+  - 다른 앱으로 보낼 때만 파일을 길게 눌러 **`📤 폰으로 내보내기`** — 공용 `Download/CleanShield` 에 사본을 만들고 원본은 그대로 둡니다.
+- **🪟 팝업이 겹쳐 남지 않습니다** (`ModalStack`, `MainActivity.closeAllModals`)
+  - 설정 · 영상 다운로드 · 목록 · 탭 격자 창을 한 곳에 모아 두고, `📁 다운로드 목록 열기` 에서 열려 있는 창을 전부 닫습니다.
+- **✨ 화면 전환이 부드럽게** (`Pop`, `res/anim/jini_pop_out.xml`)
+  - 모든 팝업이 220ms 동안 살짝 작은 데서 커지며 떠오르고(`Pop.appear`), 닫힐 때는 180ms 동안 흐려지며 조금 작아집니다(창 애니메이션 `JiniPopupExit`).
+  - 전체화면 진입/종료, 재생 창, 지니 AI 창도 같은 움직임을 씁니다.
+- **v2.1.9 의 기능은 그대로** — `CrashLog`(오류 기록 창 · `last_crash.txt` · `crashlogs/`), `FullscreenRotationGuard`(가로 → 세로 회전 시 웹 복귀), `🕒 최근영상` 이름표.
+- 버전: `versionCode = 22`, `versionName = "2.2.0"` — v2.1.9 위에 덮어 설치할 수 있습니다.
+- 자동 테스트: `gradle :app:testDebugUnitTest` **69개 전부 통과** (CrashLog 10 · PinchZoom 9 · PlayerBoxTouch 8 · FocusRecording 7 · PrivateStore 7 · VideoFileCheck 7 · FullscreenRotationGuard 6 · RangeDownloader 5 · ModalStack 4 · DownloadsSheet 3 · DownloadsSheetV218 3).
+
 ## v2.1.9 새 소식 (v2.1.7 로 되돌림 · 두 가지만 남김 · 오류 기록 파일)
 
 - **↩️ v2.1.7 코드로 되돌렸습니다**
