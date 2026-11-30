@@ -25,11 +25,7 @@ data class DownloadedFile(
     val uri: Uri,
     val path: String?,
     val inMediaStore: Boolean,
-    val mime: String,
-    /** v2.1.8: 앱 비공개 보관함(filesDir/archive)에 있는 파일이면 true — `📤 폰으로 내보내기` 가 붙습니다. */
-    val private: Boolean = false,
-    /** v2.1.8: 화면 녹화 파일(보관함의 Recording 폴더)이면 true. */
-    val recording: Boolean = false
+    val mime: String
 )
 
 /**
@@ -43,10 +39,8 @@ data class DownloadedFile(
  *    앱이 직접 만든 파일은 권한 없이도 보이고, 그 밖의 항목은 안드로이드가 허용하는 만큼만 보입니다.
  * 2. Download 폴더의 실제 파일 : Download 바로 아래, 그리고 예전 버전이 쓰던 CleanShield 와
  *    새 이름의 JiniBrowser 폴더. 기존에 받아 둔 파일이 목록에서 사라지지 않게 하기 위해서입니다.
- * 3. 앱 비공개 보관함 : v2.1.8 부터 새로 받은 파일이 놓이는 `filesDir/archive`
- *    ([PrivateStore]). 갤러리·내 파일에는 보이지 않습니다.
  *
- * 같은 파일이 여러 곳에서 잡히므로 이름+크기로 한 번만 남깁니다.
+ * 같은 파일이 양쪽에서 잡히므로 이름+크기로 한 번만 남깁니다.
  */
 object DownloadsStore {
 
@@ -60,15 +54,6 @@ object DownloadsStore {
         fun add(file: DownloadedFile) {
             val key = file.name.lowercase() + "|" + file.size
             if (seen.add(key)) out.add(file)
-        }
-
-        // v2.1.8 (요구사항 2): 새로 받은 파일은 앱 비공개 보관함에 있습니다. 녹화 파일은
-        // 다운로드 탐색기의 🔴 Recording 폴더에서 따로 보여 주므로 여기서는 뺍니다.
-        try {
-            PrivateStore.listReceived(context).forEach { item ->
-                PrivateStore.asDownloaded(context, item)?.let { add(it) }
-            }
-        } catch (t: Throwable) {
         }
 
         try {

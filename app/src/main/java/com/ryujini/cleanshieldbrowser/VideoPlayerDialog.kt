@@ -119,15 +119,6 @@ class VideoPlayerDialog(
     private var speedBtn: TextView? = null
     private var playerBox: PlayerBox? = null
 
-    /**
-     * v2.1.8 (요구사항 5): 상단의 🔴 포커스 녹화 단추를 눌렀을 때.
-     * 잘라 낼 영상 네모(화면 좌표)를 넘겨 줍니다. null 이면 화면 전체를 담습니다.
-     */
-    var onRecord: ((android.graphics.Rect?) -> Unit)? = null
-
-    /** 포커스 녹화 중인지(단추·손짓을 잠근 상태). */
-    private var focusRecording = false
-
     private val handler = Handler(Looper.getMainLooper())
     private var savedBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
     private var prepared = false
@@ -230,15 +221,6 @@ class VideoPlayerDialog(
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.MIDDLE
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-        })
-        top.addView(TextView(activity).apply {
-            text = "🔴"
-            textSize = 13f
-            setTextColor(Color.WHITE)
-            gravity = Gravity.CENTER
-            setPadding(dp(9), dp(2), dp(9), dp(2))
-            isClickable = true
-            setOnClickListener { onRecord?.invoke(recordCrop()) }
         })
         top.addView(TextView(activity).apply {
             text = "✕"
@@ -401,8 +383,6 @@ class VideoPlayerDialog(
         host.addView(root)
         overlay = root
         active = this
-        // v2.1.8 (요구사항 4): 재생 창도 툭 나타나지 않고 부드럽게 커지며 떠오릅니다.
-        Pop.appear(root, 0.96f, 240L)
 
         // v2.1.6: 🕒 최근 본 영상 기록 (잠금 보관함의 비밀 영상은 남기지 않습니다).
         if (recordRecent) {
@@ -429,42 +409,6 @@ class VideoPlayerDialog(
         } catch (t: Throwable) {
         }
     }
-
-    // ---------------------------------------------------------------- 포커스 녹화 (v2.1.8)
-
-    /** 지금 영상이 그려지는 네모(화면 좌표). 검은 띠·단추는 잘려 나갑니다. */
-    fun recordCrop(): android.graphics.Rect? = VideoRect.onScreen(texture, videoAspect)
-
-    /** 영상을 그리는 뷰 (테스트·디버그용). */
-    fun videoViewForRecord(): View? = texture
-
-    /**
-     * 포커스 녹화 모드로 들어가고 나올 때 (v2.1.8, 요구사항 5).
-     * 녹화 중에는 위쪽 제목·✕·아래 막대·오프닝 건너뛰기·안내를 모두 숨겨, 영상만 남깁니다.
-     * (그 위의 ⏹ 판이 따로 떠 있어 손짓은 어차피 잠깁니다.)
-     */
-    fun setFocusRecording(on: Boolean) {
-        focusRecording = on
-        if (on) {
-            try {
-                topBar?.visibility = View.GONE
-                controls?.visibility = View.GONE
-                skipBtn?.visibility = View.GONE
-                hud?.visibility = View.GONE
-            } catch (t: Throwable) {
-            }
-            return
-        }
-        try {
-            topBar?.visibility = View.VISIBLE
-            controls?.visibility = View.VISIBLE
-        } catch (t: Throwable) {
-        }
-        hideControlsBriefly()
-    }
-
-    val isFocusRecording: Boolean
-        get() = focusRecording
 
     // ---------------------------------------------------------------- 재생기
 
@@ -1129,13 +1073,9 @@ class VideoPlayerDialog(
         handler.removeCallbacks(hideHud)
         handler.removeCallbacks(skipHide)
         if (root != null) {
-            // v2.1.8 (요구사항 4): 닫힐 때도 흐려지며 조금 작아진 뒤 사라집니다.
-            val parent = root.parent as? ViewGroup
-            Pop.disappear(root, 180L) {
-                try {
-                    parent?.removeView(root)
-                } catch (t: Throwable) {
-                }
+            try {
+                (root.parent as? ViewGroup)?.removeView(root)
+            } catch (t: Throwable) {
             }
         }
         restoreBrightness()

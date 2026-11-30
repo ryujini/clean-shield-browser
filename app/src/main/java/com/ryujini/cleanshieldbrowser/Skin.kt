@@ -12,7 +12,6 @@ import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
-import android.view.animation.DecelerateInterpolator
 import android.widget.FrameLayout
 import android.widget.ArrayAdapter
 import android.widget.LinearLayout
@@ -408,59 +407,6 @@ class DlgButton(
 }
 
 /**
- * 화면·팝업이 나타나고 사라질 때의 부드러운 움직임 (v2.1.8, 요구사항 4).
- *
- * v2.1.7 까지는 창이 툭 하고 나타났습니다. 이제 모든 팝업·전체화면·재생 창이
- * 220ms 동안 살짝 작은 데서 커지며 흐리게 떠오릅니다(페이드 + 스케일).
- */
-object Pop {
-
-    /** 나타나는 시간(ms). */
-    const val DURATION = 220L
-
-    /** 처음에 얼마나 작게 시작할지. */
-    const val FROM_SCALE = 0.94f
-
-    /** 흐리게 떠오르기만 합니다(배율 변화 없이). */
-    fun fadeIn(view: View, duration: Long = DURATION) {
-        try {
-            view.alpha = 0f
-            view.animate().alpha(1f).setDuration(duration)
-                .setInterpolator(DecelerateInterpolator()).start()
-        } catch (t: Throwable) {
-            view.alpha = 1f
-        }
-    }
-
-    /** 살짝 작은 데서 커지며 나타납니다. */
-    fun appear(view: View, fromScale: Float = FROM_SCALE, duration: Long = DURATION) {
-        try {
-            view.alpha = 0f
-            view.scaleX = fromScale
-            view.scaleY = fromScale
-            view.animate().alpha(1f).scaleX(1f).scaleY(1f).setDuration(duration)
-                .setInterpolator(DecelerateInterpolator()).start()
-        } catch (t: Throwable) {
-            view.alpha = 1f
-            view.scaleX = 1f
-            view.scaleY = 1f
-        }
-    }
-
-    /** 흐려지며 조금 작아진 뒤 [then] 을 부릅니다(닫기). */
-    fun disappear(view: View, duration: Long = DURATION, then: () -> Unit) {
-        try {
-            view.animate().alpha(0f).scaleX(0.97f).scaleY(0.97f).setDuration(duration)
-                .setInterpolator(DecelerateInterpolator())
-                .withEndAction { then() }
-                .start()
-        } catch (t: Throwable) {
-            then()
-        }
-    }
-}
-
-/**
  * 앱의 모든 팝업창을 같은 모양으로 그립니다 (v1.6.0).
  *
  * 안드로이드 기본 AlertDialog 는 각진 흰 네모라 다크모드·글꼴 설정과 따로 놀았습니다.
@@ -549,8 +495,6 @@ object Dialogs {
         } catch (t: Throwable) {
         }
         Skin.skin(outer)
-        // v2.1.8 (요구사항 4): 창이 툭 나타나지 않고 부드럽게 떠오릅니다.
-        Pop.appear(outer)
         return dialog
     }
 

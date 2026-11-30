@@ -2,60 +2,21 @@
 
 광고·팝업·강제 이동을 막고, 영상은 내려받고, 페이지는 한 번에 한국어로 바꾸는 안드로이드 브라우저입니다.
 
-## v2.1.8 새 소식 (팝업닫기 · 비공개 보관함 · 🔴 포커스 녹화 · 회전 복귀 · 부드러운 전환)
+## v2.1.9 새 소식 (v2.1.7 로 되돌림 · 두 가지만 남김 · 오류 기록 파일)
 
-- **🪟 팝업이 이제 정말 닫힙니다** (`ModalStack`, `MainActivity.closeAllModals`)
-  - v2.1.7 에서는 `🛡 설정`·`영상 다운로드` 창의 `📁 다운로드 목록 열기` 가 목록 창만 띄우고 부모 창을 닫지 않아, 목록 창이 위에 겹쳐 남고 영상을 닫으면 뒤에 다시 나타났습니다.
-  - 이제 앱이 여는 모달 창(설정 · 영상 다운로드 · 다운로드 탐색기 · 탭 격자)을 `ModalStack` 한 곳에 모아 두고, `📁 다운로드 목록 열기`·`showDownloadsList`·`📱 폰 영상`·재생 창 열기에서 **열려 있는 창을 전부** 닫습니다.
-  - 자동 검증: `ModalStackTest` 4개 — 세 창이 한 번에 닫히는지, 스스로 닫힌 창은 빠지는지, 하나가 실패해도 나머지가 닫히는지, 두 번 닫아도 안전한지.
-- **🔐 받은 파일·화면 녹화는 이제 앱 비공개 보관함에** (`PrivateStore`)
-  - 공용 `Download/`(MediaStore.Downloads) 대신 `filesDir/archive` 에 저장해, **삼성 갤러리·내 파일에 보이지 않습니다**(4자리로 잠그는 `🔒 잠금 보관함`과는 따로, 비밀번호 없이 바로 보입니다).
-  - 화면 녹화는 `filesDir/archive/Recording` 에 들어가고, 다운로드 탐색기 일반 보관함 맨 위의 **`🔴 Recording` 폴더**에서 바로 봅니다.
-  - 다른 앱으로 보내고 싶을 때만 파일을 길게 눌러 **`📤 폰으로 내보내기`** — 공용 `Download/CleanShield` 에 사본을 만들고 보관함 원본은 그대로 둡니다.
-  - 앱 업데이트 APK 는 설치 흐름을 그대로 쓰려고 예전처럼 공용 Download 폴더로 받습니다.
-  - 자동 검증: `PrivateStoreTest` 7개 — filesDir 안에 저장되는지, 공용 폴더에 안 보이는지, Recording 폴더, 이름 중복 (2), 폴더 탈출 방지, 내보내기, 목록 표시.
-- **🕒 `최근영상` 이름 표시** — 다운로드 탐색기 위쪽의 아이콘만 있던 `🕒` 단추에 이름을 붙였습니다(`🕒 최근영상`).
-- **🔄 가로 → 세로로 돌리면 웹 화면으로 복귀** (`FullscreenRotationGuard`, `MainActivity`)
-  - 웹 전체화면 중 가로로 보다가 폰을 세로로 돌리면 0.5초 뒤 자동으로 `onHideCustomView()` 로 돌아옵니다.
-  - **처음부터 세로로 켠 영상은 튕기지 않습니다**(가로를 한 번 본 뒤에만 동작). 세로로 가는 도중 다시 가로가 되면 취소됩니다.
-  - 자동 검증: `FullscreenRotationGuardTest` 6개.
-- **✨ 화면 전환이 부드러워졌습니다** (`Pop`) — 전체화면 진입/종료, 재생 창, 다운로드 탐색기, 지니 AI, 탭 격자, 모든 팝업이 160~240ms 페이드 + 살짝 커지는 애니메이션으로 나타나고 사라집니다.
-- **🔴 Aloha 스타일 포커스 녹화** (`RecordingOverlay`, `CropCapture`, `ScreenRecorder`, `VideoPlayerDialog`)
-  - 🛡 설정의 `🔴 화면 녹화` 메뉴를 없애고, **웹 전체화면 오른쪽 위**와 **앱 안 재생 창 위쪽**의 `🔴` 로 바로 녹화합니다.
-  - 녹화가 시작되면 화면 전체를 덮는 판이 모든 터치를 받아 탐색바·재생 단추·핀치/제스처를 **모두 잠그고 `⏹ 정지` 하나만** 남깁니다. 3초 동안 손대지 않으면 단추가 반투명(30%)으로 흐려지고, 다시 만지면 선명해집니다.
-  - 화면 전체가 아니라 **순수 영상 뷰 영역(Rect)만 잘라** 앱 소리와 함께 MP4 로 담습니다(`CropCapture` — SurfaceTexture + GL 로 잘라 그리기, GL 을 못 쓰면 화면 전체로 자동 대체). 그래서 상태바·팝업·`⏹` 단추가 영상에 찍히지 않습니다.
-  - 파일은 앱 비공개 보관함의 `Recording` 폴더에 저장됩니다.
-  - 자동 검증: `FocusRecordingTest` 7개 — 잘라 낼 영역이 가운데 대칭인지, 짝수 크기인지, 3초 뒤 흐려지고 만지면 선명해지는지, 뒤쪽 컨트롤이 잠기는지.
-- 자동 테스트: `gradle :app:testDebugUnitTest` **52개 전부 통과** (PlayerBoxTouchTest 8 · PinchZoomTest 9 · PrivateStoreTest 7 · FocusRecordingTest 7 · FullscreenRotationGuardTest 6 · RangeDownloaderTest 5 · ModalStackTest 4 · DownloadsSheetTest 3 · DownloadsSheetV218Test 3).
-- 버전: `versionCode = 20`, `versionName = "2.1.8"`. 고정 서명 키(`9d42d778…`)·`GEMINI_API_KEY`(CI secret) 그대로. `REQUEST_INSTALL_PACKAGES` 는 넣지 않았습니다.
-
-## v2.1.7 새 소식 (⚡ 멀티스레드 · 🔴 화면 녹화 · 여러 파일 동시 · 핀치만으로 배율)
-
-- **⚡ 영상을 여러 갈래로 나눠 더 빨리 받습니다** (`RangeDownloader`, `DownloadService`, `DownloadHelper`)
-  - 서버가 `Accept-Ranges: bytes` 를 알려 주고 파일이 1MB 이상이면 **4~8조각으로 나눠 동시에** 받습니다(크기별로 4/6/8스레드). 조각마다 따로 받아 잇는 대신, 크기를 미리 잡아 둔 임시 파일의 제자리에 각 스레드가 써서 병합 복사가 없습니다.
-  - `Range: bytes=…` 탐색(`probe`)으로 지원 여부와 전체 크기를 먼저 확인하고, 206 이 아니거나 조각 받기가 도중에 실패하면 **자동으로 한 줄기 다운로드로 다시** 받습니다(실패 없이).
-  - 영상·음원·자료 파일은 `DownloadHelper.startDirect` 가 `DownloadService` 로 보냅니다. APK 는 완료 알림 → 설치 화면 흐름을 그대로 쓰려고 안드로이드 기본 내려받기(DownloadManager)로 남겼습니다.
-  - 🛡 설정의 **`⚡ 멀티스레드 고속 다운로드`** 스위치(기본 켜짐, 누르면 즉시 `clean_shield` 프리퍼런스 `multithread_download` 에 저장)로 끌 수 있습니다. 끄면 곧바로 한 줄기로 받습니다.
-  - HLS 조각도 4개씩 미리 받아 차례대로 이어 붙입니다(`SEGMENT_THREADS`).
-- **🧵 여러 파일을 동시에 내려받습니다** (`DownloadService`, `DownloadCenter`, `DownloadsSheet`)
-  - 서비스가 파일마다 스레드를 만들지 않고 **최대 4개 파일을 동시에 받는 고정 스레드 풀**(`DownloadCenter.MAX_PARALLEL_FILES = 4`)을 씁니다. 앞 파일이 끝나기를 기다리지 않고, 한 파일이 끝나도 다른 파일은 계속 받습니다(`running` 카운터가 0 이 될 때만 서비스 종료).
-  - 알림 하나에 받는 중인 파일들을 `InboxStyle` 로 최대 5줄까지 진행률과 함께 보여 주고, 전체 진행률 막대도 함께 그립니다(0.6초에 한 번만 갱신).
-  - 다운로드 탐색기 맨 위에 **파일마다 진행률 막대**가 뜹니다(`renderProgress`, 0.8초마다 갱신). 다 받은 파일이 생기면 목록도 자동으로 새로 그립니다.
-- **🔴 화면 녹화** (`ScreenRecordService`, `ScreenRecorder`)
-  - 🛡 설정의 `🔴 화면 녹화` 를 누르면 안드로이드의 화면 캡처 허용 창이 뜨고, 허용하면 **지금 화면과 앱에서 나는 소리**를 MP4 로 담아 `Download/지니녹화_날짜_시간.mp4` 로 저장합니다(`MediaStore` + `IS_PENDING`).
-  - `MediaProjection` + `MediaCodec`(H.264) + `AudioPlaybackCapture`(API 29+, `AudioRecord`) + AAC + `MediaMuxer` 로 담습니다. MediaRecorder 는 앱 소리(재생 캡처)를 입력으로 받을 수 없어 쓰지 않았습니다.
-  - 앱 소리를 담지 못하는 기기·상황에서는 **화면만 조용히 녹화**합니다(마이크로 주변 소리를 녹음하지 않습니다). 소리 트랙 형식이 늦게 와도 화면이 사라지지 않도록 0.7초만 기다렸다가 합치기를 시작합니다.
-  - 녹화 중에는 전경 서비스 알림에 **⏹ 정지** 단추가 늘 떠 있고(`FOREGROUND_SERVICE_MEDIA_PROJECTION`), 파일 저장이 끝나면 "녹화를 저장했어요" 알림으로 바뀝니다. 화면 공유 표시에서 멈춰도 `MediaProjection.Callback.onStop` 이 정리합니다.
-- **📱 폰 영상을 고를 때 목록 창이 확실히 닫힙니다** (`DownloadsSheet.pickPhoneVideo`, `MainActivity.pickPhoneVideo`)
-  - `📱 폰 영상` 은 이제 **파일 선택기를 열기 전에** `dismiss()` 로 목록 창을 닫고 참조를 비웁니다(`onClosed`). 돌아온 뒤 `openPhoneVideo` 에서도 한 번 더 닫아, 재생을 마치고 돌아와도 뒤에 목록 창이 남지 않습니다.
-  - 자동 검증: `DownloadsSheetTest` — 선택기를 여는 그 순간 이미 창이 닫혀 있는지, 닫힘을 한 번만 알리는지 확인합니다.
-- **🤏 핀치만으로 `원본 ↔ 꽉찬화면 ↔ 8배`** (`PinchZoom`, `PlayerBox.onPinchEnd`, `FullscreenHolder`, `VideoPlayerDialog`)
-  - 웹 전체화면(`MainActivity.FullscreenHolder`)과 앱 안 재생 창(`VideoPlayerDialog`) **양쪽에서 `⛶ 꽉찬화면` 단추를 없앴습니다.**
-  - 벌리는 동안은 손가락을 그대로 따라가고(최대 8배), 손을 떼면 `PinchZoom.snapTarget` 이 `1.0배(원본)` · `꽉찬화면 배율(fillScale)` · 확대 배율 중 알맞은 곳을 골라 `ValueAnimator` 로 200ms 동안 부드럽게 맞춥니다. 오므리면 꽉찬화면을 거쳐 원본으로 돌아옵니다.
-  - 꽉찬화면 배율은 영상 비율과 화면 비율로 계산합니다(`PinchZoom.fillScaleFor`, 16:9 영상이 20:9 화면에 들어오면 최소 1.25배).
-  - 자동 검증: `PinchZoomTest`(배율 규칙 9개) + `PlayerBoxTouchTest` 에 핀치로 꽉찬화면에 맞춰지는지, 8배에서 오므리면 원본으로 돌아오는지 2개를 더했습니다.
-- 자동 테스트: `gradle :app:testDebugUnitTest` **25개 전부 통과** (PlayerBoxTouchTest 8 · PinchZoomTest 9 · RangeDownloaderTest 5 · DownloadsSheetTest 3).
-- 버전: `versionCode = 19`, `versionName = "2.1.7"`. 고정 서명 키(`9d42d778…`)·`GEMINI_API_KEY`(CI secret) 그대로. `REQUEST_INSTALL_PACKAGES` 는 넣지 않았습니다.
+- **↩️ v2.1.7 코드로 되돌렸습니다**
+  - v2.1.8 에서 앱이 갑자기 꺼지던 문제 때문에, v2.1.8 의 큰 변경(개인 보관함 이동 · 포커스 녹화 · 창 닫기 정리 · 부드러운 전환)을 걷어 냈습니다.
+  - 남은 기능은 하나씩 다시 확인합니다.
+- **🔄 가로 전체화면 → 세로 회전 시 자동 웹 복귀** (`FullscreenRotationGuard` + `MainActivity`)
+  - 가로로 보던 영상 전체화면에서 폰을 세로로 돌리면 0.5초 동안 세로가 유지될 때만 웹 화면으로 돌아옵니다. 처음부터 세로로 켠 영상은 튕기지 않습니다.
+  - 자동 검증: `app/src/test/.../FullscreenRotationGuardTest.kt` 6개.
+- **🕒 `최근영상` 이름표** (`DownloadsSheet`): 아이콘만 있던 `🕒` 단추에 `최근영상` 이름을 붙였습니다.
+- **🛠 오류 기록을 파일로** (`CrashLog`)
+  - 처리되지 않은 예외가 나면 시각 · 앱 버전 · 안드로이드 버전 · 스레드 이름 · 스택 전체를 `filesDir/last_crash.txt` 에 적고, `filesDir/crashlogs/crash-<시각>.txt` 에 최근 10개를 남깁니다.
+  - 앱을 다시 켜면 그 기록을 창으로 보여 주며, `복사` 와 `파일로 저장`(Download/CleanShield 폴더에 txt) 으로 바로 보낼 수 있습니다.
+  - 스택을 남기지 못하는 네이티브 오류를 대비해, 썸네일 추출처럼 위험한 일을 하는 동안 `filesDir/last_step.txt` 에 하던 일을 적어 둡니다.
+  - 자동 검증: `app/src/test/.../CrashLogTest.kt` 10개.
+- 버전: `versionCode = 21`, `versionName = "2.1.9"`. 자동 테스트 **41개 전부 통과** (`CrashLog` 10 · `FullscreenRotationGuard` 6 · `PinchZoom` 9 · `PlayerBoxTouch` 8 · `RangeDownloader` 5 · `DownloadsSheet` 3).
 
 ## v2.1.6 새 소식 (탭 유지 · 🕒 최근 본 영상 · 재생 창 터치 전면 수정)
 

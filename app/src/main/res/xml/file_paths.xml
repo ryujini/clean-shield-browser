@@ -1,14 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
 <!--
   앱 안 다운로드 목록(v1.5.0)에서 받아 둔 파일을 열거나 공유할 때 쓰는 경로.
   Download 폴더와 그 아래 CleanShield · JiniBrowser 폴더를 그대로 덮습니다.
   v1.6.0: 비밀번호로 잠근 파일(앱 전용 filesDir/locked)도 열고 공유할 수 있게 했습니다.
-  v2.1.8: 앱 비공개 보관함(filesDir/archive)과 그 안의 Recording 폴더를 덮습니다.
-          받은 파일·화면 녹화는 여기 있어 갤러리·내 파일에는 보이지 않습니다.
 -->
 <paths>
     <external-path name="downloads" path="Download/" />
     <files-path name="locked" path="locked/" />
-    <files-path name="archive" path="archive/" />
     <!-- v1.7.0: 새 버전 APK 를 캐시에 받아 설치 화면에 넘길 때 씁니다. -->
     <cache-path name="update" path="update/" />
 </paths>
