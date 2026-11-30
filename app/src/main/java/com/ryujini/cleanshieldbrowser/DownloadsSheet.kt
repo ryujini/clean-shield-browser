@@ -45,8 +45,16 @@ import java.util.concurrent.Executors
 class DownloadsSheet(
     private val activity: Activity,
     private val onNeedsDeleteApproval: (List<Uri>) -> Unit = {},
-    private val onPickPhoneVideo: (() -> Unit)? = null
+    private val onPickPhoneVideo: (() -> Unit)? = null,
+    /** 🕒 최근 본 영상에서 웹 영상을 골랐을 때 그 페이지로 보내는 일 (v2.1.6). */
+    private val onOpenWeb: ((String) -> Unit)? = null
 ) {
+
+    /**
+     * 창이 닫혔을 때(닫기·영상 재생·웹 이동 포함) 한 번 불립니다 (v2.1.6).
+     * 앱이 들고 있는 창 참조를 비워, 재생 창을 닫았을 때 뒤에 탐색기가 남지 않게 합니다.
+     */
+    var onClosed: (() -> Unit)? = null
 
     private companion object {
         const val SORT_RECENT = 0
@@ -74,6 +82,9 @@ class DownloadsSheet(
 
     /** 이 창을 여는 동안 잠금 보관함의 비밀번호를 한 번 넣었는지. 창을 닫으면 다시 잠깁니다. */
     private var lockedUnlocked = false
+
+    /** 닫힘을 앱에 한 번만 알리기 위한 표시 (v2.1.6). */
+    private var closedNotified = false
 
     private val thumbs = object : LruCache<String, Bitmap>(64) {}
     private val thumbPool: ExecutorService = Executors.newFixedThreadPool(2)
@@ -104,6 +115,8 @@ class DownloadsSheet(
             setOnClickListener { showPathJump() }
         }
         top.addView(crumbLabel)
+        // v2.1.6 (요청 2): 🕒 최근 본 영상. 누르면 최근에 본 영상 목록이 열립니다.
+        top.addView(chip("🕒") { showRecentVideos() })
         if (onPickPhoneVideo != null) {
             top.addView(chip("📱 폰 영상") { onPickPhoneVideo?.invoke() })
         }
@@ -174,6 +187,14 @@ class DownloadsSheet(
         try {
             thumbPool.shutdownNow()
         } catch (t: Throwable) {
+        }
+        // v2.1.6: 이 창이 완전히 닫혔음을 앱에 알립니다(참조를 비워, 뒤에 다시 뜨지 않게).
+        if (!closedNotified) {
+            closedNotified = true
+            try {
+                onClosed?.invoke()
+            } catch (t: Throwable) {
+            }
         }
     }
 
@@ -832,19 +853,166 @@ class DownloadsSheet(
         )
     }
 
-    /** 앱 안 재생 창을 엽니다 (v2.0.0, 요청 6). */
-    private fun openVideo(name: String, uri: Uri) {
+    /** 앱 안 재생 창을 엽니다 (v2.0.0, 요청 6 → v2.1.6). */
+    private fun openVideo(name: String, uri: Uri, secret: Boolean = false) {
         try {
             // v2.1.3: 재생 창은 이제 Activity 화면 위에 직접 얹히므로, 뒤에 떠 있는
             // 다운로드 목록 창(다른 창)이 영상을 가리지 않도록 먼저 닫습니다.
-            try {
-                dialog?.dismiss()
-            } catch (t: Throwable) {
-            }
-            VideoPlayerDialog(activity, name, uri).show()
+            // v2.1.6: 닫힘을 앱에도 알려, 재생 창을 닫았을 때 탐색기가 뒤에 다시 뜨지 않게 합니다.
+            dismiss()
+            VideoPlayerDialog(
+                activity = activity,
+                title = name,
+                uri = uri,
+                // 잠금 보관함의 비밀 영상은 🕒 최근 기록에 남기지 않습니다.
+                recordRecent = !secret
+            ).show()
         } catch (t: Throwable) {
             toast("영상을 열지 못했어요")
         }
+    }
+
+    /**
+     * 🕒 최근 본 영상 목록 (v2.1.6, 요청 2).
+     *
+     * 앱 안 재생 창으로 본 영상(받은 파일·📱 폰 영상)과 웹 전체 화면으로 본 페이지를 한 목록에
+     * 최근 순으로 보여 줍니다. 파일을 누르면 바로 다시 재생하고, 웹 페이지를 누르면 탐색기를 닫고
+     * 그 페이지로 갑니다. 길게 누르면 그 기록만 지웁니다(파일은 지우지 않습니다).
+     */
+    private fun showRecentVideos() {
+        val items = RecentVideos.list(activity)
+        val box = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
+        var menu: AlertDialog? = null
+
+        if (items.isEmpty()) {
+            box.addView(TextView(activity).apply {
+                text = "아직 최근에 본 영상이 없어요.\n영상을 한 번 열어 보면 여기에 쌓입니다."
+                textSize = 13f
+                setTextColor(Skin.muted(activity))
+                setLineSpacing(Skin.dp(activity, 3).toFloat(), 1f)
+                setPadding(Skin.dp(activity, 2), Skin.dp(activity, 8), Skin.dp(activity, 2), Skin.dp(activity, 12))
+            })
+        } else {
+            for ((index, item) in items.withIndex()) {
+                if (index > 0) box.addView(divider())
+                val row = LinearLayout(activity).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(
+                        Skin.dp(activity, 2), Skin.dp(activity, 10),
+                        Skin.dp(activity, 2), Skin.dp(activity, 10)
+                    )
+                    isClickable = true
+                }
+                row.addView(iconBox(if (item.isWeb) "🌐" else "🎬"))
+                val texts = LinearLayout(activity).apply {
+                    orientation = LinearLayout.VERTICAL
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                    setPadding(Skin.dp(activity, 10), 0, 0, 0)
+                }
+                texts.addView(TextView(activity).apply {
+                    text = item.title
+                    textSize = 13.5f
+                    setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                    setTextColor(Skin.text(activity))
+                    maxLines = 2
+                    ellipsize = TextUtils.TruncateAt.MIDDLE
+                })
+                texts.addView(TextView(activity).apply {
+                    val whenText = RecentVideos.formatWhen(item.watchedAt)
+                    text = (if (item.isWeb) "웹 영상" else "앱 재생") +
+                        (if (whenText.isBlank()) "" else " · " + whenText)
+                    textSize = 11.5f
+                    setTextColor(Skin.muted(activity))
+                })
+                row.addView(texts)
+                row.setOnClickListener {
+                    try {
+                        menu?.dismiss()
+                    } catch (t: Throwable) {
+                    }
+                    openRecent(item)
+                }
+                row.setOnLongClickListener {
+                    RecentVideos.remove(activity, item)
+                    toast("이 기록을 지웠어요")
+                    try {
+                        menu?.dismiss()
+                    } catch (t: Throwable) {
+                    }
+                    true
+                }
+                box.addView(row)
+            }
+        }
+
+        menu = Dialogs.show(
+            activity = activity,
+            title = "🕒 최근 본 영상",
+            content = box,
+            buttons = listOf(DlgButton("닫기")),
+            maxHeightFraction = 0.7f
+        )
+    }
+
+    /** 최근 목록 한 줄을 누른 결과. 파일은 다시 재생, 웹은 그 페이지로 이동합니다. */
+    private fun openRecent(item: RecentVideos.Item) {
+        if (item.isWeb) {
+            if (item.target.isBlank()) {
+                toast("페이지 주소가 없어요")
+                return
+            }
+            // 탐색기를 닫고 그 페이지로 갑니다(뒤에 창이 남지 않게).
+            dismiss()
+            val open = onOpenWeb
+            if (open == null) {
+                toast("페이지를 열지 못했어요")
+            } else {
+                open(item.target)
+            }
+            return
+        }
+        val uri = try {
+            Uri.parse(item.target)
+        } catch (t: Throwable) {
+            null
+        }
+        if (uri == null || !recentTargetExists(uri)) {
+            RecentVideos.remove(activity, item)
+            toast("이 영상을 찾지 못했어요. 기록에서 지웠어요")
+            return
+        }
+        openVideo(item.title, uri)
+    }
+
+    /** 최근 기록의 파일이 아직 있는지 (지워진 영상을 누르면 안내하고 기록을 지웁니다). */
+    private fun recentTargetExists(uri: Uri): Boolean {
+        val scheme = uri.scheme?.lowercase() ?: ""
+        if (scheme == "content") {
+            return try {
+                val fd = activity.contentResolver.openFileDescriptor(uri, "r")
+                if (fd == null) {
+                    false
+                } else {
+                    try {
+                        fd.close()
+                    } catch (t: Throwable) {
+                    }
+                    true
+                }
+            } catch (t: Throwable) {
+                false
+            }
+        }
+        if (scheme == "file") {
+            return try {
+                val path = uri.path ?: return false
+                java.io.File(path).exists()
+            } catch (t: Throwable) {
+                false
+            }
+        }
+        return false
     }
 
     /** APK 는 앱 안에서 설치하지 않고, 폰의 기본 설치 화면으로 안내합니다 (v1.9.0). */
@@ -1136,7 +1304,8 @@ class DownloadsSheet(
         }
         // v2.0.0 (요청 6): 잠근 영상도 Download 폴더로 옮기지 않고 바로 앱 안에서 재생합니다.
         if (isVideo(item.name, item.mime)) {
-            openVideo(item.name, file.uri)
+            // v2.1.6: 잠근 영상은 🕒 최근 본 영상에 남기지 않습니다.
+            openVideo(item.name, file.uri, secret = true)
             return
         }
         if (!DownloadsStore.open(activity, file)) {

@@ -271,3 +271,149 @@ object DownloadLibrary {
         save(context, vault, snap.folders, kept)
     }
 }
+
+/**
+ * 🕒 최근 본 영상 (v2.1.6, 요청 2).
+ *
+ * 다운로드 탐색기 위쪽의 🕒 단추가 여는 목록입니다.
+ * 두 가지를 담습니다.
+ *  - [KIND_FILE] : 앱 안 재생 창([VideoPlayerDialog])으로 본 영상 — 받은 파일과 `📱 폰 영상`.
+ *    파일 주소(content:// 또는 file://)와 제목을 그대로 적어 두었다가, 누르면 바로 다시 재생합니다.
+ *  - [KIND_WEB] : 웹 브라우저 전체 화면([android.webkit.WebChromeClient.onShowCustomView])으로 본 영상.
+ *    그 영상이 있던 페이지의 제목과 주소를 적어 두었다가, 누르면 그 페이지로 갑니다.
+ *
+ * 잠금 보관함에서 연 비밀 영상은 여기에 남기지 않습니다(제목만으로도 드러나니까요).
+ * 같은 영상을 다시 보면 옛 기록을 지우고 맨 앞으로 올립니다. 40개까지만 적습니다.
+ */
+object RecentVideos {
+
+    const val KIND_FILE = "file"
+    const val KIND_WEB = "web"
+
+    private const val PREFS = "clean_shield"
+    private const val KEY = "recent_videos"
+    private const val MAX = 40
+
+    /** 최근 본 영상 한 줄. [target] 은 파일이면 URI 문자열, 웹이면 페이지 주소입니다. */
+    data class Item(
+        val kind: String,
+        val title: String,
+        val target: String,
+        val watchedAt: Long
+    ) {
+        val isWeb: Boolean get() = kind == KIND_WEB
+    }
+
+    private fun prefs(context: Context) =
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+
+    fun list(context: Context): List<Item> {
+        val raw = try {
+            prefs(context).getString(KEY, null)
+        } catch (t: Throwable) {
+            null
+        } ?: return emptyList()
+        val out = ArrayList<Item>()
+        try {
+            val array = JSONArray(raw)
+            for (i in 0 until array.length()) {
+                val row = array.optJSONObject(i) ?: continue
+                val kind = row.optString("kind")
+                val target = row.optString("target")
+                if (target.isBlank()) continue
+                if (kind != KIND_FILE && kind != KIND_WEB) continue
+                out.add(
+                    Item(
+                        kind = kind,
+                        title = row.optString("title").ifBlank { target },
+                        target = target,
+                        watchedAt = row.optLong("at", 0L)
+                    )
+                )
+            }
+        } catch (t: Throwable) {
+            return emptyList()
+        }
+        return out.sortedByDescending { it.watchedAt }
+    }
+
+    /** 앱 안 재생 창으로 본 영상을 적습니다. */
+    fun addFile(context: Context, title: String, uri: String) {
+        add(context, KIND_FILE, title, uri)
+    }
+
+    /** 웹 전체 화면으로 본 영상이 있던 페이지를 적습니다. */
+    fun addWeb(context: Context, title: String, url: String) {
+        add(context, KIND_WEB, title, url)
+    }
+
+    private fun add(context: Context, kind: String, title: String, target: String) {
+        if (target.isBlank()) return
+        val cleanTitle = title.trim().ifBlank { target }
+        val items = ArrayList<Item>()
+        items.add(Item(kind, cleanTitle, target, System.currentTimeMillis()))
+        for (old in list(context)) {
+            if (old.kind == kind && old.target == target) continue
+            items.add(old)
+            if (items.size >= MAX) break
+        }
+        save(context, items)
+    }
+
+    /** 기록 한 줄을 지웁니다(파일은 지우지 않습니다). */
+    fun remove(context: Context, item: Item) {
+        val kept = list(context).filterNot { it.kind == item.kind && it.target == item.target }
+        save(context, kept)
+    }
+
+    /** 🕒 목록을 통째로 비웁니다. */
+    fun clear(context: Context) {
+        try {
+            prefs(context).edit().remove(KEY).apply()
+        } catch (t: Throwable) {
+        }
+    }
+
+    private fun save(context: Context, items: List<Item>) {
+        try {
+            val array = JSONArray()
+            for (item in items) {
+                array.put(
+                    JSONObject().apply {
+                        put("kind", item.kind)
+                        put("title", item.title)
+                        put("target", item.target)
+                        put("at", item.watchedAt)
+                    }
+                )
+            }
+            prefs(context).edit().putString(KEY, array.toString()).apply()
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** "방금 전 · 14:12 · 어제 · 11월 25일" 처럼 짧게 적습니다. */
+    fun formatWhen(millis: Long): String {
+        if (millis <= 0L) return ""
+        val now = System.currentTimeMillis()
+        val diff = now - millis
+        if (diff in 0 until 60_000L) return "방금 전"
+        if (diff in 0 until 60L * 60_000L) return (diff / 60_000L).toString() + "분 전"
+        val then = java.util.Calendar.getInstance().apply { timeInMillis = millis }
+        val today = java.util.Calendar.getInstance().apply { timeInMillis = now }
+        val clock = java.text.SimpleDateFormat("HH:mm", java.util.Locale.KOREA)
+        if (sameDay(then, today)) return "오늘 " + clock.format(then.time)
+        today.add(java.util.Calendar.DAY_OF_YEAR, -1)
+        if (sameDay(then, today)) return "어제 " + clock.format(then.time)
+        val sameYear = then.get(java.util.Calendar.YEAR) == today.get(java.util.Calendar.YEAR)
+        val date = java.text.SimpleDateFormat(
+            if (sameYear) "M월 d일" else "yyyy년 M월 d일",
+            java.util.Locale.KOREA
+        )
+        return date.format(then.time)
+    }
+
+    private fun sameDay(a: java.util.Calendar, b: java.util.Calendar): Boolean =
+        a.get(java.util.Calendar.YEAR) == b.get(java.util.Calendar.YEAR) &&
+            a.get(java.util.Calendar.DAY_OF_YEAR) == b.get(java.util.Calendar.DAY_OF_YEAR)
+}

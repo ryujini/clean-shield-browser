@@ -250,6 +250,12 @@ class MainActivity : Activity() {
     /** 열려 있는 다운로드 목록 창. 잠금 확인 뒤 새로 그릴 때 씁니다. */
     private var downloadsSheet: DownloadsSheet? = null
 
+    /** v2.1.6: 탭마다 마지막으로 알려진 페이지 제목 (탭 복원과 최근 영상 기록에 씁니다). */
+    private val tabTitles = HashMap<ShieldWebView, String>()
+
+    /** v2.1.6: 탭마다 마지막으로 알려진 주소 (아직 불러오는 중이라 tab.url 이 빌 때 씁니다). */
+    private val tabUrls = HashMap<ShieldWebView, String>()
+
     /** v2.0.0: 탭 바꾸기 카드 격자 창. 탭을 하나 닫은 뒤 격자를 다시 그릴 때 씁니다. */
     private var tabSwitcherDialog: AlertDialog? = null
 
@@ -302,7 +308,11 @@ class MainActivity : Activity() {
             // 테마·글꼴·글자 크기를 바꾸러 화면을 새로 만들었고 그때 첫 화면을 보고 있었다면,
             // 예전 HTML 이 되살아나지 않게 새 설정으로 첫 화면을 다시 그립니다 (v1.7.0).
             reloadHomeOnCreate = false
-            webView.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
+            // v2.1.6 (요청 1): 앱을 완전히 껐다 켰거나 새 버전을 덮어 설치한 뒤에는
+            // 지난번에 열어 두었던 탭들을 그대로 되살립니다.
+            if (savedInstanceState != null || !restoreTabSession()) {
+                webView.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
+            }
         }
 
         // 테마·글꼴·글자 크기를 바꿔 화면을 새로 만든 경우, 설정 창을 다시 열어 줍니다.
@@ -323,6 +333,8 @@ class MainActivity : Activity() {
             outState.putInt("tab_active", activeIndex)
         } catch (t: Throwable) {
         }
+        // v2.1.6: 앱을 완전히 껐다 켜도 되살릴 수 있도록 지금 탭을 적어 둡니다.
+        saveTabSession()
     }
 
     override fun onPause() {
@@ -336,6 +348,8 @@ class MainActivity : Activity() {
         // 나중에 오기도 해서, 세 가지를 모두 봅니다.
         val pipNow = inPip || isInPipNow() || System.currentTimeMillis() - pipRequestAt < 4000L
         val keepAlive = pipNow || (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0
+        // v2.1.6 (요청 1): 화면이 내려갈 때마다 지금 열린 탭을 적어 둡니다(앱이 꺼져도 되살림).
+        saveTabSession()
         if (keepAlive) {
             try {
                 for (tab in tabs) tab.onResume()
@@ -393,6 +407,8 @@ class MainActivity : Activity() {
             }
         }
         tabs.clear()
+        tabTitles.clear()
+        tabUrls.clear()
         super.onDestroy()
     }
 
@@ -435,6 +451,8 @@ class MainActivity : Activity() {
 
     private fun watchEdgeSwipe(ev: MotionEvent) {
         if (fullscreenHolder != null) return
+        // v2.1.6: 재생 창이 떠 있는 동안에는 옆으로 밀어 뒤로 가기가 끼어들지 않게 합니다.
+        if (VideoPlayerDialog.active != null) return
         if (!this::contentHolder.isInitialized) return
         val edge = dp(56)
         val trigger = dp(40)
@@ -1406,6 +1424,8 @@ class MainActivity : Activity() {
         val target = tabs[index]
         target.visibility = View.VISIBLE
         refreshActiveTabUi()
+        // v2.1.6: 고른 탭을 기억해 둡니다.
+        saveTabSession()
     }
 
     /** 탭의 지금 화면을 0.35배로 줄여 [ShieldWebView.thumbnail] 에 담습니다 (요청 10). */
@@ -1450,6 +1470,8 @@ class MainActivity : Activity() {
         } else {
             view.loadUrl(url)
         }
+        // v2.1.6: 새 탭도 바로 적어 둡니다.
+        saveTabSession()
     }
 
     /**
@@ -1458,6 +1480,9 @@ class MainActivity : Activity() {
     private fun closeTab(index: Int) {
         if (index !in tabs.indices) return
         val closing = tabs.removeAt(index)
+        // v2.1.6: 닫은 탭의 제목·주소 기억은 지웁니다.
+        tabTitles.remove(closing)
+        tabUrls.remove(closing)
         try {
             contentHolder.removeView(closing)
         } catch (t: Throwable) {
@@ -1475,6 +1500,7 @@ class MainActivity : Activity() {
             urlBar.setText("")
             updateTabButton()
             fresh.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
+            saveTabSession()
             return
         }
         if (index < activeIndex) {
@@ -1484,6 +1510,8 @@ class MainActivity : Activity() {
         }
         for (i in tabs.indices) tabs[i].visibility = if (i == activeIndex) View.VISIBLE else View.GONE
         refreshActiveTabUi()
+        // v2.1.6: 닫은 탭을 빼고 다시 적어 둡니다.
+        saveTabSession()
     }
 
     /**
@@ -1708,6 +1736,100 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------------------------------------------------------- 탭 기억 (v2.1.6, 요청 1)
+
+    /**
+     * 지금 열려 있는 탭(주소·제목·고른 탭 번호)을 SharedPreferences 에 JSON 으로 적어 둡니다.
+     *
+     * 탭을 더하거나 닫을 때, 탭을 바꿀 때, 페이지가 열릴 때, 앱이 화면에서 내려갈 때마다 불립니다.
+     * 앱을 완전히 껐다 켜거나 새 버전 APK 를 덮어 설치해도(패키지 데이터는 그대로이므로)
+     * 다음에 열 때 [restoreTabSession] 이 이 기록을 그대로 되살립니다.
+     */
+    private fun saveTabSession() {
+        try {
+            if (tabs.isEmpty()) return
+            val array = JSONArray()
+            for (tab in tabs) {
+                val url = (tab.url ?: "").ifBlank { tabUrls[tab] ?: "" }
+                array.put(
+                    JSONObject().apply {
+                        put("url", url)
+                        put("title", tabTitles[tab] ?: "")
+                    }
+                )
+            }
+            val root = JSONObject().apply {
+                put("tabs", array)
+                put("active", activeIndex.coerceIn(0, (tabs.size - 1).coerceAtLeast(0)))
+                put("at", System.currentTimeMillis())
+            }
+            prefs.edit().putString(TAB_SESSION_KEY, root.toString()).apply()
+        } catch (t: Throwable) {
+        }
+    }
+
+    /**
+     * 지난번에 열어 둔 탭을 되살립니다. 되살릴 것이 없으면 false (그때는 첫 화면을 그립니다).
+     * 첫 화면만 하나 있던 경우는 굳이 되살리지 않고 새 첫 화면을 그립니다.
+     */
+    private fun restoreTabSession(): Boolean {
+        val raw = try {
+            prefs.getString(TAB_SESSION_KEY, null)
+        } catch (t: Throwable) {
+            null
+        } ?: return false
+
+        val urls = ArrayList<String>()
+        val titles = ArrayList<String>()
+        var wantedActive = 0
+        try {
+            val root = JSONObject(raw)
+            val array = root.optJSONArray("tabs") ?: return false
+            for (i in 0 until array.length()) {
+                val row = array.optJSONObject(i) ?: continue
+                val url = row.optString("url")
+                if (url.isBlank() || url.startsWith("data:")) continue
+                urls.add(url)
+                titles.add(row.optString("title"))
+            }
+            wantedActive = root.optInt("active", 0)
+        } catch (t: Throwable) {
+            return false
+        }
+        if (urls.isEmpty()) return false
+        if (urls.size == 1 && isHomeUrl(urls[0])) return false
+        if (urls.size == 1 && urls[0].isBlank()) return false
+
+        for ((index, url) in urls.withIndex()) {
+            if (index >= MAX_TABS) break
+            val tab = if (index == 0) {
+                activeTabOrNull() ?: continue
+            } else {
+                if (tabs.size >= MAX_TABS) break
+                createTab(visible = false)
+            }
+            tabTitles[tab] = titles.getOrElse(index) { "" }
+            loadTabUrl(tab, url)
+        }
+        val target = wantedActive.coerceIn(0, (tabs.size - 1).coerceAtLeast(0))
+        for (i in tabs.indices) tabs[i].visibility = if (i == target) View.VISIBLE else View.GONE
+        activeIndex = target
+        refreshActiveTabUi()
+        return true
+    }
+
+    /** 되살린 탭의 주소를 엽니다. 첫 화면 주소면 앱 안 HTML 을 다시 그립니다. */
+    private fun loadTabUrl(tab: ShieldWebView, url: String) {
+        if (isHomeUrl(url)) {
+            tab.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
+        } else {
+            tab.loadUrl(url)
+        }
+    }
+
+    private fun isHomeUrl(url: String): Boolean =
+        url.isBlank() || url.startsWith(START_ORIGIN) || url.startsWith("data:")
+
 
     /**
      * 테마에 맞춰 WebView 배경과 다크모드를 맞춥니다 (v1.6.0).
@@ -1803,7 +1925,11 @@ class MainActivity : Activity() {
             super.onPageStarted(view, url, favicon)
             // v2.0.0 (요청 9): 이 탭의 페이지 세대 번호를 올려, 늦게 도착한 이전 페이지의
             // 영상 감지 결과가 지금 페이지에 섞이지 않게 합니다.
-            (view as? ShieldWebView)?.let { it.pageGen = it.pageGen + 1 }
+            (view as? ShieldWebView)?.let {
+                it.pageGen = it.pageGen + 1
+                // v2.1.6: 로딩이 끝나기 전에도 탭 주소를 기억해 둡니다(탭 복원용).
+                if (!url.isNullOrBlank()) tabUrls[it] = url
+            }
             // 새 페이지로 가면 주소창·하단 바를 다시 보여 주고, 감지해 둔 영상을 비웁니다.
             if (isActiveView(view)) {
                 showBars()
@@ -1836,12 +1962,15 @@ class MainActivity : Activity() {
             if (!isActiveView(view)) {
                 // 배경 탭에도 스크립트를 넣어 두면, 탭을 바꿔 바로 쓰면 됩니다.
                 if (view != null) injectScripts(view)
+                saveTabSession()
                 return
             }
             if (!url.isNullOrBlank()) pageUrl = url
             updateSecurityIcon(pageUrl)
             injectScripts()
             rememberVisit(view?.title)
+            // v2.1.6: 페이지가 열릴 때마다 지금 탭 주소를 적어 둡니다.
+            saveTabSession()
             applyYadongGateCookie(pageUrl)
         }
 
@@ -1851,6 +1980,12 @@ class MainActivity : Activity() {
          */
         override fun doUpdateVisitedHistory(view: WebView?, url: String?, isReload: Boolean) {
             super.doUpdateVisitedHistory(view, url, isReload)
+            // v2.1.6: 한 페이지 안에서 주소만 바뀐 경우도 탭 복원용으로 기억합니다.
+            try {
+                val tab = view as? ShieldWebView
+                if (tab != null && !url.isNullOrBlank()) tabUrls[tab] = url
+            } catch (t: Throwable) {
+            }
             if (!isActiveView(view)) return
             if (url.isNullOrBlank() || isReload) return
             if (url == pageUrl) return
@@ -1886,7 +2021,16 @@ class MainActivity : Activity() {
 
         override fun onReceivedTitle(view: WebView?, title: String?) {
             super.onReceivedTitle(view, title)
-            if (!isActiveView(view)) return
+            // v2.1.6: 탭별 제목을 기억해 탭 복원과 🕒 최근 영상 기록에 씁니다.
+            try {
+                val tab = view as? ShieldWebView
+                if (tab != null && !title.isNullOrBlank()) tabTitles[tab] = title
+            } catch (t: Throwable) {
+            }
+            if (!isActiveView(view)) {
+                saveTabSession()
+                return
+            }
             retitleVisit(title)
         }
 
@@ -1952,6 +2096,8 @@ class MainActivity : Activity() {
             enterImmersive()
             // v2.1.3: 영상 위치·재생 여부를 1초마다 확인해 오프닝 건너뛰기 단추를 띄웁니다.
             startFullscreenWatch()
+            // v2.1.6 (요청 2): 웹 전체 화면으로 본 영상의 페이지를 🕒 최근 본 영상에 적어 둡니다.
+            recordFullscreenWebVideo()
             // v2.1.4: 삼성 제스처 내비게이션에서 위로 밀어 홈으로 나갈 때도 onUserLeaveHint 를
             // 놓치지 않도록, 전체 화면에 들어오는 순간 Android 12+ 의 자동 PiP 를 켜 둡니다.
             enablePipAutoEnter(fullscreenVideoAspect)
@@ -1959,6 +2105,47 @@ class MainActivity : Activity() {
 
         override fun onHideCustomView() {
             exitFullscreen()
+        }
+    }
+
+    /**
+     * v2.1.6 (요청 2): 웹 전체 화면으로 본 영상을 🕒 최근 본 영상에 적습니다.
+     * 영상 자체의 주소는 잡기 어려우므로, 그 영상이 있던 **페이지의 제목과 주소**를 남기고
+     * 🕒 목록에서 누르면 그 페이지로 갑니다.
+     */
+    private fun recordFullscreenWebVideo() {
+        try {
+            val tab = activeTabOrNull()
+            val url = pageUrl.ifBlank { tab?.url ?: "" }
+            if (url.isBlank()) return
+            val known = if (tab != null) tabTitles[tab] else null
+            val title = known?.trim()?.takeIf { it.isNotEmpty() }
+                ?: tab?.title?.trim()?.takeIf { it.isNotEmpty() }
+                ?: compactUrl(url)
+            RecentVideos.addWeb(this, title, url)
+        } catch (t: Throwable) {
+        }
+    }
+
+    /**
+     * 🕒 최근 본 영상에서 웹 영상을 골랐을 때 (v2.1.6).
+     * 탐색기는 이미 닫혀 있고, 지금 첫 화면을 보고 있으면 그 탭에서, 다른 페이지를 보고 있으면
+     * 보던 페이지를 잃지 않도록 새 탭에서 그 주소를 엽니다.
+     */
+    private fun openRecentWebVideo(url: String) {
+        if (url.isBlank()) return
+        handler.post {
+            if (isFinishing || isDestroyed) return@post
+            try {
+                hideQuickPanel()
+                if (isHomePage()) {
+                    webView.loadUrl(url)
+                } else {
+                    openNewTab(url)
+                }
+            } catch (t: Throwable) {
+                toast("페이지를 열지 못했어요")
+            }
         }
     }
 
@@ -3173,8 +3360,12 @@ class MainActivity : Activity() {
             val sheet = DownloadsSheet(
                 activity = this,
                 onNeedsDeleteApproval = { uris -> requestPublicDelete(uris) },
-                onPickPhoneVideo = { pickPhoneVideo() }
+                onPickPhoneVideo = { pickPhoneVideo() },
+                // v2.1.6 (요청 2): 🕒 최근 본 영상에서 웹 영상을 고르면 그 페이지로 갑니다.
+                onOpenWeb = { url -> openRecentWebVideo(url) }
             )
+            // 창이 닫히면 앱이 들고 있는 참조도 비웁니다(뒤에 창이 남지 않게).
+            sheet.onClosed = { if (downloadsSheet === sheet) downloadsSheet = null }
             downloadsSheet = sheet
             sheet.show()
         } catch (t: Throwable) {
@@ -3220,11 +3411,16 @@ class MainActivity : Activity() {
         downloadsSheet?.dismiss()
         downloadsSheet = null
         try {
-            VideoPlayerDialog(this, name, uri) {
-                handler.post {
-                    if (!isFinishing && !isDestroyed) showDownloadsList()
-                }
-            }.show()
+            // v2.1.6 (요청 2·4): 고른 폰 영상을 🕒 최근 본 영상에서 다시 열 수 있도록,
+            // 안드로이드에 "이 주소를 계속 읽어도 된다"고 적어 둡니다.
+            try {
+                contentResolver.takePersistableUriPermission(
+                    uri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (t: Throwable) {
+            }
+            // v2.1.6: 재생 창을 닫아도 뒤에 탐색기가 다시 뜨지 않습니다(요청 4).
+            VideoPlayerDialog(this, name, uri).show()
         } catch (t: Throwable) {
             toast("영상을 열지 못했어요")
         }
@@ -5311,6 +5507,9 @@ class MainActivity : Activity() {
 
         /** 탭은 12개까지 (v1.8.0). */
         private const val MAX_TABS = 12
+
+        /** v2.1.6: 열어 둔 탭을 SharedPreferences 에 적어 두는 열쇠. */
+        private const val TAB_SESSION_KEY = "browser_tabs"
 
         /** 테마·글꼴·크기를 바꿔 화면을 다시 만들 때 설정 창을 이어서 열지. */
         private var reopenSettingsOnCreate = false

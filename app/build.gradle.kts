@@ -19,8 +19,8 @@ android {
         applicationId = "com.ryujini.cleanshieldbrowser"
         minSdk = 29
         targetSdk = 34
-        versionCode = 17
-        versionName = "2.1.5"
+        versionCode = 18
+        versionName = "2.1.6"
 
         // v2.1.0: 지니 AI 가 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 넣습니다.
@@ -70,6 +70,17 @@ android {
         buildConfig = true
     }
 
+    // v2.1.6: 재생 창 터치·제스처를 Robolectric 으로 검증합니다(요구사항 3).
+    testOptions {
+        unitTests.isIncludeAndroidResources = true
+        unitTests.all {
+            // Robolectric 이 임시 파일·의존성 jar 를 쓸 수 있는 확실한 위치를 지정합니다.
+            val tmp = layout.buildDirectory.dir("test-tmp").get().asFile.apply { mkdirs() }
+            it.systemProperty("java.io.tmpdir", tmp.absolutePath)
+            it.systemProperty("user.home", tmp.absolutePath)
+        }
+    }
+
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_17
         targetCompatibility = JavaVersion.VERSION_17
@@ -98,4 +109,9 @@ dependencies {
     // Key-free on-device translation: Google ML Kit (English/Japanese/... -> Korean).
     implementation("com.google.mlkit:translate:17.0.3")
     implementation("com.google.mlkit:language-id:17.0.6")
+
+    // v2.1.6: 재생 창 터치·제스처 단위 테스트 (Robolectric 으로 실제 MotionEvent 를 보냅니다).
+    testImplementation("junit:junit:4.13.2")
+    testImplementation("org.robolectric:robolectric:4.12.2")
+    testImplementation("androidx.test:core-ktx:1.5.0")
 }

@@ -17,8 +17,6 @@ import android.os.Looper
 import android.text.TextUtils
 import android.util.Rational
 import android.view.Gravity
-import android.view.MotionEvent
-import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.TextureView
 import android.view.View
@@ -67,6 +65,11 @@ class VideoPlayerDialog(
     private val activity: Activity,
     private val title: String,
     private val uri: Uri,
+    /**
+     * v2.1.6: 🕒 최근 본 영상 목록에 이 영상을 남길지.
+     * 잠금 보관함에서 연 비밀 영상은 일반 최근 기록에 남기지 않으려고 false 로 엽니다.
+     */
+    private val recordRecent: Boolean = true,
     /**
      * 창을 닫을 때(✕·재생 실패 포함) 한 번 불립니다 (v2.1.5).
      * 다운로드 탐색기의 📱 로 폰 영상을 열었을 때, 재생이 끝나면 목록으로 돌아오게 하는 데 씁니다.
@@ -358,9 +361,15 @@ class VideoPlayerDialog(
         }
         root.addView(hud)
 
-        root.onTap = {
+        // v2.1.6: 한 번 톡 = 재생/멈춤 + HUD, 두 번 톡 = 왼쪽 -10초 / 오른쪽 +10초.
+        root.onSingleTap = {
             showPill()
             togglePlay()
+            showHud(if (isPlaying()) "▶ 재생" else "⏸ 멈춤")
+        }
+        root.onDoubleTap = { left ->
+            seekBy(if (left) -10_000 else 10_000)
+            showHud(if (left) "⏪ -10초" else "+10초 ⏩")
         }
         root.onZoom = { factor ->
             setZoom(zoom * factor)
@@ -391,6 +400,14 @@ class VideoPlayerDialog(
         host.addView(root)
         overlay = root
         active = this
+
+        // v2.1.6: 🕒 최근 본 영상 기록 (잠금 보관함의 비밀 영상은 남기지 않습니다).
+        if (recordRecent) {
+            try {
+                RecentVideos.addFile(activity, title, uri.toString())
+            } catch (t: Throwable) {
+            }
+        }
 
         try {
             savedBrightness = activity.window.attributes.screenBrightness
@@ -1175,156 +1192,6 @@ class VideoPlayerDialog(
             setPadding(dp(6), dp(7), dp(6), dp(7))
             isClickable = true
             setOnClickListener { action() }
-        }
-    }
-
-    /**
-     * 영상 화면 자체. 한 손가락 위아래(왼쪽=밝기, 오른쪽=소리), 두 손가락 확대,
-     * 꽉찬화면보다 더 확대했을 때 한 손가락 이동(팬), 그리고 짧게 누르면 재생/멈춤입니다.
-     */
-    private inner class PlayerBox(context: Context) : FrameLayout(context) {
-
-        var onTap: (() -> Unit)? = null
-        var onZoom: ((Float) -> Unit)? = null
-        var onPan: ((Float, Float) -> Unit)? = null
-
-        /** 지금 꽉찬화면보다 더 확대해서 한 손가락 이동(팬)이 되는 상태인지. */
-        var panAllowed: (() -> Boolean)? = null
-
-        /** 지금 한 손가락 위아래로 밝기·소리를 바꿀 수 있는 상태인지. */
-        var adjustAllowed: (() -> Boolean)? = null
-
-        /** 이 자리가 ✕·재생 막대·배율 단추 같은 화면 위 부품인지. */
-        var onOverlay: ((Float, Float) -> Boolean)? = null
-
-        var onAdjust: ((Int, Float) -> Unit)? = null
-        var onAdjustStart: ((Int) -> Unit)? = null
-
-        private var side = 0
-        private var startX = 0f
-        private var startY = 0f
-        private var lastX = 0f
-        private var lastY = 0f
-        private var downX = 0f
-        private var downY = 0f
-        private var downOnOverlay = false
-        private var dragging = false
-        private var downAt = 0L
-        private var maxMove = 0f
-        private var pinchX = 0f
-        private var pinchY = 0f
-
-        /** 이번 손짓에서 두 손가락 확대를 했는지 (마지막 손가락을 뗄 때 짧은 누르기로 오해하지 않게). */
-        private var pinched = false
-
-        private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
-            override fun onScaleBegin(detector: ScaleGestureDetector): Boolean {
-                pinchX = detector.focusX
-                pinchY = detector.focusY
-                pinched = true
-                return true
-            }
-
-            override fun onScale(detector: ScaleGestureDetector): Boolean {
-                onZoom?.invoke(detector.scaleFactor)
-                // v2.1.2: 두 손가락 중심을 함께 옮기면 그만큼 영상을 끌어 옮깁니다.
-                if (panAllowed?.invoke() == true) {
-                    val dx = detector.focusX - pinchX
-                    val dy = detector.focusY - pinchY
-                    if (dx != 0f || dy != 0f) onPan?.invoke(dx, dy)
-                }
-                pinchX = detector.focusX
-                pinchY = detector.focusY
-                return true
-            }
-        })
-
-        override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-            try {
-                scaleDetector.onTouchEvent(ev)
-                when (ev.actionMasked) {
-                    MotionEvent.ACTION_DOWN -> {
-                        side = 0
-                        dragging = false
-                        downAt = ev.eventTime
-                        startX = ev.x
-                        startY = ev.y
-                        downX = ev.x
-                        downY = ev.y
-                        lastX = ev.x
-                        lastY = ev.y
-                        maxMove = 0f
-                        pinched = false
-                        downOnOverlay = onOverlay?.invoke(ev.x, ev.y) == true
-                    }
-
-                    MotionEvent.ACTION_MOVE -> {
-                        val moved = Math.hypot((ev.x - downX).toDouble(), (ev.y - downY).toDouble()).toFloat()
-                        if (moved > maxMove) maxMove = moved
-                        if (scaleDetector.isInProgress || ev.pointerCount > 1) return true
-                        // 단추·막대 위에서 시작한 손짓은 그 부품에 맡깁니다.
-                        if (downOnOverlay) {
-                            return super.dispatchTouchEvent(ev)
-                        }
-                        if (adjustAllowed?.invoke() != false) {
-                            val dx = ev.x - startX
-                            val dy = ev.y - startY
-                            if (side == 0 && Math.abs(dy) > dp(14) && Math.abs(dy) > Math.abs(dx)) {
-                                side = if (startX < width / 2f) 1 else 2
-                                onAdjustStart?.invoke(side)
-                            }
-                        }
-                        if (side != 0) {
-                            dragging = true
-                            val ratio = -(ev.y - startY) / (height.coerceAtLeast(1) * 0.75f)
-                            onAdjust?.invoke(side, ratio)
-                            return true
-                        }
-                        // v2.1.2: 꽉찬화면보다 더 확대했을 때만, 그리고 10dp 넘게 움직인 뒤에만
-                        // 한 손가락 이동(팬)을 합니다(살짝 흔들린 짧은 누르기는 그대로 살립니다).
-                        if (panAllowed?.invoke() == true && maxMove > dp(10).toFloat()) {
-                            val dx = ev.x - lastX
-                            val dy = ev.y - lastY
-                            dragging = true
-                            lastX = ev.x
-                            lastY = ev.y
-                            onPan?.invoke(dx, dy)
-                            return true
-                        }
-                        lastX = ev.x
-                        lastY = ev.y
-                    }
-
-                    MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                        if (side != 0) {
-                            side = 0
-                            dragging = false
-                            return true
-                        }
-                        if (dragging || maxMove >= dp(10).toFloat()) {
-                            dragging = false
-                            return true
-                        }
-                        // v2.1.2: 250ms 안에 10dp 도 움직이지 않은 짧은 누르기는
-                        // 반드시 재생/멈춤으로 이어집니다.
-                        val elapsed = ev.eventTime - downAt
-                        if (ev.actionMasked == MotionEvent.ACTION_UP && ev.pointerCount == 1 &&
-                            !downOnOverlay && !pinched && !scaleDetector.isInProgress &&
-                            elapsed in 0L..249L
-                        ) {
-                            dragging = false
-                            onTap?.invoke()
-                        }
-                        dragging = false
-                    }
-                }
-            } catch (t: Throwable) {
-            }
-            return try {
-                super.dispatchTouchEvent(ev)
-            } catch (t: Throwable) {
-                true
-            }
         }
     }
 }
