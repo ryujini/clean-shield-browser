@@ -52,6 +52,9 @@ jobs:
           keytool -list -keystore "$RUNNER_TEMP/jini-release.p12" -storetype PKCS12 \
             -storepass "$SIGNING_STORE_PASS"
 
+      - name: Unit and Robolectric tests
+        run: gradle testReleaseUnitTest --no-daemon --stacktrace
+
       - name: Build signed release APK
         env:
           SIGNING_KEY_FILE: ${{ runner.temp }}/jini-release.p12
@@ -74,15 +77,16 @@ jobs:
           "$BT/aapt2" dump badging "out/jini-browser-v${APP_VERSION}.apk" | grep -E "^package|application-label" || true
           sha256sum "out/jini-browser-v${APP_VERSION}.apk"
 
-      - name: Verify permissions (no REQUEST_INSTALL_PACKAGES)
+      - name: Verify permissions (REQUEST_INSTALL_PACKAGES for in-app update install)
         run: |
           BT="${ANDROID_HOME}/build-tools/34.0.0"
           "$BT/aapt2" dump permissions "out/jini-browser-v${APP_VERSION}.apk" | tee permissions.txt
-          if grep -q "REQUEST_INSTALL_PACKAGES" permissions.txt; then
-            echo "::error::REQUEST_INSTALL_PACKAGES is still declared in the APK manifest"
+          # v2.2.4: 앱이 새 버전을 안드로이드 설치 화면으로 바로 넘기려면 이 권한이 꼭 있어야 합니다.
+          if ! grep -q "REQUEST_INSTALL_PACKAGES" permissions.txt; then
+            echo "::error::REQUEST_INSTALL_PACKAGES is missing - the in-app update dialog could not open the installer"
             exit 1
           fi
-          echo "OK: REQUEST_INSTALL_PACKAGES is not in the APK manifest"
+          echo "OK: REQUEST_INSTALL_PACKAGES is declared for the in-app updater"
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
