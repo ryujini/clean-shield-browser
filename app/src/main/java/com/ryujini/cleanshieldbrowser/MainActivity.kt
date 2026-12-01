@@ -154,6 +154,35 @@ class MainActivity : Activity() {
     /** v2.1.4: PiP 진입을 요청한 시각. onPause 가 먼저 오는 경우를 메우는 데 씁니다. */
     private var pipRequestAt = 0L
 
+    /**
+     * v2.2.4 (요구사항 2): 작은 창(PiP) 동안 브라우저 바를 숨겨 두었는지.
+     * 이 값이 true 인 동안에는 [showBars]·[hideBars]·[resetBars] 가 바를 되살리지 않습니다.
+     */
+    private var pipChromeHidden = false
+
+    /** v2.2.4: PiP 안에서 웹 영상만 꽉 차게 고정해 두었는지 (나올 때 되돌립니다). */
+    private var pipVideoFillApplied = false
+
+    /** v2.2.4: PiP 에 들어갈 때 영상이 재생 중이었는지 (돌아와도 계속 재생되게). */
+    private var pipResumeVideo = false
+
+    /**
+     * v2.2.4 (요구사항 2): 지금 화면의 페이지에서 `<video>` 가 재생 중인지.
+     * 전체화면이 아닌 인라인 영상(예: m.youtube.com)으로 홈에 나가도 영상이 멈추지 않고
+     * 작은 창으로 이어지게 하려고 2초마다 페이지에 물어 갱신합니다.
+     */
+    @Volatile
+    private var inlineVideoPlaying = false
+
+    /** 설치 허용을 켜고 돌아왔을 때 이어서 물어볼 버전 (v2.2.4). */
+    private var pendingUpdateVersion: String? = null
+
+    /**
+     * v2.2.4 (요구사항 3): 앱이 대신 받은 유튜브 HTML 로 화면을 그린 마지막 시각.
+     * 혹 화면이 안 뜨면 이 시간을 보고 "우리가 손댄 탓인지" 가려 잠시 기능을 꺼 둡니다.
+     */
+    private var ytPageRewrittenAt = 0L
+
     /** 시스템이 보는 PiP 상태 (onPause 안에서도 믿을 수 있는 값). */
     private fun isInPipNow(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
@@ -353,6 +382,19 @@ class MainActivity : Activity() {
 
         // v2.2.1 (요구사항 3): 다운로드 완료 알림을 눌러 들어왔으면 앱 안 목록을 바로 엽니다.
         openDownloadsIfAsked(intent)
+
+        // v2.2.4 (요구사항 1): 새 버전은 앱이 직접 받아 두고(cacheDir/updates), 다 받으면 앱 안
+        // 알림창으로 [업데이트] 한 번에 설치 화면을 엽니다. 앱이 떠 있는 동안만 받는 완료를 알립니다.
+        Updater.listener = { info ->
+            handler.post { onUpdateReady(info) }
+        }
+        Updater.cleanStaleFiles(this, BuildConfig.VERSION_NAME)
+        // 새 버전이 있으면 사용자가 누르지 않아도 조용히 미리 받아 둡니다(전경 서비스).
+        handler.postDelayed({
+            if (!isFinishing && !isDestroyed) Updater.autoCheck(this)
+        }, 1500L)
+        // 알림바의 완료 알림로 들어온 경우(설치 허용이 꺼져 있을 때) 안내 창을 띄웁니다.
+        openUpdateIfAsked(intent)
     }
 
     /**
@@ -363,6 +405,25 @@ class MainActivity : Activity() {
         super.onNewIntent(intent)
         setIntent(intent)
         openDownloadsIfAsked(intent)
+        openUpdateIfAsked(intent)
+    }
+
+    /** v2.2.4 (요구사항 1): 알림이 `update_ready` 를 들고 왔으면 그 버전 업데이트 창을 엽니다. */
+    private fun openUpdateIfAsked(intent: Intent?) {
+        if (intent == null) return
+        val version = try {
+            intent.getStringExtra(EXTRA_UPDATE_READY)
+        } catch (t: Throwable) {
+            null
+        }
+        if (version.isNullOrBlank()) return
+        try {
+            intent.removeExtra(EXTRA_UPDATE_READY)
+        } catch (t: Throwable) {
+        }
+        handler.postDelayed({
+            if (!isFinishing) showUpdateReadyDialog(version)
+        }, 600L)
     }
 
     /** 알림이 `open_downloads` 를 들고 왔으면 잠깐 뒤에 앱 안 다운로드 목록을 엽니다. */
@@ -405,6 +466,8 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        // v2.2.4: 화면을 떠나면 영상 상태를 묻지 않습니다(배터리).
+        stopVideoWatch()
         // v2.2.2 (요구사항 5): 화면이 내려가면 방향 감지를 꺼 둡니다(배터리).
         handler.removeCallbacks(rotateEnterFullscreenCheck)
         try {
@@ -419,7 +482,10 @@ class MainActivity : Activity() {
         // 시스템이 PiP 상태를 먼저 알려 주기도 하고 onPictureInPictureModeChanged 가
         // 나중에 오기도 해서, 세 가지를 모두 봅니다.
         val pipNow = inPip || isInPipNow() || System.currentTimeMillis() - pipRequestAt < 4000L
-        val keepAlive = pipNow || (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0
+        // v2.2.4 (요구사항 2): 인라인 `video`(예: m.youtube.com)가 재생 중이면 홈에 나가도
+        // WebView 를 쉬게 하지 않습니다. 작은 창으로 넘어가지 못한 폰에서도 소리와 화면이 이어집니다.
+        val keepAlive = pipNow || inlineVideoPlaying ||
+            (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0
         // v2.1.6 (요청 1): 화면이 내려갈 때마다 지금 열린 탭을 적어 둡니다(앱이 꺼져도 되살림).
         saveTabSession()
         if (keepAlive) {
@@ -445,6 +511,16 @@ class MainActivity : Activity() {
         // (웹 화면에서 세로 → 가로로 돌리면 재생 중인 영상을 전체화면에 넣습니다)
         if (fullscreenHolder == null) rotateToFullscreenGuard.start()
         if (this::topBar.isInitialized) watchOrientation()
+        // v2.2.4 (요구사항 2): 화면의 영상이 재생 중인지 지켜봅니다(인라인 영상 PiP·계속 재생).
+        startVideoWatch()
+        // v2.2.4 (요구사항 1): 설치 허용을 켜고 돌아왔으면 업데이트를 이어서 물어봅니다.
+        val pendingUpdate = pendingUpdateVersion
+        if (pendingUpdate != null && Updater.canInstall(this)) {
+            pendingUpdateVersion = null
+            handler.postDelayed({
+                if (!isFinishing && !isDestroyed) showUpdateReadyDialog(pendingUpdate)
+            }, 400L)
+        }
         for (tab in tabs) {
             try {
                 tab.onResume()
@@ -458,6 +534,10 @@ class MainActivity : Activity() {
         handler.removeCallbacks(sleepTicker)
         handler.removeCallbacks(fullscreenWatch)
         handler.removeCallbacks(fullscreenSkipHide)
+        // v2.2.4: 업데이트 완료를 앱 화면으로 넘기던 통로와 영상 상태 확인을 정리합니다.
+        Updater.listener = null
+        stopVideoWatch()
+        handler.removeCallbacks(pipVideoWatch)
         // v2.2.2: 방향 감지와 돌려서 전체화면 예약도 함께 정리합니다.
         try {
             orientationListener?.disable()
@@ -1059,6 +1139,8 @@ class MainActivity : Activity() {
 
     private fun hideBars() {
         if (barsHidden) return
+        // v2.2.4 (요구사항 2): 작은 창(PiP) 안에서는 바가 영상을 가리지 않게 사그라지지 않습니다.
+        if (pipChromeHidden || inPip) return
         if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
         if (topBar.visibility != View.VISIBLE && bottomBar.visibility != View.VISIBLE) return
         barsHidden = true
@@ -1076,6 +1158,9 @@ class MainActivity : Activity() {
 
     private fun showBars() {
         scrollAccum = 0
+        // v2.2.4 (요구사항 2): PiP 안에서는 페이지가 새로 그려져도 바를 되살리지 않습니다.
+        // (페이지 로딩이 끝나며 바가 나타나 작은 창 안에서 영상을 가리던 문제를 막습니다)
+        if (pipChromeHidden || inPip) return
         if (!barsHidden) return
         if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
         barsHidden = false
@@ -1089,6 +1174,8 @@ class MainActivity : Activity() {
     private fun resetBars() {
         barsHidden = false
         scrollAccum = 0
+        // v2.2.4 (요구사항 2): PiP 안에서는 바를 되살리지 않습니다.
+        if (pipChromeHidden || inPip) return
         if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
         topBar.animate().cancel()
         bottomBar.animate().cancel()
@@ -1984,6 +2071,22 @@ class MainActivity : Activity() {
                 countBlocked("ad")
                 return blockedResponse()
             }
+            // v2.2.4 (요구사항 3): 유튜브 재생 페이지 문서는 앱이 대신 받아, 초기 재생 정보의
+            // 광고 자리를 지우고 광고 숨김 CSS 를 <head> 앞에 넣은 뒤 돌려줍니다.
+            // 실패하면 null 이라 WebView 가 평소처럼 직접 받습니다(페이지가 안 열리는 일 없음).
+            if (YouTubePage.shouldServe(
+                    url,
+                    method,
+                    request.isForMainFrame,
+                    ytAdBlockOn && !YouTubePage.isDisabled(this@MainActivity)
+                )
+            ) {
+                val rewritten = YouTubePage.fetch(url, userAgentString, YouTubePage.cookieFor(url))
+                if (rewritten != null) {
+                    ytPageRewrittenAt = System.currentTimeMillis()
+                    return rewritten
+                }
+            }
             if (adBlockOn && isActiveView(view)) {
                 val genAtRequest = (view as? ShieldWebView)?.pageGen ?: 0L
                 if (VideoRegistry.detectNetwork(url) && isStillCurrent(view, genAtRequest)) {
@@ -2028,6 +2131,9 @@ class MainActivity : Activity() {
             ) {
                 try {
                     view.evaluateJavascript(Scripts.YOUTUBE_AD_HOOK, null)
+                    // v2.2.4 (요구사항 3): 광고 숨김 CSS 를 첫 페인트 전에 심습니다.
+                    // (HTML 응답을 못 고쳤을 때도 광고가 번쩍이지 않게 하는 두 번째 방어)
+                    view.evaluateJavascript(Scripts.YOUTUBE_EARLY_STYLE, null)
                 } catch (t: Throwable) {
                 }
             }
@@ -2103,7 +2209,24 @@ class MainActivity : Activity() {
             super.onReceivedError(view, request, error)
             if (request == null || !request.isForMainFrame) return
             if (!isActiveView(view)) return
-            fallBackToHttp(request.url?.toString() ?: "")
+            // v2.2.4 (요구사항 3): 앱이 대신 받은 유튜브 HTML 로 화면이 안 뜨면, 이 기능을 잠시
+            // 꺼 두고 다시 받습니다(그때는 WebView 가 평소처럼 직접 받습니다). 페이지 하나 때문에
+            // 유튜브를 못 보는 일은 없어야 합니다.
+            val failed = request.url?.toString() ?: ""
+            if (AdBlocker.isYouTubePageDocument(failed) &&
+                // 이미 꺼 두었으면 되풀이하지 않습니다(무한 다시 불러오기 방지).
+                !YouTubePage.isDisabled(this@MainActivity) &&
+                System.currentTimeMillis() - ytPageRewrittenAt < 30_000L
+            ) {
+                YouTubePage.disableForAWhile(this@MainActivity)
+                this@MainActivity.toast("유튜브 화면을 다시 불러올게요")
+                try {
+                    view?.reload()
+                } catch (t: Throwable) {
+                }
+                return
+            }
+            fallBackToHttp(failed)
         }
 
         override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
@@ -2956,11 +3079,16 @@ class MainActivity : Activity() {
         // v2.1.4: 웹 전체화면은 영상 상태를 읽지 못하는 사이트(iframe)도 있으므로
         // 재생 여부와 상관없이「전체 화면이면 무조건」작은 창으로 넘어갑니다.
         val fromFullscreen = fullscreenHolder != null
-        if (!fromPlayer && !fromFullscreen) return
-        val params = if (fromPlayer) {
-            player?.pipParams()
-        } else {
-            pipParams(fullscreenVideoAspect, true)
+        // v2.2.4 (요구사항 2): 전체화면이 아닌 인라인 `video`(예: m.youtube.com)가 재생 중이면
+        // 그것도 작은 창으로 이어 갑니다. (전에 잃어버린 영상 상태는 위치·크기로도 확인했습니다)
+        val fromInlineVideo = !fromFullscreen && !fromPlayer && inlineVideoPlaying
+        if (!fromPlayer && !fromFullscreen && !fromInlineVideo) return
+        // PiP 에 들어가면 영상은 계속 재생되도록 기억해 둡니다.
+        pipResumeVideo = true
+        val params = when {
+            fromPlayer -> player?.pipParams()
+            fromFullscreen -> pipParams(fullscreenVideoAspect, true)
+            else -> pipParams(fullscreenVideoAspect, false)
         }
         try {
             if (params != null) {
@@ -3023,7 +3151,16 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 작은 창으로 들어가면 화면 위 단추를 모두 숨기고, 돌아오면 다시 보여 줍니다. */
+    /**
+     * 작은 창(PiP)에 들어가면 브라우저 UI 를 모두 숨기고, 돌아오면 다시 보여 줍니다 (v2.2.4).
+     *
+     * 사용자 신고: 홈으로 나가 작은 창으로 들어가면 상단 주소창·하단 툴바가 작은 창 안에 함께
+     * 쪼그라들어 영상을 가렸습니다. 이제 PiP 진입 순간
+     *  - 위·아래 바, 진행 막대, 떠 있던 카드·미리보기, ✕·오프닝 단추를 모두 감추고,
+     *  - 전체화면이 아닌 인라인 영상은 페이지에 고정해 작은 창을 꿹 채우며([Scripts.pipFill]),
+     *  - 나올 때는 그 스타일·바를 정확히 원래대로 돌립니다.
+     * 진입 직후 한 번 더 확인해(350ms) 페이지가 다시 그려지며 바를 되살리는 경우까지 막습니다.
+     */
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
         newConfig: android.content.res.Configuration
@@ -3038,25 +3175,176 @@ class MainActivity : Activity() {
             fullscreenHolder?.setPipMode(isInPictureInPictureMode)
         } catch (t: Throwable) {
         }
-        try {
-            if (isInPictureInPictureMode) {
-                topBar.visibility = View.GONE
-                bottomBar.visibility = View.GONE
-                fullscreenSkip?.visibility = View.GONE
-                handler.removeCallbacks(fullscreenSkipHide)
-            } else if (fullscreenHolder == null) {
-                resetBars()
-            }
+        if (isInPictureInPictureMode) {
+            applyPipChrome(true)
+            enterPipVideoFill()
+            startPipVideoWatch()
+            handler.postDelayed({
+                if (inPip) applyPipChrome(true)
+            }, 350L)
+        } else {
+            handler.removeCallbacks(pipVideoWatch)
+            restorePipVideo()
+            applyPipChrome(false)
             // v2.1.4: 작은 창에서 돌아오면 전체 화면 영상은 자동 PiP 를 다시 켜 두어
             // 한 번 더 홈으로 나가도 또 작은 창으로 넘어가게 합니다.
-            if (!isInPictureInPictureMode) {
-                if (fullscreenHolder != null) {
-                    enablePipAutoEnter(fullscreenVideoAspect)
-                } else if (VideoPlayerDialog.active == null) {
-                    disablePipAutoEnter()
+            if (fullscreenHolder != null) {
+                enablePipAutoEnter(fullscreenVideoAspect)
+            } else if (VideoPlayerDialog.active == null && inlineVideoPlaying) {
+                enablePipAutoEnter(fullscreenVideoAspect)
+            } else if (VideoPlayerDialog.active == null) {
+                disablePipAutoEnter()
+            }
+            if (fullscreenHolder == null && !cinemaMode) resetBars()
+        }
+    }
+
+    /**
+     * PiP 동안 브라우저 UI 를 감추거나(hidden=true) 되돌립니다 (v2.2.4, 요구사항 2).
+     * 영상만 작은 창을 꿹 차게 남기고, 주소창·툴바·탭 단추는 자리도 차지하지 않게 GONE 입니다.
+     */
+    private fun applyPipChrome(hidden: Boolean) {
+        if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
+        pipChromeHidden = hidden
+        try {
+            topBar.animate().cancel()
+            bottomBar.animate().cancel()
+            progressBar.animate().cancel()
+            if (hidden) {
+                barsHidden = false
+                scrollAccum = 0
+                topBar.visibility = View.GONE
+                bottomBar.visibility = View.GONE
+                progressBar.visibility = View.GONE
+                fullscreenSkip?.visibility = View.GONE
+                fullscreenRecord?.visibility = View.GONE
+                handler.removeCallbacks(fullscreenSkipHide)
+                cinemaExitButton?.visibility = View.GONE
+                // 떠 있던 즐겨찾기 카드·링크 미리보기는 작은 창에 두지 않습니다.
+                if (quickPanel != null) hideQuickPanel()
+                if (peekPanel != null) hidePeek()
+                root.setBackgroundColor(Color.BLACK)
+                if (this::contentHolder.isInitialized) contentHolder.setBackgroundColor(Color.BLACK)
+            } else {
+                topBar.translationY = 0f
+                bottomBar.translationY = 0f
+                if (fullscreenHolder == null) {
+                    topBar.visibility = View.VISIBLE
+                    bottomBar.visibility = View.VISIBLE
+                }
+                if (cinemaExitButton != null) {
+                    cinemaExitButton?.visibility = if (cinemaMode) View.VISIBLE else View.GONE
+                }
+                if (this::root.isInitialized) root.setBackgroundColor(Skin.bg(this))
+                if (this::contentHolder.isInitialized) {
+                    contentHolder.setBackgroundColor(
+                        if (Skin.dark(this)) 0xFF0F1218.toInt() else Color.WHITE
+                    )
                 }
             }
         } catch (t: Throwable) {
+        }
+    }
+
+    /**
+     * PiP 에서 인라인 영상을 고정해 작은 창을 꿹 차게 만듭니다 (v2.2.4).
+     * 전체화면 영상은 이미 영상만 보이므로 건드리지 않습니다.
+     */
+    private fun enterPipVideoFill() {
+        if (fullscreenHolder != null) return
+        val tab = activeTabOrNull() ?: return
+        try {
+            tab.evaluateJavascript(Scripts.pipFill(pipResumeVideo)) { raw ->
+                if (decodeJsString(raw) == "C") pipVideoFillApplied = true
+            }
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** PiP 에서 바꿔 둔 페이지 스타일을 원래대로 돌립니다 (v2.2.4). */
+    private fun restorePipVideo() {
+        if (!pipVideoFillApplied) return
+        pipVideoFillApplied = false
+        try {
+            activeTabOrNull()?.evaluateJavascript(Scripts.PIP_RESTORE) { }
+        } catch (t: Throwable) {
+        }
+    }
+
+    /**
+     * PiP 안에 있는 동안 1초마다 영상을 살펴, 멈추지 않게 하고 고정 화면도 유지합니다 (v2.2.4).
+     * 유튜브는 영상을 새로 만들어 붙이는 경우가 있어 한 번으로는 부족합니다.
+     */
+    private var pipVideoTicks = 0
+    private val pipVideoWatch = object : Runnable {
+        override fun run() {
+            if (!inPip)
+                return
+            pipVideoTicks++
+            try {
+                if (fullscreenHolder == null) {
+                    val tab = activeTabOrNull()
+                    tab?.evaluateJavascript(Scripts.PIP_KEEP_PLAYING) { raw ->
+                        if (decodeJsString(raw) == "C") pipVideoFillApplied = true
+                    }
+                }
+            } catch (t: Throwable) {
+            }
+            if (pipVideoTicks < 20) handler.postDelayed(this, 1000L)
+        }
+    }
+
+    private fun startPipVideoWatch() {
+        handler.removeCallbacks(pipVideoWatch)
+        pipVideoTicks = 0
+        handler.postDelayed(pipVideoWatch, 700L)
+    }
+
+    /**
+     * 화면의 `<video>` 가 재생 중인지 2초마다 페이지에 물어봅니다 (v2.2.4, 요구사항 2).
+     * 인라인 영상으로 홈에 나가도 ① 작은 창으로 이어지고 ② WebView 가 얕지 않게 합니다.
+     */
+    private val videoWatch = object : Runnable {
+        override fun run() {
+            try {
+                if (!inPip && fullscreenHolder == null && VideoPlayerDialog.active == null && !isFinishing) {
+                    val tab = activeTabOrNull()
+                    if (tab != null && !isHomePage()) {
+                        tab.evaluateJavascript(Scripts.INLINE_VIDEO_PLAYING) { raw ->
+                            setInlineVideoPlaying(decodeJsString(raw) == "P")
+                        }
+                    } else {
+                        setInlineVideoPlaying(false)
+                    }
+                }
+            } catch (t: Throwable) {
+            } finally {
+                if (!inPip && !isFinishing && !isDestroyed) handler.postDelayed(this, 2000L)
+            }
+        }
+    }
+
+    private fun startVideoWatch() {
+        handler.removeCallbacks(videoWatch)
+        handler.postDelayed(videoWatch, 1200L)
+    }
+
+    private fun stopVideoWatch() {
+        handler.removeCallbacks(videoWatch)
+    }
+
+    /**
+     * 인라인 영상 재생 상태가 바뀌면 Android 12+ 자동 PiP 를 켜고 끕니다.
+     * 제스처 내비게이션에서 위로 밀어 홈으로 나갈 때도 작은 창으로 이어집니다.
+     */
+    private fun setInlineVideoPlaying(playing: Boolean) {
+        if (inlineVideoPlaying == playing) return
+        inlineVideoPlaying = playing
+        if (playing) {
+            pipResumeVideo = true
+            enablePipAutoEnter(fullscreenVideoAspect)
+        } else if (fullscreenHolder == null && VideoPlayerDialog.active == null) {
+            disablePipAutoEnter()
         }
     }
 
@@ -3640,6 +3928,9 @@ class MainActivity : Activity() {
                 // v2.2.3 (요구사항 2): 페이지 안에서 주소만 바뀌는 이동(SPA)에서도 광고 문을 잠급니다.
                 // (이미 잠갔으면 스크립트 스스로 아무 일도 하지 않습니다.)
                 if (ytAdBlockOn) target.evaluateJavascript(Scripts.YOUTUBE_AD_HOOK, null)
+                // v2.2.4 (요구사항 3): 광고 숨김 CSS 는 HTML 과 함께 못 넣었어도 여기서 한 번 더 심어
+                // 두어, 다음 페이지 이동 없이 목록·배너가 새로 그려지는 경우에도 번쩍이지 않게 합니다.
+                if (ytAdBlockOn) target.evaluateJavascript(Scripts.YOUTUBE_EARLY_STYLE, null)
                 target.evaluateJavascript(Scripts.youtube(backgroundPlayOn), null)
             }
         } catch (t: Throwable) {
@@ -4938,7 +5229,11 @@ class MainActivity : Activity() {
                 "뚫는 기능입니다. 유튜브나 은행처럼 정상적으로 열리는 사이트에서 문제가 생기면 꺼 주세요.\n\n" +
                 "v2.2.3 부터 영상 전체화면에서는 화면 왼쪽 30% 가 밝기, 오른쪽 30% 가 볼륨이고, " +
                 "가운데 40% 는 손짓을 잡지 않아 유튜브 설정 팝업·목록을 그대로 스크롤할 수 있습니다. " +
-                "유튜브 광고는 재생 정보에서 광고 자리를 미리 지워 0초에 바로 영상이 시작됩니다."
+                "유튜브 광고는 재생 정보에서 광고 자리를 미리 지워 0초에 바로 영상이 시작됩니다.\n\n" +
+                "v2.2.4 부터는 새 버전을 앱을 켜 둔 사이 조용히 받아 두고, 다 받으면 [업데이트] 한 번으로 " +
+                "설치 화면이 열립니다(설정·즐겨찾기는 그대로). 작은 창(PiP)에서는 주소창·툴바를 걷어 영상만 " +
+                "보이고, 홈으로 나가도 영상이 멈추지 않습니다. 유튜브는 광고가 잠깐 떴다 지워지는 " +
+                "깜발임 없이 처음부터 광고 없이 그려집니다."
             textSize = 12f
             setTextColor(inkSoft)
             setPadding(0, dp(10), 0, 0)
@@ -5185,15 +5480,17 @@ class MainActivity : Activity() {
     }
 
     /**
-     * 🔄 새 버전 확인 (v1.7.0 → v1.9.0).
-     * GitHub 의 최신 릴리스 태그와 지금 버전을 견주어, 새 버전이 있으면 내려받습니다.
-     * v1.9.0 부터는 앱 안에서 설치 화면을 열지 않고, 기본 내려받기로 APK 를 받아 알림으로 설치합니다.
-     * (REQUEST_INSTALL_PACKAGES 권한을 없애기 위해서입니다)
+     * 🔄 새 버전 확인 (v1.7.0 → v2.2.4).
+     *
+     * GitHub 의 최신 릴리스 태그와 지금 버전을 견주어, 새 버전이 있으면 앱이 직접 받아 둡니다
+     * ([UpdateDownloadService]). 다 받으면 앱 안 알림창이 스스로 떠 [업데이트] 한 번으로 설치
+     * 화면이 열립니다. 이제 안드로이드 기본 내려받기(`DownloadManager`)를 쓰지 않습니다.
      */
     private fun checkForUpdate(status: TextView) {
         status.setTextColor(inkSoft)
         status.text = "GitHub 에서 최신 버전을 확인하고 있어요…"
         Updater.fetchLatest { info, error ->
+            if (isFinishing || isDestroyed) return@fetchLatest
             if (info == null) {
                 status.setTextColor(Skin.DANGER)
                 status.text = error ?: "최신 버전을 확인하지 못했어요"
@@ -5206,15 +5503,28 @@ class MainActivity : Activity() {
                 toast("이미 최신 버전이에요 (v" + current + ")")
                 return@fetchLatest
             }
+            // 이미 받아 둔 파일이 있으면 바로 설치 창을 엽니다.
+            if (Updater.readyApk(this, info.version) != null) {
+                status.setTextColor(accent)
+                status.text = "새 버전 v" + info.version + " 이 준비돼 있어요"
+                showUpdateReadyDialog(info.version, info.notes)
+                return@fetchLatest
+            }
+            if (Updater.isDownloading(info.version)) {
+                status.setTextColor(accent)
+                status.text = "새 버전 v" + info.version + " 을 받는 중이에요. 끝나면 알려 드릴게요."
+                return@fetchLatest
+            }
             status.setTextColor(accent)
             status.text = "새 버전 v" + info.version + " 이 있어요"
             val notes = info.notes.trim()
-            val installTip = "내려받기가 끝나면 알림을 눌러 설치해 주세요. 설정·즐겨찾기는 그대로 남습니다."
+            val tip = "받아 둔 뒤 알림창이 뜨면 [업데이트] 한 번으로 설치할 수 있어요. " +
+                "설치해도 설정·즐겨찾기·다운로드 목록은 그대로 남습니다."
             val message = if (notes.isBlank()) {
-                "지금 버전 v" + current + " → 새 버전 v" + info.version + "\n\n" + installTip
+                "지금 버전 v" + current + " → 새 버전 v" + info.version + "\n\n" + tip
             } else {
                 "지금 버전 v" + current + " → 새 버전 v" + info.version + "\n\n" +
-                    notes.take(480) + "\n\n" + installTip
+                    notes.take(480) + "\n\n" + tip
             }
             Dialogs.show(
                 this,
@@ -5223,14 +5533,21 @@ class MainActivity : Activity() {
                 listOf(
                     DlgButton("나중에"),
                     DlgButton(
-                        if (info.apkUrl.isNullOrBlank()) "릴리스 열기" else "내려받기",
+                        if (info.apkUrl.isNullOrBlank()) "릴리스 열기" else "받아 두기",
                         DlgButton.Role.PRIMARY
                     ) {
-                        status.setTextColor(inkSoft)
-                        Updater.downloadUpdate(this, info, status) { url ->
+                        if (info.apkUrl.isNullOrBlank()) {
                             try {
-                                webView.loadUrl(url)
+                                webView.loadUrl(info.pageUrl)
                             } catch (t: Throwable) {
+                            }
+                        } else {
+                            val started = Updater.startDownload(this, info)
+                            status.setTextColor(inkSoft)
+                            status.text = if (started) {
+                                "새 버전 v" + info.version + " 을 조용히 받아 두는 중이에요. 끝나면 알림창으로 알려 드릴게요."
+                            } else {
+                                "내려받기를 시작하지 못했어요. 잠시 뒤 다시 눌러 주세요."
                             }
                         }
                     }
@@ -5239,6 +5556,112 @@ class MainActivity : Activity() {
             )
         }
     }
+
+    /**
+     * 새 버전이 다 받아졌을 때 띄우는 앱 안 알림창 (v2.2.4, 요구사항 1).
+     * "나중에"를 누르면 그 버전은 다시 묻지 않고, "업데이트"를 누르면 바로 설치 화면이 열립니다.
+     */
+    private fun showUpdateReadyDialog(version: String, notes: String? = null) {
+        val current = BuildConfig.VERSION_NAME
+        if (!Updater.isNewer(version, current)) return
+        if (!Updater.canInstall(this)) pendingUpdateVersion = version
+        val size = try {
+            Updater.readyApk(this, version)?.length() ?: 0L
+        } catch (t: Throwable) {
+            0L
+        }
+        val message = buildString {
+            append("지금 버전 v").append(current).append(" → 새 버전 v").append(version)
+            if (size > 0L) append("\n미리 받아 둔 파일 ").append(sizeLabel(size)).append(" (앱 전용 폴더에 있어요)")
+            val body = notes?.trim().orEmpty()
+            if (body.isNotEmpty()) append("\n\n").append(body.take(320))
+            append("\n\n설치해도 설정·즐겨찾기·다운로드 목록은 그대로 남습니다.")
+        }
+        Dialogs.show(
+            this,
+            "새 버전(v" + version + ")이 준비됐어요. 지금 바로 업데이트할까요?",
+            null,
+            listOf(
+                DlgButton("나중에") {
+                    // 이 버전은 다시 묻지 않습니다. 더 새 버전이 나오면 그때는 다시 묻습니다.
+                    Updater.skipVersion(this, version)
+                    toast("이 버전은 다시 묻지 않겠습니다")
+                },
+                DlgButton("업데이트", DlgButton.Role.PRIMARY) {
+                    installUpdate(version)
+                }
+            ),
+            message,
+            onDismiss = { updateDialog = null }
+        ).also { updateDialog = it }
+    }
+
+    /** 다 받아 둔 APK 로 안드로이드 패키지 설치 화면을 엽니다 (v2.2.4, 요구사항 1). */
+    private fun installUpdate(version: String) {
+        val file = Updater.readyApk(this, version)
+        if (file == null) {
+            pendingUpdateVersion = version
+            toast("받아 둔 파일이 없어요. 새 버전을 다시 확인할게요")
+            Updater.fetchLatest { info, _ ->
+                if (info != null && Updater.isNewer(info.version, BuildConfig.VERSION_NAME)) {
+                    Updater.startDownload(this, info)
+                }
+            }
+            return
+        }
+        if (!Updater.canInstall(this)) {
+            pendingUpdateVersion = version
+            Dialogs.show(
+                this,
+                "설치를 한 번만 허락해 주세요",
+                null,
+                listOf(
+                    DlgButton("나중에"),
+                    DlgButton("설정 열기", DlgButton.Role.PRIMARY) {
+                        try {
+                            startActivity(Updater.unknownSourcesIntent(this))
+                        } catch (t: Throwable) {
+                            toast("설정 화면을 열지 못했어요")
+                        }
+                    }
+                ),
+                "안드로이드 8.0 부터는 앱이 직접 새 버전을 설치하려면 사용자가 한 번 '이 출처의 앱 설치 허용'을 켜야 합니다. " +
+                    "설정에서 지니브라우저를 찾아 허용을 켜고 돌아오면 바로 이어서 안내해 드릴게요."
+            )
+            return
+        }
+        val intent = Updater.installIntent(this, file)
+        if (intent == null) {
+            toast("설치 화면을 열지 못했어요. 잠시 뒤 다시 시도해 주세요")
+            return
+        }
+        try {
+            startActivity(intent)
+            toast("설치 화면에서 [설치]를 눌러 주세요")
+        } catch (t: Throwable) {
+            CrashLog.record(this, t, "업데이트 설치 화면 열기")
+            toast("설치 화면을 열지 못했어요")
+        }
+    }
+
+    /** 파일 크기를 "12.3MB" 처럼. */
+    private fun sizeLabel(bytes: Long): String {
+        if (bytes <= 0L) return ""
+        val mb = bytes / (1024.0 * 1024.0)
+        return if (mb >= 0.1) String.format(Locale.KOREA, "%.1fMB", mb) else (bytes / 1024) .toString() + "KB"
+    }
+
+    /** [UpdateDownloadService] 가 다 받았을 때 (v2.2.4). 앱이 떠 있으면 바로 알림창을 띄웁니다. */
+    private fun onUpdateReady(info: Updater.Info) {
+        if (isFinishing || isDestroyed) return
+        if (!Updater.isNewer(info.version, BuildConfig.VERSION_NAME)) return
+        // 이미 설치를 기다리는 창이 떠 있으면 같은 창을 두 번 띄우지 않습니다.
+        if (updateDialog?.isShowing == true) return
+        showUpdateReadyDialog(info.version, info.notes)
+    }
+
+    /** 띄워 둔 업데이트 알림창 (중복으로 띄우지 않게). */
+    private var updateDialog: AlertDialog? = null
 
     // ---------------------------------------------------------------- sleep timer
     private var sleepLabel: TextView? = null
@@ -6442,6 +6865,13 @@ class MainActivity : Activity() {
          * 크롬 다운로드 화면이 열렸습니다.
          */
         const val EXTRA_OPEN_DOWNLOADS = "open_downloads"
+
+        /**
+         * v2.2.4 (요구사항 1): 업데이트 완료 알림이 '이 버전을 설치 화면으로 열어라' 라고
+         * 알려 주는 표시. "이 출처의 앱 설치 허용"이 꺼져 있으면 알림이 이 값을 들고 앱을 열어
+         * 안내 창을 띄웁니다.
+         */
+        const val EXTRA_UPDATE_READY = "update_ready"
 
         private const val START_ORIGIN = "https://start.clean.shield/"
 

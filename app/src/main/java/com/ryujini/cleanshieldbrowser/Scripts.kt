@@ -497,6 +497,85 @@ object Scripts {
 """.trimIndent()
 
     /**
+     * 유튜브 광고 오버레이를 **첫 페인트 전부터** 숨기는 선택자 (v2.2.4, 요구사항 3).
+     *
+     * 지금까지는 페이지가 다 그려진 뒤 [YOUTUBE] 스크립트가 CSS 를 붙였습니다. 그 사이에
+     * 광고 오버레이가 한 번 번쩍 떴다가 사라져 사용자 눈에 "광고가 지워지는 모습"이 보였습니다.
+     * 이제는 (1) 유튜브 HTML 응답의 `<head>` 맨 앞에 이 CSS 를 직접 넣고,
+     * (2) 못 넣었을 때를 위해 페이지가 시작되는 죽시 이 스크립트로 넣습니다.
+     * [YOUTUBE] 의 숨김 목록도 이 목록을 그대로 씁니다(단위 테스트가 같은지 확인합니다).
+     */
+    val YOUTUBE_AD_HIDE_SELECTORS = listOf(
+        ".ytp-ad-overlay-container",
+        ".ytp-ad-overlay-slot",
+        ".ytp-ad-image-overlay",
+        ".ytp-ad-text-overlay",
+        ".ytp-ad-progress-list",
+        ".ytp-ad-module",
+        ".ytp-ad-player-overlay",
+        ".ytp-ad-player-overlay-layout",
+        ".ytp-ad-survey",
+        ".ytp-ad-action-interstitial",
+        "ytm-promoted-sparkles-web-renderer",
+        "ytm-promoted-video-renderer",
+        "ytm-promoted-sparkles-text-search-renderer",
+        "ytm-companion-slot-renderer",
+        "ytm-companion-ad-renderer",
+        "ytd-ad-slot-renderer",
+        "ytd-display-ad-renderer",
+        "ytd-promoted-sparkles-web-renderer",
+        "ytd-promoted-video-renderer",
+        "ytd-in-feed-ad-layout-renderer",
+        "#masthead-ad",
+        "#player-ads"
+    )
+
+    /** [YOUTUBE_AD_HIDE_SELECTORS] 를 그대로 CSS 로 적은 것. */
+    val YOUTUBE_AD_CSS: String = buildString {
+        for (selector in YOUTUBE_AD_HIDE_SELECTORS) {
+            append(selector).append("{display:none !important}\n")
+        }
+    }
+
+    /**
+     * 유튜브 광고 CSS 를 페이지가 시작되는 즉시 심습니다 (v2.2.4, 요구사항 3).
+     * `onPageStarted` 시점에는 아직 `<head>` 가 없을 수 있어, 생길 때까지 20ms 간격으로
+     * 붙입니다(최대 40번 = 0.8초). 첫 화면이 그려지기 전에 붙으므로 광고가 번쩍이지 않습니다.
+     */
+    val YOUTUBE_EARLY_STYLE: String = """
+(function(){
+  try{
+    var ID = '__cs_yt_early';
+    var CSS = __CS_CSS__;
+    function apply(){
+      try{
+        if(document.getElementById(ID)) return true;
+        var root = document.head || document.documentElement;
+        if(!root) return false;
+        var st = document.createElement('style');
+        st.id = ID;
+        st.type = 'text/css';
+        st.appendChild(document.createTextNode(CSS));
+        if(root.insertBefore) root.insertBefore(st, root.firstChild);
+        else root.appendChild(st);
+        return true;
+      }catch(e){ return false; }
+    }
+    if(apply()) return;
+    var tries = 0;
+    var t = setInterval(function(){
+      tries++;
+      if(apply() || tries > 40) clearInterval(t);
+    }, 20);
+  }catch(e){}
+})();
+""".trimIndent().replace("__CS_CSS__", jsQuote(YOUTUBE_AD_CSS))
+
+    /** 자바스크립트 글자 상수로 안전하게 감싸기(줄바꿈·따옴표·역슬래시). */
+    private fun jsQuote(text: String): String =
+        "'" + text.replace("\\", "\\\\").replace("'", "\\'").replace("\n", "\\n") + "'"
+
+    /**
      * YouTube (v1.3.0 → v1.4.0): hide the ad slots, skip video ads automatically, and keep the
      * player running when the screen goes away.
      *
@@ -512,8 +591,29 @@ object Scripts {
      * 막고, (2) 그래도 플레이어가 스스로 멈추면 진짜로 숨겨진 동안에만 다시 재생합니다.
      * 사용자가 직접 멈춘 것은 8초 동안 건드리지 않습니다.
      */
-    fun youtube(backgroundPlay: Boolean = true): String =
-        YOUTUBE.replace("__CS_BG_DEFAULT__", if (backgroundPlay) "true" else "false")
+    fun youtube(backgroundPlay: Boolean = true): String = YOUTUBE
+        .replace("__CS_BG_DEFAULT__", if (backgroundPlay) "true" else "false")
+        .replace(
+            "__CS_YT_HIDE__",
+            jsArray(YOUTUBE_AD_HIDE_SELECTORS + YOUTUBE_AD_HIDE_EXTRA)
+        )
+
+    /** 글자 목록을 자바스크립트 배열로. */
+    private fun jsArray(items: List<String>): String =
+        items.joinToString(prefix = "[", postfix = "]", separator = ", ") { jsQuote(it) }
+
+    /**
+     * [YOUTUBE] 스크립트에만 있던 숨김 선택자 (v2.2.4). 유튜브 데스크톱 목록·배너용입니다.
+     * 첫 페인트 전 CSS([YOUTUBE_AD_HIDE_SELECTORS])와 합쳐 씁니다.
+     */
+    private val YOUTUBE_AD_HIDE_EXTRA = listOf(
+        "ytd-banner-promo-renderer",
+        "ytd-statement-banner-renderer",
+        "ytd-search-pyv-renderer",
+        "ytd-companion-slot-renderer",
+        "ytd-engagement-panel-section-list-renderer[target-id='engagement-panel-ads']",
+        "#panels ytd-ad-slot-renderer"
+    )
 
     /** 배경 재생 스위치를 페이지 이동 없이 바로 켜고 끕니다. */
     fun bgToggle(on: Boolean): String {
@@ -528,31 +628,7 @@ object Scripts {
     if(window.__csYtReady) return;
     window.__csYtReady = true;
 
-    var HIDE = [
-      'ytd-ad-slot-renderer',
-      'ytd-display-ad-renderer',
-      'ytd-promoted-sparkles-web-renderer',
-      'ytd-promoted-video-renderer',
-      'ytd-banner-promo-renderer',
-      'ytd-statement-banner-renderer',
-      'ytd-in-feed-ad-layout-renderer',
-      'ytd-companion-slot-renderer',
-      'ytd-search-pyv-renderer',
-      'ytd-engagement-panel-section-list-renderer[target-id="engagement-panel-ads"]',
-      'ytm-promoted-sparkles-web-renderer',
-      'ytm-promoted-video-renderer',
-      'ytm-companion-slot-renderer',
-      'ytm-companion-ad-renderer',
-      '#masthead-ad',
-      '#player-ads',
-      '#panels ytd-ad-slot-renderer',
-      '.ytp-ad-overlay-container',
-      '.ytp-ad-overlay-slot',
-      '.ytp-ad-image-overlay',
-      '.ytp-ad-text-overlay',
-      '.ytp-ad-progress-list',
-      '.ytp-ad-module'
-    ];
+    var HIDE = __CS_YT_HIDE__;
 
     function addCss(){
       try{
@@ -1279,6 +1355,82 @@ window.__csTtsExtract = function(){
         "try{v.setAttribute('style',s);}catch(e){}" +
         "try{v.controls=(window.__jiniCinemaControls===true);}catch(e){}" +
         "window.__jiniCinemaVideo=null;window.__jiniCinemaStyle='';" +
+        "return 'R';}catch(e){return '';}})();"
+
+    // ---------------------------------------------------------------- v2.2.4 PiP 인라인 영상
+
+    /**
+     * 화면의 `<video>` 가 지금 재생 중인지 (v2.2.4, 요구사항 2).
+     * 재생 중이면 `'P'`, 아니면 빈 문자열을 돌려줍니다. 전체화면이 아닌 인라인 영상으로
+     * 홈에 나가도 작은 창(PiP)과 계속 재생으로 이어 주기 위해 앱이 2초마다 묻습니다.
+     */
+    val INLINE_VIDEO_PLAYING = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();for(var i=0;i<l.length;i++){try{" +
+        "if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2)return 'P';}catch(e){}}" +
+        "return '';}catch(e){return '';}})();"
+
+    /**
+     * PiP 안에서 재생 중인 영상을 작은 창에 꿹 차게 고정합니다 (v2.2.4, 요구사항 2).
+     *
+     * 사용자 신고: 인라인 영상을 틀어 두고 홈으로 나가면 작은 창 안에서 페이지 전체(광고·목록·
+     * 주소창)가 쪼그라들어 영상이 보이지 않았습니다. 이 스크립트는 재생 중인 `<video>`
+     * 하나를 `position:fixed` 로 작은 창 가득 채우고, 바퀴로 멈춰 있었으면 다시 재생합니다.
+     * 원래 모습은 [PIP_RESTORE] 가 되돌립니다.
+     */
+    fun pipFill(resume: Boolean): String = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();if(!l.length)return '';var v=null;" +
+        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2){v=l[i];break;}}catch(e){}}" +
+        "if(!v){for(var j=0;j<l.length;j++){try{if(l[j].currentTime>0.2){v=l[j];break;}}catch(e){}}}" +
+        "if(!v){v=window.__jiniPipVideo||null;}" +
+        "if(!v||!v.style)return '';" +
+        "window.__jiniPipVideo=v;" +
+        "try{window.__jiniPipStyle=v.getAttribute('style')||'';}catch(e){window.__jiniPipStyle='';}" +
+        "try{window.__jiniPipControls=(v.controls===true);}catch(e){window.__jiniPipControls=false;}" +
+        "var s=v.style;" +
+        "s.setProperty('position','fixed','important');" +
+        "s.setProperty('left','0','important');" +
+        "s.setProperty('top','0','important');" +
+        "s.setProperty('right','0','important');" +
+        "s.setProperty('bottom','0','important');" +
+        "s.setProperty('width','100vw','important');" +
+        "s.setProperty('height','100vh','important');" +
+        "s.setProperty('max-width','none','important');" +
+        "s.setProperty('max-height','none','important');" +
+        "s.setProperty('margin','0','important');" +
+        "s.setProperty('transform','none','important');" +
+        "s.setProperty('object-fit','contain','important');" +
+        "s.setProperty('background','#000','important');" +
+        "s.setProperty('z-index','2147483647','important');" +
+        "try{v.controls=true;}catch(e){}" +
+        "if(" + (if (resume) "true" else "false") + "){try{if(v.paused)v.play();}catch(e){}}" +
+        "return 'C';}catch(e){return '';}})();"
+
+    /**
+     * PiP 안에서 영상이 멈추지 않고 고정 화면도 유지되게 1초마다 확인합니다 (v2.2.4).
+     * 유튜브처럼 영상 요소를 새로 갈아 붙이는 사이트에서도 같은 작은 창을 계속 영상만 보여 줍니다.
+     */
+    val PIP_KEEP_PLAYING = "(function(){try{" + CS_VIDEOS_JS +
+        "var v=window.__jiniPipVideo||null;" +
+        "if(!v||!v.isConnected){var l=csVideos();v=null;" +
+        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2){v=l[i];break;}}catch(e){}}" +
+        "if(!v)return '';window.__jiniPipVideo=v;" +
+        "try{window.__jiniPipStyle=v.getAttribute('style')||'';}catch(e){window.__jiniPipStyle='';}" +
+        "try{window.__jiniPipControls=(v.controls===true);}catch(e){window.__jiniPipControls=false;}}" +
+        "try{if(v.paused)v.play();}catch(e){}" +
+        "var s=v.style;" +
+        "if(s.getPropertyValue('position')!=='fixed'){s.setProperty('position','fixed','important');}" +
+        "if(s.getPropertyValue('width')!=='100vw'){s.setProperty('left','0','important');" +
+        "s.setProperty('top','0','important');s.setProperty('width','100vw','important');" +
+        "s.setProperty('height','100vh','important');s.setProperty('object-fit','contain','important');" +
+        "s.setProperty('background','#000','important');s.setProperty('z-index','2147483647','important');}" +
+        "return 'C';}catch(e){return '';}})();"
+
+    /** [pipFill] 로 바꾼 영상 스타일을 원래대로 돌려놓습니다 (v2.2.4). */
+    val PIP_RESTORE = "(function(){try{var v=window.__jiniPipVideo;if(!v)return '';" +
+        "var s=window.__jiniPipStyle||'';" +
+        "try{v.setAttribute('style',s);}catch(e){}" +
+        "try{v.controls=(window.__jiniPipControls===true);}catch(e){}" +
+        "window.__jiniPipVideo=null;window.__jiniPipStyle='';" +
         "return 'R';}catch(e){return '';}})();"
 
     // ------------------------------------------------------------------ v2.0.0

@@ -19,11 +19,12 @@ android {
         applicationId = "com.ryujini.cleanshieldbrowser"
         minSdk = 29
         targetSdk = 34
-        // v2.2.3 (요구사항 1·2·3): 웹 전체화면 밝기·볼륨을 양쪽 30% 로 좁혀 가운데 40% 는
-        // 페이지 스크롤로 넘김, 유튜브 광고 0초(재생 정보에서 광고 자리 제거 + 기존 건너뛰기),
-        // 온디바이스 Qwen2.5-1.5B 모델의 전경 서비스 내려받기·지니메모 모델 공유.
-        versionCode = 25
-        versionName = "2.2.3"
+        // v2.2.4 (요구사항 1·2·3): 새 버전을 앱이 직접 받아 두고 앱 안 알림창·완료 알림에서
+        // 바로 설치 화면으로 잇는 업데이터(DownloadManager 제거), 작은 창(PiP)에서 브라우저 UI 를
+        // 걷어내고 영상만 꽉 차게 보여 주며 홈으로 나가도 멈추지 않게 하는 수정, 유튜브
+        // 광고가 깜빡이지 않도록 HTML 의 초기 재생 정보·첫 페인트 CSS 로 미리 걷어내는 수정.
+        versionCode = 26
+        versionName = "2.2.4"
 
         // v2.1.0: 지니 AI 가 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 넣습니다.

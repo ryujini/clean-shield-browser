@@ -11,4 +11,6 @@
     <files-path name="archive" path="archive/" />
     <!-- v1.7.0: 새 버전 APK 를 캐시에 받아 설치 화면에 넘길 때 씁니다. -->
     <cache-path name="update" path="update/" />
+    <!-- v2.2.4: 새 버전 APK 를 앱이 직접 받아 두는 폴더 (cacheDir/updates). -->
+    <cache-path name="updates" path="updates/" />
 </paths>

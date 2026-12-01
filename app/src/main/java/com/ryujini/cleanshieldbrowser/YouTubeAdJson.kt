@@ -105,4 +105,136 @@ object YouTubeAdJson {
      */
     fun summary(): String =
         "광고 정보(adPlacements · playerAds · adSlots)를 재생 전에 지워 광고가 0초에 붙지 않게 합니다."
+
+    // ---------------------------------------------------------------- v2.2.4 페이지 HTML
+
+    /** HTML 응답의 `<head>` 맨 앞에 넣는 스타일 요소의 id. */
+    const val PAGE_STYLE_ID = "__cs_yt_early"
+
+    /** 한 HTML 안에서 고칠 `ytInitialPlayerResponse` 는 이만큼까지 봅니다(안전선). */
+    const val MAX_PAGE_OBJECTS = 8
+
+    /**
+     * 유튜브 **페이지 HTML** 을 그대로 돌려주기 전에 손보는 곳 (v2.2.4, 요구사항 3).
+     *
+     * 1. 페이지 안에 직접 적혀 오는 초기 재생 정보(`ytInitialPlayerResponse = {...}` /
+     *    `window["ytInitialPlayerResponse"] = {...}`)에서 광고 자리를 미리 지웁니다.
+     *    [YOUTUBE_AD_HOOK] 은 페이지가 시작된 뒤에 문을 잡으므로, 그 전에 이미 파싱된 초기
+     *    재생 정보에는 광고가 붙어 있었습니다. 이제 응답 단계에서 지웁니다.
+     * 2. 광고 오버레이를 첫 페인트 전부터 숨기는 CSS([Scripts.YOUTUBE_AD_CSS])를 `<head>`
+     *    맨 앞에 넣습니다. 광고가 잠깐 떴다 지워지는 깜빡임이 눈에 보이지 않습니다.
+     *
+     * JSON 이 깨졌거나 모양이 다르면 그 부분은 그대로 둡니다(재생을 막지 않습니다).
+     */
+    fun stripPageHtml(html: String, css: String = Scripts.YOUTUBE_AD_CSS): String {
+        if (html.isEmpty()) return html
+        var out = stripInitialPlayerResponses(html)
+        out = injectEarlyStyle(out, css)
+        return out
+    }
+
+    /** HTML 안의 `ytInitialPlayerResponse` 대입문들에서 광고 자리를 지웁니다. */
+    fun stripInitialPlayerResponses(html: String): String {
+        if (!html.contains("ytInitialPlayerResponse")) return html
+        val builder = StringBuilder(html.length)
+        var cursor = 0
+        var replaced = 0
+        val key = "ytInitialPlayerResponse"
+        while (replaced < MAX_PAGE_OBJECTS) {
+            val found = html.indexOf(key, cursor)
+            if (found < 0) break
+            val brace = firstObjectBrace(html, found + key.length)
+            if (brace < 0) {
+                cursor = found + key.length
+                continue
+            }
+            val end = jsonObjectEnd(html, brace)
+            if (end < 0) {
+                cursor = found + key.length
+                continue
+            }
+            val raw = html.substring(brace, end)
+            val cleaned = stripAds(raw)
+            if (cleaned == raw) {
+                cursor = end
+                continue
+            }
+            builder.append(html, cursor, brace)
+            builder.append(cleaned)
+            cursor = end
+            replaced++
+        }
+        if (replaced == 0) return html
+        builder.append(html, cursor, html.length)
+        return builder.toString()
+    }
+
+    /** [from] 뒤에 처음 나오는 `{` 위치. 그 사이에 또 다른 대입(=)이 나오면 이 객체는 건넌 것입니다. */
+    private fun firstObjectBrace(text: String, from: Int): Int {
+        var i = from
+        var sawAssign = false
+        while (i < text.length) {
+            val c = text[i]
+            if (c == '=') sawAssign = true
+            if (c == '{' && sawAssign) return i
+            // 대입문 하나를 지나 다른 문장으로 넘어가면 그만 봅니다.
+            if (c == ';' || c == '<') return -1
+            i++
+        }
+        return -1
+    }
+
+    /**
+     * [start] 의 `{` 와 쌍을 이루는 `}` 다음 위치(끝 인덱스, 포함하지 않음).
+     * 문자열 안의 괄호·역슬래시는 세지 않습니다. 짝이 없으면 -1.
+     */
+    fun jsonObjectEnd(text: String, start: Int): Int {
+        if (start < 0 || start >= text.length || text[start] != '{') return -1
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = start
+        while (i < text.length) {
+            val c = text[i]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    c == '\\' -> escaped = true
+                    c == '"' -> inString = false
+                }
+            } else {
+                when (c) {
+                    '"' -> inString = true
+                    '{' -> depth++
+                    '}' -> {
+                        depth--
+                        if (depth == 0) return i + 1
+                    }
+                }
+            }
+            i++
+        }
+        return -1
+    }
+
+    /** HTML 의 `<head>` 맨 앞에 광고 숨김 CSS 를 넣습니다 (이미 있으면 그대로). */
+    fun injectEarlyStyle(html: String, css: String = Scripts.YOUTUBE_AD_CSS): String {
+        if (html.isEmpty() || css.isBlank()) return html
+        if (html.contains("id=\"" + PAGE_STYLE_ID + "\"") || html.contains("id='" + PAGE_STYLE_ID + "'")) {
+            return html
+        }
+        val style = "<style id=\"" + PAGE_STYLE_ID + "\">" + css + "</style>"
+        val lower = html.lowercase()
+        val head = lower.indexOf("<head")
+        if (head >= 0) {
+            val close = html.indexOf('>', head)
+            if (close >= 0) return html.substring(0, close + 1) + style + html.substring(close + 1)
+        }
+        val htmlTag = lower.indexOf("<html")
+        if (htmlTag >= 0) {
+            val close = html.indexOf('>', htmlTag)
+            if (close >= 0) return html.substring(0, close + 1) + style + html.substring(close + 1)
+        }
+        return style + html
+    }
 }

@@ -342,6 +342,25 @@ object AdBlocker {
     fun canStripYouTubeAds(rawUrl: String): Boolean = isYouTubePlayerApi(rawUrl)
 
     /**
+     * 유튜브의 **페이지 문서**(HTML)인지 (v2.2.4, 요구사항 3).
+     *
+     * 이 응답만 [YouTubePage] 가 대신 받아, 초기 재생 정보의 광고 자리를 지우고 광고 숨김
+     * CSS 를 `<head>` 앞에 넣은 뒤 돌려줍니다. 영상·목록·이미지 요청은 건드리지 않습니다.
+     */
+    fun isYouTubePageDocument(rawUrl: String): Boolean {
+        if (rawUrl.isEmpty()) return false
+        val lower = rawUrl.lowercase()
+        if (!lower.startsWith("http")) return false
+        val host = hostOf(lower)
+        if (!isYouTubeHost(host)) return false
+        // 임베드·플레이어 주소는 화면이 다르므로 재생 페이지와 쇼츠만 넘습니다.
+        val path = pathOf(lower)
+        if (path.startsWith("/watch")) return true
+        if (path.startsWith("/shorts/")) return true
+        return false
+    }
+
+    /**
      * yadongkorea21.com 계열 사이트의 자체 광고 (v1.5.0).
      *
      * 이 사이트는 같은 출처의 /live/ads.json 을 받아 배너·팝업을 그리고, 배너 그림은

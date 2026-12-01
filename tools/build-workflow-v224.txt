@@ -1,0 +1,106 @@
+name: Build APK
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Read APP_VERSION from Gradle
+        run: |
+          VER=$(grep -m1 'versionName' app/build.gradle.kts | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "APP_VERSION=$VER" >> "$GITHUB_ENV"
+          echo "Detected APP_VERSION=$VER"
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-34 build-tools;34.0.0'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Prepare signing keystore
+        env:
+          SIGNING_KEY_BASE64: ${{ secrets.SIGNING_KEY_BASE64 }}
+          SIGNING_STORE_PASS: ${{ secrets.SIGNING_STORE_PASS }}
+        run: |
+          set -e
+          if [ -z "$SIGNING_KEY_BASE64" ]; then
+            echo "::warning::SIGNING_KEY_BASE64 secret is empty - the APK will be debug-signed and cannot update in place."
+            exit 0
+          fi
+          echo "$SIGNING_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/jini-release.p12"
+          ls -l "$RUNNER_TEMP/jini-release.p12"
+          keytool -list -keystore "$RUNNER_TEMP/jini-release.p12" -storetype PKCS12 \
+            -storepass "$SIGNING_STORE_PASS"
+
+      - name: Unit and Robolectric tests
+        run: gradle testReleaseUnitTest --no-daemon --stacktrace
+
+      - name: Build signed release APK
+        env:
+          SIGNING_KEY_FILE: ${{ runner.temp }}/jini-release.p12
+          SIGNING_ALIAS: ${{ secrets.SIGNING_ALIAS }}
+          SIGNING_STORE_PASS: ${{ secrets.SIGNING_STORE_PASS }}
+          SIGNING_KEY_PASS: ${{ secrets.SIGNING_KEY_PASS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+        run: gradle assembleRelease --no-daemon --stacktrace
+
+      - name: Collect APK
+        run: |
+          mkdir -p out
+          cp app/build/outputs/apk/release/app-release.apk "out/jini-browser-v${APP_VERSION}.apk"
+          ls -l out
+
+      - name: Verify APK signature and version
+        run: |
+          BT="${ANDROID_HOME}/build-tools/34.0.0"
+          "$BT/apksigner" verify --print-certs "out/jini-browser-v${APP_VERSION}.apk"
+          "$BT/aapt2" dump badging "out/jini-browser-v${APP_VERSION}.apk" | grep -E "^package|application-label" || true
+          sha256sum "out/jini-browser-v${APP_VERSION}.apk"
+
+      - name: Verify permissions (REQUEST_INSTALL_PACKAGES for in-app update install)
+        run: |
+          BT="${ANDROID_HOME}/build-tools/34.0.0"
+          "$BT/aapt2" dump permissions "out/jini-browser-v${APP_VERSION}.apk" | tee permissions.txt
+          # v2.2.4: 앱이 새 버전을 안드로이드 설치 화면으로 바로 넘기려면 이 권한이 꼭 있어야 합니다.
+          if ! grep -q "REQUEST_INSTALL_PACKAGES" permissions.txt; then
+            echo "::error::REQUEST_INSTALL_PACKAGES is missing - the in-app update dialog could not open the installer"
+            exit 1
+          fi
+          echo "OK: REQUEST_INSTALL_PACKAGES is declared for the in-app updater"
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jini-browser-apk
+          path: out/jini-browser-v${{ env.APP_VERSION }}.apk
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ env.APP_VERSION }}
+          name: 지니브라우저 v${{ env.APP_VERSION }}
+          body: |
+            지니브라우저 v${{ env.APP_VERSION }} 릴리스입니다.
+            같은 고정 서명 키로 서명되어 기존 버전 위에 덮어 설치할 수 있습니다.
+          files: out/jini-browser-v${{ env.APP_VERSION }}.apk
+          fail_on_unmatched_files: true
