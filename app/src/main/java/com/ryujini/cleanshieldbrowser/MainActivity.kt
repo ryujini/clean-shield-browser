@@ -2265,6 +2265,9 @@ class MainActivity : Activity() {
 
     /** v2.2.2 (요구사항 5): 페이지가 전체화면을 거절했을 때 영상만 크게 보는 중인지. */
     private var cinemaMode = false
+
+    /** v2.2.2: 앱의 바·몰입 모드를 실제로 바꿔 두었는지 (바꾸지 않았으면 되돌리지도 않습니다). */
+    private var cinemaChromeShown = false
     private var cinemaExitButton: TextView? = null
 
     /** 세로가 된 뒤 1.0초가 지나도 그대로인지 마지막으로 확인하는 일. */
@@ -2410,6 +2413,7 @@ class MainActivity : Activity() {
 
     /** 영상만 보는 동안 앱의 위·아래 바를 숨기고, 빠져나올 ✕ 단추를 둡니다 (v2.2.2). */
     private fun showCinemaChrome() {
+        cinemaChromeShown = true
         try {
             topBar.visibility = View.GONE
             bottomBar.visibility = View.GONE
@@ -2460,9 +2464,14 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
         }
         cinemaExitButton = null
-        try {
-            exitImmersive()
-        } catch (t: Throwable) {
+        // 앱의 바·몰입 모드를 바꿔 두었을 때만 되돌립니다. (페이지에서 영상을 못 잡아
+        // 아무것도 바꾸지 않았는데 되돌리면, 검게 칠한 바가 남을 수 있습니다.)
+        if (cinemaChromeShown) {
+            cinemaChromeShown = false
+            try {
+                exitImmersive()
+            } catch (t: Throwable) {
+            }
         }
         if (this@MainActivity::topBar.isInitialized) {
             try {
