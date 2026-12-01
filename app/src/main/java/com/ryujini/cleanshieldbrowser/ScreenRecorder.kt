@@ -57,7 +57,6 @@ class ScreenRecorder(
         private const val MIME_VIDEO = "video/avc"
         private const val MIME_AUDIO = "audio/mp4a-latm"
         private const val FRAME_RATE = 30
-        private const val VIDEO_BIT_RATE = 8_000_000
         private const val AUDIO_BIT_RATE = 128_000
         private const val AUDIO_SAMPLE_RATE = 44_100
         private const val LONG_SIDE_MAX = 1920
@@ -80,6 +79,13 @@ class ScreenRecorder(
     private var screenWidth = 0
     private var screenHeight = 0
     private var screenDpi = 0
+
+    /**
+     * v2.2.2 (요구사항 1): 부호화기에 넘길 영상 크기. 잘라 낸 영상 영역에 딱 맞춥니다.
+     * (v2.2.1 까지는 화면 전체 크기라 영상 아래·위에 검은 여백이 남았습니다.)
+     */
+    private var encoderWidth = 0
+    private var encoderHeight = 0
 
     private var videoTrack = -1
     private var audioTrack = -1
@@ -119,9 +125,17 @@ class ScreenRecorder(
         screenWidth = width
         screenHeight = height
         screenDpi = density
+        val encoder = RecordProfile.encoderSize(
+            width,
+            height,
+            crop?.width() ?: 0,
+            crop?.height() ?: 0
+        )
+        encoderWidth = encoder[0]
+        encoderHeight = encoder[1]
 
         if (!openOutput()) return false
-        if (!setupVideo(width, height)) {
+        if (!setupVideo(encoderWidth, encoderHeight)) {
             releaseQuietly()
             return false
         }
@@ -246,13 +260,11 @@ class ScreenRecorder(
                 MediaFormat.KEY_COLOR_FORMAT,
                 MediaCodecInfo.CodecCapabilities.COLOR_FormatSurface
             )
-            // 화면 크기에 맞춰 비트레이트를 정합니다(1080p 기준 약 8Mbps).
-            val pixels = width.toLong() * height.toLong()
-            val bitRate = ((pixels * FRAME_RATE / 4_000_000L) * 1_000_000L)
-                .coerceIn(2_000_000L, VIDEO_BIT_RATE * 2L)
-            format.setInteger(MediaFormat.KEY_BIT_RATE, bitRate.toInt())
+            // v2.2.2 (요구사항 1): 비트레이트는 3.5~4Mbps, 키프레임은 2초.
+            // 잘라 낸 크기 그대로 부호화하므로 여백에 쓰이던 용량이 사라집니다.
+            format.setInteger(MediaFormat.KEY_BIT_RATE, RecordProfile.bitRate(width, height))
             format.setInteger(MediaFormat.KEY_FRAME_RATE, FRAME_RATE)
-            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, 1)
+            format.setInteger(MediaFormat.KEY_I_FRAME_INTERVAL, RecordProfile.keyFrameSeconds())
             val encoder = MediaCodec.createEncoderByType(MIME_VIDEO)
             encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE)
             val surface = encoder.createInputSurface()
@@ -342,7 +354,18 @@ class ScreenRecorder(
         ) {
             val surface = inputSurface
             if (surface != null) {
-                val capture = CropCapture(projection, width, height, density, rect, surface)
+                // v2.2.2 (요구사항 1): 그리는 판 크기도 부호화기 크기(=잘라 낸 크기)와 같게 맞춥니다.
+                // 그래야 영상이 구석에 붙거나 여백이 생기지 않습니다.
+                val capture = CropCapture(
+                    projection,
+                    width,
+                    height,
+                    density,
+                    rect,
+                    surface,
+                    encoderWidth,
+                    encoderHeight
+                )
                 if (capture.start()) {
                     cropCapture = capture
                     return true

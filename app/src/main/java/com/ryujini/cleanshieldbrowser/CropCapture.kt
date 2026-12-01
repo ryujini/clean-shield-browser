@@ -43,7 +43,13 @@ class CropCapture(
     private val screenHeight: Int,
     private val densityDpi: Int,
     private val crop: Rect,
-    private val target: Surface
+    private val target: Surface,
+    /**
+     * v2.2.2 (요구사항 1): 부호화기(입력 표면)의 가로·세로. 잘라 낸 영역을 이 크기에 그립니다.
+     * 기본값은 잘라 낸 영역 크기입니다.
+     */
+    private val outWidth: Int = crop.width(),
+    private val outHeight: Int = crop.height()
 ) {
 
     private companion object {
@@ -304,7 +310,9 @@ class CropCapture(
         }
         texture.getTransformMatrix(stMatrix)
         try {
-            GLES20.glViewport(0, 0, crop.width(), crop.height())
+            // v2.2.2 (요구사항 1): 부호화기 크기와 같은 판에 그립니다. 예전에는 잘라 낸 영역
+            // 크기로 그려서, 화면 크기의 부호화기에서는 나머지가 검은 여백으로 남았습니다.
+            GLES20.glViewport(0, 0, outWidth, outHeight)
             GLES20.glClearColor(0f, 0f, 0f, 1f)
             GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT)
             GLES20.glUseProgram(program)

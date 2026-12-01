@@ -6,10 +6,11 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 가로 → 세로 전환에서만 웹 전체화면을 빠져나오는 규칙 검증 (v2.1.8, 요구사항 4).
+ * 가로 → 세로 전환에서만 웹 전체화면을 빠져나오는 규칙 검증 (v2.1.8 → v2.2.2).
  *
- * 처음부터 세로로 켠 영상은 절대 튕기면 안 되고, 가로로 보다가 폰을 세로로 돌렸을 때만
- * 0.5초 뒤에 웹 화면으로 돌아옵니다. 세로로 가는 도중 다시 가로가 되면 취소됩니다.
+ * v2.2.2 (요구사항 4): 가로(`60..120`, `240..300`)와 정립 세로(`0..25`, `335..359`) 사이에
+ * 데드존을 두고, 확인 지연을 1.0초로 늘렸습니다. 기울인 자세·거꾸로 든 세로는 어느 쪽으로도
+ * 세지 않습니다.
  */
 class FullscreenRotationGuardTest {
 
@@ -20,11 +21,11 @@ class FullscreenRotationGuardTest {
 
         assertEquals(FullscreenRotationGuard.Action.NONE, guard.onOrientation(90))
         assertEquals(
-            "가로에서 세로로 돌리면 0.5초 뒤 확인을 예약합니다",
+            "가로에서 세로로 돌리면 1초 뒤 확인을 예약합니다",
             FullscreenRotationGuard.Action.SCHEDULE_EXIT,
-            guard.onOrientation(0)
+            guard.onOrientation(5)
         )
-        // 0.5초 뒤에도 세로면 빠져나옵니다.
+        // 1초 뒤에도 세로면 빠져나옵니다.
         assertTrue(guard.confirm(2))
         // 한 번 빠져나온 뒤에는 다시 예약하지 않습니다.
         assertEquals(FullscreenRotationGuard.Action.NONE, guard.onOrientation(3))
@@ -35,8 +36,8 @@ class FullscreenRotationGuardTest {
         val guard = FullscreenRotationGuard()
         guard.start()
 
-        assertEquals(FullscreenRotationGuard.Action.NONE, guard.onOrientation(0))
-        assertFalse("처음부터 세로인 영상은 빠져나오면 안 됩니다", guard.confirm(0))
+        assertEquals(FullscreenRotationGuard.Action.NONE, guard.onOrientation(2))
+        assertFalse("처음부터 세로인 영상은 빠져나오면 안 됩니다", guard.confirm(2))
         assertEquals(FullscreenRotationGuard.Action.NONE, guard.onOrientation(350))
     }
 
@@ -45,7 +46,7 @@ class FullscreenRotationGuardTest {
         val guard = FullscreenRotationGuard()
         guard.start()
         guard.onOrientation(270)
-        assertEquals(FullscreenRotationGuard.Action.SCHEDULE_EXIT, guard.onOrientation(180))
+        assertEquals(FullscreenRotationGuard.Action.SCHEDULE_EXIT, guard.onOrientation(10))
         assertEquals(
             "다시 가로로 돌아오면 예약을 취소합니다",
             FullscreenRotationGuard.Action.CANCEL_EXIT,
@@ -68,15 +69,30 @@ class FullscreenRotationGuardTest {
     fun orientationBuckets() {
         assertTrue(FullscreenRotationGuard.isLandscape(90))
         assertTrue(FullscreenRotationGuard.isLandscape(270))
-        assertTrue(FullscreenRotationGuard.isLandscape(45))
-        assertTrue(FullscreenRotationGuard.isLandscape(314))
+        assertTrue(FullscreenRotationGuard.isLandscape(60))
+        assertTrue(FullscreenRotationGuard.isLandscape(300))
+        assertFalse("45도는 아직 기울인 사이값입니다", FullscreenRotationGuard.isLandscape(45))
         assertFalse(FullscreenRotationGuard.isLandscape(0))
         assertFalse(FullscreenRotationGuard.isLandscape(180))
 
         assertTrue(FullscreenRotationGuard.isPortrait(0))
-        assertTrue(FullscreenRotationGuard.isPortrait(180))
+        assertTrue(FullscreenRotationGuard.isPortrait(25))
         assertTrue(FullscreenRotationGuard.isPortrait(359))
+        assertFalse("거꾸로 든 세로(180도)는 세로로 보지 않습니다", FullscreenRotationGuard.isPortrait(180))
+        assertFalse(FullscreenRotationGuard.isPortrait(150))
         assertFalse(FullscreenRotationGuard.isPortrait(90))
+    }
+
+    @Test
+    fun tiltedAndUpsideDownPositionsAreTheDeadZone() {
+        // 폰을 들고 자세를 바꾸는 도중의 값 — 어느 쪽으로도 세지 않습니다.
+        assertTrue(FullscreenRotationGuard.isDeadZone(30))
+        assertTrue(FullscreenRotationGuard.isDeadZone(50))
+        assertTrue(FullscreenRotationGuard.isDeadZone(130))
+        assertTrue(FullscreenRotationGuard.isDeadZone(180))
+        assertTrue(FullscreenRotationGuard.isDeadZone(320))
+        assertFalse(FullscreenRotationGuard.isDeadZone(0))
+        assertFalse(FullscreenRotationGuard.isDeadZone(90))
     }
 
     @Test
@@ -86,5 +102,12 @@ class FullscreenRotationGuardTest {
         guard.onOrientation(90)
         // 센서가 알 수 없는 값(-1)을 주는 순간은 무시합니다.
         assertEquals(FullscreenRotationGuard.Action.NONE, guard.onOrientation(-1))
+        // 데드존(기울인 자세)에서도 예약하지 않습니다.
+        assertEquals(FullscreenRotationGuard.Action.NONE, guard.onOrientation(35))
+    }
+
+    @Test
+    fun confirmDelayIsOneSecond() {
+        assertEquals(1000L, FullscreenRotationGuard.CONFIRM_DELAY_MS)
     }
 }

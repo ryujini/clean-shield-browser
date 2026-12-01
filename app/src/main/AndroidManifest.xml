@@ -14,6 +14,15 @@
          (설치를 막거나 Play 프로텍트 경고를 부르는 권한이 아니라, 필요할 때 묻는 일반 권한입니다.) -->
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+    <!-- v2.2.2 (요구사항 0): 지니 앱끼리 모델을 나눠 쓰는 통로.
+         네 앱(브라우저·장기·포토·자막)이 각자 모델 공급원이 되어, 같은 권한을 가진 앱끼리만
+         `content://<패키지>.modelshare` 로 모델 파일을 주고받습니다. protectionLevel="signature"
+         이므로 공통 서명 키(jini-apps-release.p12)로 서명된 지니 앱만 이 권한을 받습니다. -->
+    <permission
+        android:name="com.ryujini.permission.JINI_MODEL_SHARE"
+        android:protectionLevel="signature" />
+    <uses-permission android:name="com.ryujini.permission.JINI_MODEL_SHARE" />
     <!-- 앱 안 다운로드 목록: Android 12 이하에서 Download 폴더를 읽기 위해 필요한 권한만 받습니다. -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -43,6 +52,12 @@
         <intent>
             <action android:name="android.intent.action.VIEW_DOWNLOADS" />
         </intent>
+        <!-- v2.2.2 (요구사항 0): 지니 앱들의 모델 공급자(modelshare)를 찾을 수 있게 합니다.
+             허브 앱 없이 네 앱이 서로 모델을 주고받습니다. 없으면 아무 일도 일어나지 않습니다. -->
+        <provider android:authorities="com.ryujini.cleanshieldbrowser.modelshare" />
+        <provider android:authorities="com.ryujini.jinijanggi.modelshare" />
+        <provider android:authorities="com.ryujini.jakolivesubtitle.modelshare" />
+        <provider android:authorities="com.ryujini.jiniphoto.modelshare" />
     </queries>
 
     <application
@@ -87,6 +102,14 @@
             android:name=".ScreenRecordService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
+
+        <!-- v2.2.2 (요구사항 0): 이 앱도 모델 공급원입니다. 같은 서명 키로 서명된 지니 앱만
+             `content://com.ryujini.cleanshieldbrowser.modelshare` 로 모델을 읽어 갈 수 있습니다. -->
+        <provider
+            android:name=".ModelShareProvider"
+            android:authorities="com.ryujini.cleanshieldbrowser.modelshare"
+            android:exported="true"
+            android:permission="com.ryujini.permission.JINI_MODEL_SHARE" />
 
         <!-- 다운로드 목록에서 받아 둔 파일을 열기·공유할 때 쓰는 content:// 통로 -->
         <provider

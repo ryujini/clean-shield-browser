@@ -85,4 +85,33 @@ class PinchZoomTest {
         assertEquals(1f, PinchZoom.clamp(0.2f), 0.001f)
         assertTrue(PinchZoom.fillScaleFor(1080f, 1920f, 16f / 9f) >= 1f)
     }
+
+    // ---------------------------------------------------------------- v2.2.2 (요구사항 3)
+
+    @Test
+    fun cumulativePinchKeepsTheStartScaleAndIgnoresTinyWobble() {
+        // 1.3배(꽉찬화면)에서 시작해 누적 1.5배가 되면 1.95배.
+        assertEquals(1.95f, PinchZoom.duringPinchFrom(1.3f, 1.5f), 0.01f)
+        // 1.3배에서 손가락이 3% 떨려도 배율이 튀지 않습니다.
+        assertEquals(1.3f, PinchZoom.duringPinchFrom(1.3f, 1.03f), 0.001f)
+        assertEquals(1.3f, PinchZoom.duringPinchFrom(1.3f, 0.97f), 0.001f)
+        // 누적 1.9배는 그대로 반영됩니다.
+        assertEquals(1.9f, PinchZoom.duringPinchFrom(1f, 1.9f), 0.001f)
+    }
+
+    @Test
+    fun cumulativePinchStaysBetweenOneAndEight() {
+        assertEquals(8f, PinchZoom.duringPinchFrom(4f, 10f), 0.001f)
+        assertEquals(1f, PinchZoom.duringPinchFrom(2f, 0.1f), 0.001f)
+        assertEquals(1.3f, PinchZoom.duringPinchFrom(1.3f, Float.NaN), 0.001f)
+        assertEquals(1.3f, PinchZoom.duringPinchFrom(1.3f, 0f), 0.001f)
+    }
+
+    @Test
+    fun zoomLabelSaysFillScreenAndEightTimes() {
+        assertEquals("원본 크기", PinchZoom.zoomLabel(1f, 1.3f))
+        assertEquals("꽉찬화면", PinchZoom.zoomLabel(1.3f, 1.3f))
+        assertEquals("×8 최대", PinchZoom.zoomLabel(8f, 1.3f))
+        assertEquals("×2.5", PinchZoom.zoomLabel(2.5f, 1.3f))
+    }
 }

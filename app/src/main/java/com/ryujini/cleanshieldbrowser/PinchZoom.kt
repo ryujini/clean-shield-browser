@@ -24,6 +24,10 @@ object PinchZoom {
     /** 꽉찬화면에 맞출지 더 확대한 상태로 둘지 가르는 배수 (꽉찬화면 × 1.35). */
     private const val TO_FILL = 1.35f
 
+    /** 벌리기 시작한 뒤 이만큼(±5%)은 손가락 떨림으로 보고 그대로 둡니다 (v2.2.2). */
+    private const val DEAD_ZONE_LOW = 0.95f
+    private const val DEAD_ZONE_HIGH = 1.05f
+
     fun clamp(value: Float): Float {
         if (!value.isFinite()) return MIN_SCALE
         return value.coerceIn(MIN_SCALE, MAX_SCALE)
@@ -50,6 +54,38 @@ object PinchZoom {
     fun duringPinch(zoom: Float, factor: Float): Float {
         if (!factor.isFinite() || factor <= 0f) return clamp(zoom)
         return clamp(zoom * factor)
+    }
+
+    /**
+     * 손가락을 벌리기 시작한 뒤 **누적 배율**로 이번 배율을 정합니다 (v2.2.2, 요구사항 3).
+     *
+     * v2.2.1 까지는 [duringPinch] 로 매 순간의 배율을 곱해 갔습니다. 그러면 손가락이 거의
+     * 움직이지 않아도 1.001 씩 곱해진 값이 어긋나 쌓여, 조금만 만져도 배율이 튀고
+     * `꽉찬화면` 언저리에서 붙잡기 어려웠습니다. 시작 배율 × 누적 배율로 계산하면
+     * 손을 떼기 전까지 값이 한 방향으로만 움직입니다. 아주 작은 떨림(±5%)은 없는 것으로 봅니다.
+     *
+     * @param startZoom 벌리기 시작한 순간의 배율
+     * @param cumulative 벌리기 시작한 뒤의 누적 배율(1.0 = 그대로)
+     */
+    fun duringPinchFrom(startZoom: Float, cumulative: Float): Float {
+        if (!cumulative.isFinite() || cumulative <= 0f) return clamp(startZoom)
+        val stable = if (cumulative > DEAD_ZONE_LOW && cumulative < DEAD_ZONE_HIGH) 1f else cumulative
+        return clamp(clamp(startZoom) * stable)
+    }
+
+    /**
+     * 손을 맨 뒤 화면 가운데에 잠깐 띄우는 안내 (v2.2.2, 요구사항 3).
+     * 웹 전체화면과 재생 창이 같은 문구를 씁니다.
+     */
+    fun zoomLabel(zoom: Float, fillScale: Float): String {
+        val z = clamp(zoom)
+        val fill = fillScale.coerceIn(1.05f, MAX_SCALE)
+        return when {
+            z <= 1.02f -> "원본 크기"
+            z >= MAX_SCALE - 0.1f -> "×8 최대"
+            Math.abs(z - fill) < 0.05f -> "꽉찬화면"
+            else -> "×" + String.format(java.util.Locale.KOREA, "%.1f", z)
+        }
     }
 
     /** 화면 비율과 영상 비율로 "꽉찬화면" 배율을 계산합니다(레터박스 기준). */

@@ -19,10 +19,10 @@ android {
         applicationId = "com.ryujini.cleanshieldbrowser"
         minSdk = 29
         targetSdk = 34
-        // v2.2.1 (요구사항 5): 창을 닫은 뒤 목록을 열 때 나던 종료(NullPointerException)를 고치고,
-        // 다운로드 목록이 크롬으로 가지 않게 하고, 아이콘을 요정 녹색으로 바꾼 판.
-        versionCode = 23
-        versionName = "2.2.1"
+        // v2.2.2 (요구사항 5): 포커스 녹화 여백 제거·용량 최적화, 웹 전체화면 좌우 더블탭 ±10초,
+        // 핀치 `꽉찬화면` 안내·최대 8배, 회전 흔들림 데드존, 세로→가로 영상 자동 전체화면.
+        versionCode = 24
+        versionName = "2.2.2"
 
         // v2.1.0: 지니 AI 가 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 넣습니다.
@@ -120,4 +120,17 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.robolectric:robolectric:4.12.2")
     testImplementation("androidx.test:core-ktx:1.5.0")
+}
+
+// v2.2.2: 단위 테스트 여럿이 한꺼번에 뜨면 스레드를 많이 만들지 않도록 합니다.
+// (스레드·프로세스 수가 빡빡한 환경에서도 테스트 JVM 이 뜨게 합니다. CI 동작은 같습니다.)
+tasks.withType<Test>().configureEach {
+    maxHeapSize = "1024m"
+    maxParallelForks = 1
+    jvmArgs(
+        "-XX:ActiveProcessorCount=1",
+        "-XX:MaxMetaspaceSize=384m",
+        "--add-opens=java.base/java.io=ALL-UNNAMED",
+        "-Dfile.encoding=UTF-8"
+    )
 }

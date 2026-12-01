@@ -1018,6 +1018,80 @@ window.__csTtsExtract = function(){
         "var t=Math.max(0,Math.min(cur+40,end-0.5));" +
         "v.currentTime=t;return String(Math.floor(t));}catch(e){return '';}})();"
 
+    // ------------------------------------------------------------------ v2.2.2 돌림·두 번 톡
+
+    /**
+     * 지금 영상을 [seconds] 초 뒤로(음수)/앞으로 옮깁니다 (v2.2.2, 요구사항 2).
+     *
+     * 웹 전체화면과 재생 창에서 왼쪽/오른쪽을 두 번 톡 했을 때 ±10초로 부릅니다.
+     * 옮겼으면 옮긴 위치(초)를, 영상을 못 찾았거나 손델 수 없으면 빈 문자열을 돌려줍니다.
+     * (빈 문자열이면 앱이 방향키로 한 번 더 시도합니다.)
+     */
+    fun seekBySeconds(seconds: Int): String = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();if(!l.length)return '';var v=null;" +
+        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended){v=l[i];break;}}catch(e){}}" +
+        "if(!v){for(var j=0;j<l.length;j++){try{if(l[j].currentTime>0){v=l[j];break;}}catch(e){}}}" +
+        "if(!v)v=l[0];" +
+        "var cur=v.currentTime||0;var t=cur+(" + seconds + ");" +
+        "var dur=(isFinite(v.duration)&&v.duration>0)?v.duration:0;" +
+        "if(t<0)t=0;" +
+        "if(dur>0&&t>dur-0.3)t=Math.max(0,dur-0.3);" +
+        "try{v.currentTime=t;}catch(e){return '';}" +
+        "return String(Math.floor(t));}catch(e){return '';}})();"
+
+    /**
+     * 세로 → 가로로 돌렸을 때 재생 중인 영상을 전체화면으로 넣어 달라고 페이지에 청합니다
+     * (v2.2.2, 요구사항 5).
+     *
+     * 재생 중인 `<video>` 를 찾았으면 `'F'`, 없으면 빈 문자열을 돌려줍니다.
+     * 페이지가 전체화면을 거절하면(손짓 없이 부른 경우) 앱이 [CINEMA_FILL] 로 영상만 화면에
+     * 꽉 차게 보여 주는 쪽으로 내려갑니다.
+     */
+    val AUTO_FULLSCREEN = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();if(!l.length)return '';var v=null;" +
+        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0){v=l[i];break;}}catch(e){}}" +
+        "if(!v)return '';" +
+        "window.__jiniCinemaVideo=v;" +
+        "try{if(v.requestFullscreen){v.requestFullscreen();}else if(v.webkitRequestFullscreen){v.webkitRequestFullscreen();}}catch(e){}" +
+        "return 'F';}catch(e){return '';}})();"
+
+    /**
+     * 페이지가 전체화면을 거절했을 때의 대신 방법 (v2.2.2, 요구사항 5):
+     * 재생 중인 영상을 화면에 고정해 꽉 차게 보여 주고, 원래 스타일은 [CINEMA_RESTORE] 로 되돌립니다.
+     */
+    val CINEMA_FILL = "(function(){try{" + CS_VIDEOS_JS +
+        "var v=window.__jiniCinemaVideo||null;" +
+        "if(!v){var l=csVideos();for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0){v=l[i];break;}}catch(e){}}}" +
+        "if(!v)return '';" +
+        "window.__jiniCinemaVideo=v;" +
+        "try{window.__jiniCinemaStyle=v.getAttribute('style')||'';}catch(e){window.__jiniCinemaStyle='';}" +
+        "try{window.__jiniCinemaControls=(v.controls===true);}catch(e){window.__jiniCinemaControls=false;}" +
+        "var s=v.style;" +
+        "s.setProperty('position','fixed','important');" +
+        "s.setProperty('left','0','important');" +
+        "s.setProperty('top','0','important');" +
+        "s.setProperty('right','0','important');" +
+        "s.setProperty('bottom','0','important');" +
+        "s.setProperty('width','100vw','important');" +
+        "s.setProperty('height','100vh','important');" +
+        "s.setProperty('max-width','none','important');" +
+        "s.setProperty('max-height','none','important');" +
+        "s.setProperty('margin','0','important');" +
+        "s.setProperty('transform','none','important');" +
+        "s.setProperty('object-fit','contain','important');" +
+        "s.setProperty('background','#000','important');" +
+        "s.setProperty('z-index','2147483647','important');" +
+        "try{v.controls=true;}catch(e){}" +
+        "return 'C';}catch(e){return '';}})();"
+
+    /** [CINEMA_FILL] 로 바꾼 영상 스타일을 원래대로 돌려놓습니다 (v2.2.2). */
+    val CINEMA_RESTORE = "(function(){try{var v=window.__jiniCinemaVideo;if(!v)return '';" +
+        "var s=window.__jiniCinemaStyle||'';" +
+        "try{v.setAttribute('style',s);}catch(e){}" +
+        "try{v.controls=(window.__jiniCinemaControls===true);}catch(e){}" +
+        "window.__jiniCinemaVideo=null;window.__jiniCinemaStyle='';" +
+        "return 'R';}catch(e){return '';}})();"
+
     // ------------------------------------------------------------------ v2.0.0
 
     /**

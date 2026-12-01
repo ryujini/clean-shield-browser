@@ -119,6 +119,10 @@ class VideoPlayerDialog(
     private var speedBtn: TextView? = null
     private var playerBox: PlayerBox? = null
 
+    /** v2.2.2 (요구사항 3): 벌리기 시작한 배율과 그 뒤의 누적 배율(작은 떨림을 무시). */
+    private var pinchStartZoom = 1f
+    private var pinchProduct = 1f
+
     /**
      * v2.1.8 (요구사항 5): 상단의 🔴 포커스 녹화 단추를 눌렀을 때.
      * 잘라 낼 영상 네모(화면 좌표)를 넘겨 줍니다. null 이면 화면 전체를 담습니다.
@@ -369,13 +373,17 @@ class VideoPlayerDialog(
             showHud(if (left) "⏪ -10초" else "+10초 ⏩")
         }
         root.onZoom = { factor ->
-            // v2.1.7 (요구사항 5): 벌리는 동안은 손가락을 따라가고, 떼면 알맞은 배율로 맞춥니다.
-            setZoom(PinchZoom.duringPinch(zoom, factor))
+            // v2.2.2 (요구사항 3): 시작 배율 × 누적 배율 — 웹 전체화면과 같은 셈법입니다.
+            // 손가락이 거의 안 움직였을 때 생기는 오차가 쌓여 배율이 튀지 않게 합니다.
+            if (pinchProduct == 1f) pinchStartZoom = zoom
+            if (factor.isFinite() && factor > 0f) pinchProduct *= factor
+            setZoom(PinchZoom.duringPinchFrom(pinchStartZoom, pinchProduct))
         }
         root.onPinchEnd = {
             val target = PinchZoom.snapTarget(zoom, fillScale)
             animateZoomTo(target)
             showHud(zoomLabel(target))
+            pinchProduct = 1f
         }
         root.onPan = { dx, dy -> panBy(dx, dy) }
         root.panAllowed = { zoom > fillScale + 0.05f }
@@ -962,12 +970,7 @@ class VideoPlayerDialog(
     }
 
     /** HUD 에 쓰는 배율 글 ("원본" · "꽉찬화면" · "×2.4"). */
-    private fun zoomLabel(value: Float): String = when {
-        value <= 1.02f -> "원본 크기"
-        value >= 7.9f -> "×8 최대"
-        Math.abs(value - fillScale) < 0.05f -> "꽉찬화면"
-        else -> "×" + String.format(Locale.KOREA, "%.1f", value)
-    }
+    private fun zoomLabel(value: Float): String = PinchZoom.zoomLabel(value, fillScale)
 
     /** 확대한 영상을 한 손가락으로 끌어 옮깁니다. 영상 밖으로 나가지 않게 막습니다. */
     private fun panBy(dx: Float, dy: Float) {

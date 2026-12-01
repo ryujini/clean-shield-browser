@@ -29,6 +29,7 @@ import android.text.TextUtils
 import android.text.InputType
 import android.util.TypedValue
 import android.util.Rational
+import android.view.GestureDetector
 import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
@@ -404,6 +405,12 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
+        // v2.2.2 (요구사항 5): 화면이 내려가면 방향 감지를 꺼 둡니다(배터리).
+        handler.removeCallbacks(rotateEnterFullscreenCheck)
+        try {
+            orientationListener?.disable()
+        } catch (t: Throwable) {
+        }
         // YouTube background play: WebView.onPause() freezes timers and audio. 화면만
         // 내려가도 소리가 이어지도록 WebView 는 계속 활성 상태로 두고, 앱이 얼지 않도록
         // 전경 서비스를 띄웁니다. 취침 타이머가 도는 동안에도 같은 이유로 살려 둡니다.
@@ -434,6 +441,10 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        // v2.2.2 (요구사항 5): 앱이 화면에 있는 동안 방향을 지켜봅니다.
+        // (웹 화면에서 세로 → 가로로 돌리면 재생 중인 영상을 전체화면에 넣습니다)
+        if (fullscreenHolder == null) rotateToFullscreenGuard.start()
+        if (this::topBar.isInitialized) watchOrientation()
         for (tab in tabs) {
             try {
                 tab.onResume()
@@ -447,6 +458,14 @@ class MainActivity : Activity() {
         handler.removeCallbacks(sleepTicker)
         handler.removeCallbacks(fullscreenWatch)
         handler.removeCallbacks(fullscreenSkipHide)
+        // v2.2.2: 방향 감지와 돌려서 전체화면 예약도 함께 정리합니다.
+        try {
+            orientationListener?.disable()
+        } catch (t: Throwable) {
+        }
+        orientationListener = null
+        handler.removeCallbacks(rotateEnterFullscreenCheck)
+        handler.removeCallbacks(rotationExitCheck)
         // v2.1.3: 앱을 닫으면 떠 있던 재생 창도 재생을 멈추고 걷어 냅니다.
         try {
             VideoPlayerDialog.active?.close()
@@ -2006,6 +2025,8 @@ class MainActivity : Activity() {
             }
             // 배경 탭은 화면(주소창·번역 단추·보안 표시)을 건드리지 않습니다 (v1.8.0).
             if (!isActiveView(view)) return
+            // v2.2.2 (요구사항 5): 영상만 크게 보던 중 다른 페이지로 가면 그 화면을 걷어냅니다.
+            if (cinemaMode) exitCinemaMode()
             pageUrl = url ?: ""
             updateSecurityIcon(pageUrl)
             // 광고 문(gate) 스크립트보다 먼저 "광고 봤음" 표시를 심어 둡니다.
@@ -2231,15 +2252,22 @@ class MainActivity : Activity() {
     private var savedStatusBarColor = 0
     private var savedCutoutMode = 0
 
-    // ---------------------------------------------------------------- 방향 감지 (v2.1.8, 요구사항 4)
+    // ---------------------------------------------------------------- 방향 감지 (v2.1.8 → v2.2.2)
 
-    /** 가로 → 세로 전환에서만 전체화면을 빠졌나오는 규칙. */
+    /** 가로 → 세로 전환에서만 전체화면을 빠져나오는 규칙. */
     private val rotationGuard = FullscreenRotationGuard()
+
+    /** v2.2.2 (요구사항 5): 세로 → 가로 전환에서 재생 중인 영상을 전체화면에 넣는 규칙. */
+    private val rotateToFullscreenGuard = RotateToFullscreenGuard()
 
     private var orientationListener: OrientationEventListener? = null
     private var lastOrientationDegrees = 0
 
-    /** 세로가 된 뒤 0.5초가 지나도 그대로인지 마지막으로 확인하는 일. */
+    /** v2.2.2 (요구사항 5): 페이지가 전체화면을 거절했을 때 영상만 크게 보는 중인지. */
+    private var cinemaMode = false
+    private var cinemaExitButton: TextView? = null
+
+    /** 세로가 된 뒤 1.0초가 지나도 그대로인지 마지막으로 확인하는 일. */
     private val rotationExitCheck = Runnable {
         if (fullscreenHolder == null) return@Runnable
         if (rotationGuard.confirm(lastOrientationDegrees)) {
@@ -2248,23 +2276,57 @@ class MainActivity : Activity() {
         }
     }
 
+    /** v2.2.2 (요구사항 5): 가로가 된 뒤 1.0초가 지나도 가로면 영상을 전체화면에 넣습니다. */
+    private val rotateEnterFullscreenCheck = Runnable {
+        if (fullscreenHolder != null || customView != null || cinemaMode) return@Runnable
+        if (!rotateToFullscreenGuard.confirm(lastOrientationDegrees)) return@Runnable
+        enterFullscreenForRotatedVideo()
+    }
+
     /**
-     * 전체화면 동안 화면 방향을 지켜봅니다 (v2.1.8, 요구사항 4).
-     * 처음부터 세로로 켠 영상은 그대로 두고, **가로를 본 뒤 세로로 돌릴 때만** 빠져나옵니다.
+     * 화면 방향을 지켜보는 리스너 하나를 만들어(없으면) 켭니다 (v2.1.8 → v2.2.2).
+     *
+     * 전체화면일 때는 "가로 → 세로"로 빠져나오기, 아닐 때는 "세로 → 가로"로 재생 중인 영상을
+     * 전체화면에 넣기를 맡습니다. 두 규칙 모두 데드존을 무시하고 1.0초 안정화를 거칩니다.
      */
-    private fun startRotationWatch() {
-        rotationGuard.start()
+    private fun watchOrientation() {
         val listener = orientationListener ?: object : OrientationEventListener(this) {
             override fun onOrientationChanged(orientation: Int) {
                 if (orientation == ORIENTATION_UNKNOWN) return
                 lastOrientationDegrees = orientation
-                when (rotationGuard.onOrientation(orientation)) {
-                    FullscreenRotationGuard.Action.SCHEDULE_EXIT -> {
-                        handler.removeCallbacks(rotationExitCheck)
-                        handler.postDelayed(rotationExitCheck, 500)
+                if (fullscreenHolder != null) {
+                    when (rotationGuard.onOrientation(orientation)) {
+                        FullscreenRotationGuard.Action.SCHEDULE_EXIT -> {
+                            handler.removeCallbacks(rotationExitCheck)
+                            handler.postDelayed(
+                                rotationExitCheck,
+                                FullscreenRotationGuard.CONFIRM_DELAY_MS
+                            )
+                        }
+                        FullscreenRotationGuard.Action.CANCEL_EXIT ->
+                            handler.removeCallbacks(rotationExitCheck)
+                        else -> {
+                        }
                     }
-                    FullscreenRotationGuard.Action.CANCEL_EXIT ->
-                        handler.removeCallbacks(rotationExitCheck)
+                    return
+                }
+                // 영상만 크게 보던 중 세로로 돌리면 원래 화면으로 돌아옵니다.
+                if (cinemaMode) {
+                    if (FullscreenRotationGuard.isPortrait(orientation)) {
+                        handler.postDelayed({ exitCinemaMode() }, 120L)
+                    }
+                    return
+                }
+                when (rotateToFullscreenGuard.onOrientation(orientation)) {
+                    RotateToFullscreenGuard.Action.SCHEDULE_ENTER -> {
+                        handler.removeCallbacks(rotateEnterFullscreenCheck)
+                        handler.postDelayed(
+                            rotateEnterFullscreenCheck,
+                            FullscreenRotationGuard.CONFIRM_DELAY_MS
+                        )
+                    }
+                    RotateToFullscreenGuard.Action.CANCEL_ENTER ->
+                        handler.removeCallbacks(rotateEnterFullscreenCheck)
                     else -> {
                     }
                 }
@@ -2276,14 +2338,141 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 전체화면을 나가면 방향 감지를 멈춥니다. */
+    /**
+     * 전체화면 동안 화면 방향을 지켜봅니다 (v2.1.8, 요구사항 4).
+     * 처음부터 세로로 켠 영상은 그대로 두고, **가로를 본 뒤 세로로 돌릴 때만** 빠져나옵니다.
+     */
+    private fun startRotationWatch() {
+        rotationGuard.start()
+        // 전체화면 동안에는 세로 → 가로 자동 전체화면을 청하지 않습니다.
+        rotateToFullscreenGuard.stop()
+        handler.removeCallbacks(rotateEnterFullscreenCheck)
+        watchOrientation()
+    }
+
+    /** 전체화면을 나가면 방향 감지를 멈춥니다(웹 화면에서는 세로 → 가로만 지켜봅니다). */
     private fun stopRotationWatch() {
         rotationGuard.stop()
+        rotateToFullscreenGuard.start()
         handler.removeCallbacks(rotationExitCheck)
+        // 리스너는 웹 화면에서도 세로 → 가로를 지켜봐야 하므로 그대로 둡니다
+        // (앱이 뒤로 가면 onPause 에서 끕니다).
+        watchOrientation()
+    }
+
+    // ---------------------------------------------------------------- 돌려서 전체화면 (v2.2.2)
+
+    /**
+     * v2.2.2 (요구사항 5): 세로로 보다가 가로로 돌렸을 때 재생 중인 영상을 전체화면에 넣습니다.
+     *
+     * 페이지에 전체화면을 청하고(`<video>.requestFullscreen`), 사이트가 받아 주면
+     * [onShowCustomView] 로 들어와 지금까지의 전체화면 기능(두 번 톡 ±10초·핀치·회전 복귀)을
+     * 그대로 씁니다. 0.8초가 지나도 열리지 않으면(손짓 없는 요청을 브라우저가 거절하는 경우)
+     * [enterCinemaMode] 로 내려가 영상만 화면에 꽉 차게 보여 줍니다.
+     */
+    private fun enterFullscreenForRotatedVideo() {
+        if (fullscreenHolder != null || customView != null || cinemaMode) return
+        if (isHomePage()) return
+        val tab = activeTabOrNull() ?: return
         try {
-            orientationListener?.disable()
+            tab.evaluateJavascript(Scripts.AUTO_FULLSCREEN) { raw ->
+                if (decodeJsString(raw) != "F") return@evaluateJavascript
+                handler.postDelayed({
+                    if (fullscreenHolder == null && customView == null) enterCinemaMode()
+                }, 800L)
+            }
         } catch (t: Throwable) {
         }
+    }
+
+    /**
+     * 사이트가 전체화면을 거절했을 때의 대신 방법 (v2.2.2, 요구사항 5).
+     * 재생 중인 영상만 화면에 고정해 꽉 차게 보여 주고, 오른쪽 위 ✕ 나 세로로 돌리기로
+     * 원래 화면으로 돌아옵니다.
+     */
+    private fun enterCinemaMode() {
+        if (cinemaMode) return
+        val tab = activeTabOrNull() ?: return
+        cinemaMode = true
+        try {
+            tab.evaluateJavascript(Scripts.CINEMA_FILL) { raw ->
+                if (decodeJsString(raw) != "C") {
+                    // 페이지에서 영상을 잡지 못했으면 화면은 그대로 둡니다.
+                    exitCinemaMode()
+                    return@evaluateJavascript
+                }
+                showCinemaChrome()
+            }
+        } catch (t: Throwable) {
+            exitCinemaMode()
+        }
+    }
+
+    /** 영상만 보는 동안 앱의 위·아래 바를 숨기고, 빠져나올 ✕ 단추를 둡니다 (v2.2.2). */
+    private fun showCinemaChrome() {
+        try {
+            topBar.visibility = View.GONE
+            bottomBar.visibility = View.GONE
+            progressBar.visibility = View.GONE
+            enterImmersive()
+        } catch (t: Throwable) {
+        }
+        if (cinemaExitButton != null || !this::contentHolder.isInitialized) return
+        val button = TextView(this).apply {
+            text = "✕"
+            textSize = 16f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            background = Skin.rounded(0x881B1B1B.toInt(), 20, this@MainActivity)
+            setPadding(dp(10), dp(5), dp(10), dp(5))
+            isClickable = true
+            setOnClickListener { exitCinemaMode() }
+        }
+        try {
+            contentHolder.addView(
+                button,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.TOP or Gravity.END
+                ).apply {
+                    rightMargin = dp(12)
+                    topMargin = dp(28)
+                }
+            )
+            cinemaExitButton = button
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** v2.2.2 (요구사항 5): 영상만 크게 보던 화면을 원래대로 돌립니다. */
+    private fun exitCinemaMode() {
+        if (!cinemaMode) return
+        cinemaMode = false
+        handler.removeCallbacks(rotateEnterFullscreenCheck)
+        try {
+            activeTabOrNull()?.evaluateJavascript(Scripts.CINEMA_RESTORE) { }
+        } catch (t: Throwable) {
+        }
+        try {
+            cinemaExitButton?.let { contentHolder.removeView(it) }
+        } catch (t: Throwable) {
+        }
+        cinemaExitButton = null
+        try {
+            exitImmersive()
+        } catch (t: Throwable) {
+        }
+        if (this@MainActivity::topBar.isInitialized) {
+            try {
+                Pop.fadeIn(topBar, 200L)
+                Pop.fadeIn(bottomBar, 200L)
+            } catch (t: Throwable) {
+            }
+        }
+        resetBars()
+        rotateToFullscreenGuard.start()
     }
 
     /** 전체 화면에 들어가기 전 창 밝기. 나올 때 되돌립니다 (v1.8.0). */
@@ -2673,6 +2862,59 @@ class MainActivity : Activity() {
         toast("영상을 찾지 못해 플레이어에 빨리감기를 보냈어요")
     }
 
+    // ---------------------------------------------------------------- 두 번 톡 ±10초 (v2.2.2)
+
+    /**
+     * v2.2.2 (요구사항 2): 웹 전체화면에서 왼쪽/오른쪽을 두 번 톡 하면 지금 영상을
+     * 10초 뒤로(-10)/앞으로(+10) 옮깁니다. 재생 창([VideoPlayerDialog])과 같은 손짓입니다.
+     *
+     * 페이지에서 `<video>` 를 찾아 `currentTime` 을 옮기고, cross-origin iframe 처럼 손댈 수 없으면
+     * `오프닝 건너뛰기` 와 같은 방식으로 방향키를 보냅니다(최선의 시도).
+     */
+    private fun seekWebVideo(seconds: Int) {
+        val done = java.util.concurrent.atomic.AtomicBoolean(false)
+        val fallback = Runnable {
+            if (done.compareAndSet(false, true)) seekWebVideoByKeys(seconds)
+        }
+        // 페이지가 응답하지 않아도 0.5초 뒤에는 키 폴백을 보냅니다.
+        handler.postDelayed(fallback, 500L)
+        try {
+            webView.evaluateJavascript(Scripts.seekBySeconds(seconds)) { raw ->
+                val moved = decodeJsString(raw).toIntOrNull() != null
+                if (done.compareAndSet(false, true)) {
+                    handler.removeCallbacks(fallback)
+                    if (!moved) seekWebVideoByKeys(seconds)
+                }
+            }
+        } catch (t: Throwable) {
+            if (done.compareAndSet(false, true)) {
+                handler.removeCallbacks(fallback)
+                seekWebVideoByKeys(seconds)
+            }
+        }
+    }
+
+    /** `<video>` 를 손댈 수 없을 때: 전체화면 뷰·페이지에 방향키를 한 번 보내 봅니다 (v2.2.2). */
+    private fun seekWebVideoByKeys(seconds: Int) {
+        val code = if (seconds < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+        val targets = ArrayList<View>(3)
+        customView?.let { targets.add(it) }
+        fullscreenHolder?.let { targets.add(it) }
+        targets.add(webView)
+        try {
+            webView.requestFocus()
+        } catch (t: Throwable) {
+        }
+        for (target in targets) {
+            try {
+                val now = android.os.SystemClock.uptimeMillis()
+                target.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_DOWN, code, 0))
+                target.dispatchKeyEvent(KeyEvent(now, now, KeyEvent.ACTION_UP, code, 0))
+            } catch (t: Throwable) {
+            }
+        }
+    }
+
     // ---------------------------------------------------------------- 작은 창(PiP)
 
     /**
@@ -2845,6 +3087,29 @@ class MainActivity : Activity() {
         private var pinchX = 0f
         private var pinchY = 0f
 
+        /** v2.2.2 (요구사항 3): 벌리기 시작한 배율과 그 뒤의 누적 배율(작은 떨림을 무시). */
+        private var pinchStartZoom = 1f
+        private var pinchProduct = 1f
+
+        /** v2.2.2 (요구사항 3): 핀치가 시작될 때 자식(페이지)이 잡고 있던 터치를 한 번 끊었는지. */
+        private var childTouchesCancelled = false
+
+        /**
+         * v2.2.2 (요구사항 2): 재생 창([PlayerBox])과 같은 좌우 두 번 톡 ±10초.
+         * 한 번 톡은 예전처럼 사이트 플레이어(재생/멈춤)에 그대로 넘깁니다.
+         */
+        private val tapDetector = GestureDetector(context, object : GestureDetector.SimpleOnGestureListener() {
+            override fun onDown(e: MotionEvent): Boolean = true
+
+            override fun onDoubleTap(e: MotionEvent): Boolean {
+                if (pinched) return false
+                val left = e.x < width / 2f
+                seekWebVideo(if (left) -10 else 10)
+                showHud(if (left) "⏪ -10초" else "+10초 ⏩")
+                return true
+            }
+        }).apply { setIsLongpressEnabled(false) }
+
         // v1.8.0: 밝기(화면 왼쪽) · 소리(오른쪽) 상하 제스처.
         /** 0 = 없음, 1 = 왼쪽 밝기, 2 = 오른쪽 소리. */
         private var gestureMode = 0
@@ -2938,12 +3203,18 @@ class MainActivity : Activity() {
                 pinchX = detector.focusX
                 pinchY = detector.focusY
                 pinched = true
+                // v2.2.2 (요구사항 3): 이번 벌리기의 시작 배율을 기억합니다.
+                pinchStartZoom = zoom
+                pinchProduct = 1f
                 return true
             }
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
-                // v2.1.7 (요구사항 5): 벌리는 동안은 손가락을 그대로 따라갑니다(최대 8배).
-                setZoom(PinchZoom.duringPinch(zoom, detector.scaleFactor))
+                // v2.2.2 (요구사항 3): 시작 배율 × 누적 배율로 셈해, 손가락이 거의 안 움직였을 때
+                // 생기는 오차가 쌓이지 않게 합니다(작은 떨림은 무시, 최대 8배).
+                val factor = detector.scaleFactor
+                if (factor.isFinite() && factor > 0f) pinchProduct *= factor
+                setZoom(PinchZoom.duringPinchFrom(pinchStartZoom, pinchProduct))
                 // v1.7.0 (요청 11): 두 손가락을 함께 옴기면 그 움직임만큼 영상을 끌어 옮깁니다.
                 // (손가락 두 개로 확대하면서 동시에 이동하는, 사진 앱과 같은 방식)
                 if (zoom > 1f) {
@@ -2962,7 +3233,10 @@ class MainActivity : Activity() {
 
             override fun onScaleEnd(detector: ScaleGestureDetector) {
                 // 손을 떼면 원본 ↔ 꽉찬화면 ↔ 확대 중 알맞은 배율로 부드럽게 맞춥니다.
-                animateZoomTo(PinchZoom.snapTarget(zoom, fillScale))
+                val target = PinchZoom.snapTarget(zoom, fillScale)
+                animateZoomTo(target)
+                // v2.2.2 (요구사항 3): `꽉찬화면`·`×8 최대` 를 재생 창과 같은 문구로 알려 줍니다.
+                showHud(PinchZoom.zoomLabel(target, fillScale))
             }
         })
 
@@ -3089,6 +3363,23 @@ class MainActivity : Activity() {
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
             scaleDetector.onTouchEvent(ev)
+            // v2.2.2 (요구사항 2): 두 번 톡(왼쪽 -10초 / 오른쪽 +10초)을 알아챕니다.
+            tapDetector.onTouchEvent(ev)
+            if (ev.actionMasked == MotionEvent.ACTION_DOWN) childTouchesCancelled = false
+            // v2.2.2 (요구사항 3): 두 손가락 손짓(핀치)은 아래 페이지·영상 뷰로 흘리지 않습니다.
+            // (페이지가 같이 확대되거나 스크롤되면 핀치 배율이 두 번 먹습니다.)
+            val blockChild = ev.pointerCount > 1 || scaleDetector.isInProgress || pinched
+            if (blockChild) {
+                if (!childTouchesCancelled) {
+                    childTouchesCancelled = true
+                    cancelChildTouches(ev)
+                }
+            } else {
+                try {
+                    super.dispatchTouchEvent(ev)
+                } catch (t: Throwable) {
+                }
+            }
             when (ev.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     lastX = ev.x
@@ -3182,10 +3473,20 @@ class MainActivity : Activity() {
                     pinchY = ev.y
                 }
             }
-            return try {
-                super.dispatchTouchEvent(ev)
+            return true
+        }
+
+        /**
+         * v2.2.2 (요구사항 3): 핀치가 시작되면 자식(영상 뷰·단추)이 잡고 있던 터치를 정리합니다.
+         * 정리하지 않으면 자식이 눌린 채로 남아 있다가 손을 뗄 때 엉뚱한 단추가 눌립니다.
+         */
+        private fun cancelChildTouches(ev: MotionEvent) {
+            try {
+                val cancel = MotionEvent.obtain(ev)
+                cancel.action = MotionEvent.ACTION_CANCEL
+                super.dispatchTouchEvent(cancel)
+                cancel.recycle()
             } catch (t: Throwable) {
-                false
             }
         }
     }
