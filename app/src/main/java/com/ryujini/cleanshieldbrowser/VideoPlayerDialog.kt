@@ -389,9 +389,12 @@ class VideoPlayerDialog(
         root.panAllowed = { zoom > fillScale + 0.05f }
         root.adjustAllowed = { zoom <= fillScale + 0.05f }
         root.onOverlay = { x, y -> onOverlay(x, y) }
+        // v2.2.3 (요구사항 1): 밝기·볼륨은 양쪽 30% 가장자리에서만 바뀝니다. 어느 쪽인지는
+        // [PlayerBox] 가 [GestureZones] 로 정해 side(1=밝기, 2=볼륨)로 넘겨 줍니다. 가운데 40%
+        // 에서는 side 가 오지 않아 값이 바뀌지 않습니다.
         root.onAdjust = { side, ratioFromStart ->
-            val value = (if (side == 1) startBrightness else startVolume) + ratioFromStart
-            if (side == 1) {
+            val value = (if (side == GestureZones.BRIGHTNESS) startBrightness else startVolume) + ratioFromStart
+            if (side == GestureZones.BRIGHTNESS) {
                 setBrightness(value)
                 showHud("☀️ 밝기 " + Math.round(value.coerceIn(0.05f, 1f) * 100) + "%")
             } else {
@@ -402,7 +405,7 @@ class VideoPlayerDialog(
         root.onAdjustStart = { side ->
             startBrightness = currentBrightness()
             startVolume = currentVolume()
-            if (side == 1) hideControlsBriefly() else hideControlsBriefly()
+            if (side == GestureZones.BRIGHTNESS) hideControlsBriefly() else hideControlsBriefly()
         }
 
         Skin.skin(root)

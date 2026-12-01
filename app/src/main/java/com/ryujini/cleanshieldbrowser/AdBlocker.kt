@@ -325,6 +325,23 @@ object AdBlocker {
     }
 
     /**
+     * 유튜브 재생 정보 응답(`/youtubei/v1/player`) 인지 (v2.2.3, 요구사항 2).
+     *
+     * 이 응답은 막지 않습니다. 대신 본문에서 광고 자리만 지워([YouTubeAdJson]) 광고가 붙지
+     * 않게 합니다. 요청 자체를 막으면 영상 정보도 함께 사라져 재생이 안 됩니다.
+     */
+    fun isYouTubePlayerApi(rawUrl: String): Boolean {
+        if (rawUrl.isEmpty()) return false
+        val lower = rawUrl.lowercase()
+        if (!lower.startsWith("http")) return false
+        if (!isYouTubeHost(hostOf(lower))) return false
+        return pathOf(lower).contains("/youtubei/v1/player")
+    }
+
+    /** 광고를 지워도 되는 "재생 정보" 응답인지 — 유튜브 재생 API 이면서 영상 바이트가 아닌 것. */
+    fun canStripYouTubeAds(rawUrl: String): Boolean = isYouTubePlayerApi(rawUrl)
+
+    /**
      * yadongkorea21.com 계열 사이트의 자체 광고 (v1.5.0).
      *
      * 이 사이트는 같은 출처의 /live/ads.json 을 받아 배너·팝업을 그리고, 배너 그림은

@@ -95,15 +95,13 @@ class ModelShareProvider : ContentProvider() {
 
         /**
          * 다른 지니 앱에게 물어볼 때 쓰는 목록 (이 앱의 통로도 같은 규칙입니다).
-         * 지금은 이 앱이 모델을 쓰지 않으므로 부르는 곳은 없지만, 다음 판에서 모델을 쓰는
-         * 기능이 붙을 때 그대로 쓰라고 남겨 둡니다.
+         *
+         * v2.2.3 (요구사항 3): 지니메모(`com.jinisoft.jinimemo.modelshare` 와 옛 주소
+         * `com.ryujini.jinimemo.modelshare`)를 더했습니다. 모델 탐색 목록은 이제
+         * [ModelShare.SHARE_APPS] 한 곳에 있고, 이 함수는 그 목록을 그대로 돌려준다. (목록이 두
+         * 곳에 있으면 한쪽만 고쳐져서 지니메모 모델을 못 찾는 일이 생깁니다.)
          */
-        fun peerAuthorities(): List<String> = listOf(
-            "com.ryujini.cleanshieldbrowser.modelshare",
-            "com.ryujini.jinijanggi.modelshare",
-            "com.ryujini.jakolivesubtitle.modelshare",
-            "com.ryujini.jiniphoto.modelshare"
-        )
+        fun peerAuthorities(): List<String> = ModelShare.AUTHORITIES
     }
 
     override fun onCreate(): Boolean = true

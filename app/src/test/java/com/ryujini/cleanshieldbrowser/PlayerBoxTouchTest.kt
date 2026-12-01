@@ -188,6 +188,27 @@ class PlayerBoxTouchTest {
         assertEquals("밝기·소리 조절 중에는 뒤쪽 단추가 눌리면 안 됩니다", 0, behindClicks)
     }
 
+    // ------------------------------------------------------------ 4-2. 가운데 40% (v2.2.3)
+
+    /**
+     * 가운데 40%(여기서는 540px)를 위아래로 끌어도 밝기·볼륨이 바뀌지 않아야 합니다 (v2.2.3).
+     * v2.2.2 까지는 정확히 반으로 갈라, 가운데를 스크롤해도 값이 바뀌었습니다.
+     */
+    @Test
+    fun verticalDragInTheMiddleChangesNothing() {
+        var adjustStarts = 0
+        var adjustCalls = 0
+        box.adjustAllowed = { true }
+        box.onAdjustStart = { adjustStarts++ }
+        box.onAdjust = { _, _ -> adjustCalls++ }
+
+        dragVertically(540f, 1200f, 600f)
+
+        assertEquals("가운데에서 밝기·볼륨 손짓이 시작되면 안 됩니다", 0, adjustStarts)
+        assertEquals("가운데에서는 값이 바뀌면 안 됩니다", 0, adjustCalls)
+        assertEquals(0, behindClicks)
+    }
+
     // ------------------------------------------------------------ 5. 한 번 탭
 
     @Test

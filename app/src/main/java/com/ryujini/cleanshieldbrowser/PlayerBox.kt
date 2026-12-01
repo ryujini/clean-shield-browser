@@ -27,7 +27,8 @@ import kotlin.math.hypot
  *  - 한 번 톡: [onSingleTap]  (재생/멈춤 + HUD)
  *  - 두 번 톡: [onDoubleTap]  (왼쪽 절반 -10초 / 오른쪽 절반 +10초)
  *  - 두 손가락 벌리기·오므리기: [onZoom] (1배~8배는 재생 창이 맞춥니다), 확대 중 끌기: [onPan]
- *  - 왼쪽 위아래 끌기: 밝기, 오른쪽 위아래 끌기: 소리 ([onAdjustStart] · [onAdjust])
+ *  - 왼쪽 30% 위아래 끌기: 밝기, 오른쪽 30% 위아래 끌기: 소리 ([onAdjustStart] · [onAdjust]).
+ *    v2.2.3 부터는 가운데 40% 에서 손짓을 잡지 않습니다([GestureZones]).
  *
  * 재생 창([VideoPlayerDialog])과 테스트([com.ryujini.cleanshieldbrowser.PlayerBoxTouchTest])가
  * 같은 이 상자를 씁니다. 이 파일은 그래서 MediaPlayer·Activity 와 상관없이 홀로 동작합니다.
@@ -229,8 +230,13 @@ class PlayerBox(context: Context) : FrameLayout(context) {
                     val dx = ev.x - startX
                     val dy = ev.y - startY
                     if (side == 0 && abs(dy) > adjustSlop && abs(dy) > abs(dx)) {
-                        side = if (startX < width / 2f) 1 else 2
-                        onAdjustStart?.invoke(side)
+                        // v2.2.3 (요구사항 1): 양쪽 30% 만 밝기·소리입니다. 가운데 40% 에서는
+                        // 손짓을 잡지 않아, 재생 창 가운데를 위아래로 끌어도 아무 값도 바뀌지 않습니다.
+                        val zone = GestureZones.zoneFor(startX, width)
+                        if (GestureZones.isAdjust(zone)) {
+                            side = zone
+                            onAdjustStart?.invoke(side)
+                        }
                     }
                 }
                 if (side != 0) {

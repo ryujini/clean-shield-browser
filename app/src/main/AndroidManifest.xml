@@ -58,6 +58,11 @@
         <provider android:authorities="com.ryujini.jinijanggi.modelshare" />
         <provider android:authorities="com.ryujini.jakolivesubtitle.modelshare" />
         <provider android:authorities="com.ryujini.jiniphoto.modelshare" />
+        <!-- v2.2.3 (요구사항 3): 지니메모는 앱 id 가 `com.jinisoft.jinimemo` 라 공유 주소가 다르고,
+             예전 규칙(`com.ryujini.*`)으로도 함께 열어 둡니다. 두 주소를 모두 찾아볼 수 있어야
+             지니메모에서 받은 Qwen2.5 모델을 그대로 가져올 수 있습니다. -->
+        <provider android:authorities="com.jinisoft.jinimemo.modelshare" />
+        <provider android:authorities="com.ryujini.jinimemo.modelshare" />
     </queries>
 
     <application
@@ -96,6 +101,13 @@
             android:name=".MediaPlayService"
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
+
+        <!-- v2.2.3 (요구사항 3): 온디바이스 모델(Qwen2.5-1.5B, 약 1.6GB) 내려받기.
+             화면이 꺼지거나 다른 앱으로 넘어가도 멈추지 않도록 dataSync 전경 서비스로 돌립니다. -->
+        <service
+            android:name=".ModelDownloadService"
+            android:exported="false"
+            android:foregroundServiceType="dataSync" />
 
         <!-- v2.1.7 (요구사항 2): 화면 녹화. MediaProjection 은 전경 서비스에서만 캡처할 수 있습니다. -->
         <service

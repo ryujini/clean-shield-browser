@@ -311,12 +311,201 @@ object Scripts {
 """.trimIndent()
 
     /**
+     * 유튜브 광고 0초 (v2.2.3, 요구사항 2).
+     *
+     * 페이지가 시작되는 순간(`onPageStarted`)에 넣어, 유튜브 스크립트가 재생 정보를 받아
+     * 쓰기 **전에** 문을 잡습니다.
+     *  1. `window.fetch` — `/youtubei/v1/player` 응답 본문에서 광고 자리를 지웁니다.
+     *  2. `XMLHttpRequest` — 같은 응답을 옛 방식으로 받아 가는 경우도 똑같이 지웁니다.
+     *  3. `ytInitialPlayerResponse` — 페이지가 직접 넣는 재생 정보에서도 지웁니다.
+     * 지우는 필드는 [YouTubeAdJson.AD_FIELDS] 와 같습니다(adPlacements · playerAds · adSlots ·
+     * adBreakHeartbeatParams). 광고가 붙지 않으면 건널 것도 없어 0초에 바로 영상이 시작됩니다.
+     *
+     * 영상 주소(`streamingData`)와 재생 가능 여부(`playabilityStatus`)는 건드리지 않습니다.
+     * 응답 모양이 다르면 원문을 그대로 넘겨 재생을 막지 않고, 그래도 광고가 뜨는 경우를 위해
+     * [YOUTUBE] 의 건너뛰기(ad-showing · .ytp-ad-skip-button)가 그대로 이중으로 남아 있습니다.
+     */
+    val YOUTUBE_AD_HOOK = """
+(function(){
+  try{
+    if(window.__csYtAd0) return;
+    window.__csYtAd0 = true;
+
+    var FIELDS = ['adPlacements', 'playerAds', 'adSlots', 'adBreakHeartbeatParams'];
+    var MAX_DEPTH = 4;
+
+    function isPlayerUrl(u){
+      try{
+        if(typeof u !== 'string') return false;
+        return u.indexOf('/youtubei/v1/player') >= 0;
+      }catch(e){ return false; }
+    }
+
+    function hasAds(text){
+      try{
+        for(var i = 0; i < FIELDS.length; i++){
+          if(text.indexOf('"' + FIELDS[i] + '"') >= 0) return true;
+        }
+      }catch(e){}
+      return false;
+    }
+
+    function isArray(v){
+      return Object.prototype.toString.call(v) === '[object Array]';
+    }
+
+    function dropOwn(obj){
+      var changed = false;
+      for(var i = 0; i < FIELDS.length; i++){
+        try{
+          if(Object.prototype.hasOwnProperty.call(obj, FIELDS[i])){
+            try{ delete obj[FIELDS[i]]; }catch(e){ obj[FIELDS[i]] = undefined; }
+            changed = true;
+          }
+        }catch(e){}
+      }
+      return changed;
+    }
+
+    function strip(obj, depth){
+      try{
+        if(!obj || typeof obj !== 'object') return false;
+        if(depth > MAX_DEPTH) return false;
+        var changed = dropOwn(obj);
+        if(isArray(obj)){
+          for(var a = 0; a < obj.length; a++){
+            if(strip(obj[a], depth + 1)) changed = true;
+          }
+          return changed;
+        }
+        for(var k in obj){
+          try{
+            if(!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+            var v = obj[k];
+            if(v && typeof v === 'object'){
+              if(strip(v, depth + 1)) changed = true;
+            }
+          }catch(e){}
+        }
+        return changed;
+      }catch(e){ return false; }
+    }
+
+    function stripText(text){
+      try{
+        if(!text || !hasAds(text)) return text;
+        var start = text.indexOf('{');
+        if(start < 0) return text;
+        var prefix = text.substring(0, start);
+        var root = JSON.parse(text.substring(start));
+        if(!strip(root, 0)) return text;
+        return prefix + JSON.stringify(root);
+      }catch(e){ return text; }
+    }
+
+    // 1) fetch
+    try{
+      var realFetch = window.fetch;
+      if(realFetch){
+        window.fetch = function(input, init){
+          var url = '';
+          try{ url = (typeof input === 'string') ? input : ((input && input.url) || ''); }catch(e){}
+          var promise = realFetch.apply(this, arguments);
+          if(!isPlayerUrl(url) || !promise || !promise.then) return promise;
+          return promise.then(function(response){
+            try{
+              if(!response || typeof response.clone !== 'function') return response;
+              return response.clone().text().then(function(text){
+                var fixed = stripText(text);
+                if(fixed === text) return response;
+                return new Response(fixed, {
+                  status: response.status,
+                  statusText: response.statusText,
+                  headers: response.headers
+                });
+              }).catch(function(){ return response; });
+            }catch(e){ return response; }
+          });
+        };
+      }
+    }catch(e){}
+
+    // 2) XMLHttpRequest
+    try{
+      var XP = XMLHttpRequest.prototype;
+      var realOpen = XP.open;
+      var realSend = XP.send;
+      XP.open = function(method, url){
+        try{ this.__csUrl = url; }catch(e){}
+        return realOpen.apply(this, arguments);
+      };
+      XP.send = function(){
+        try{
+          var xhr = this;
+          if(isPlayerUrl(xhr.__csUrl)){
+            xhr.addEventListener('readystatechange', function(){
+              try{
+                if(xhr.readyState !== 4 || xhr.__csFixed) return;
+                var text = xhr.responseText;
+                var fixed = stripText(text);
+                if(fixed === text) return;
+                xhr.__csFixed = true;
+                try{
+                  Object.defineProperty(xhr, 'responseText', { configurable: true, get: function(){ return fixed; } });
+                }catch(e){}
+                try{
+                  Object.defineProperty(xhr, 'response', { configurable: true, get: function(){ return fixed; } });
+                }catch(e){}
+              }catch(e){}
+            }, true);
+          }
+        }catch(e){}
+        return realSend.apply(this, arguments);
+      };
+    }catch(e){}
+
+    // 3) ytInitialPlayerResponse (페이지가 직접 넣는 재생 정보)
+    var initial = null;
+    try{ initial = window.ytInitialPlayerResponse || null; }catch(e){}
+    try{
+      Object.defineProperty(window, 'ytInitialPlayerResponse', {
+        configurable: true,
+        get: function(){ return initial; },
+        set: function(value){
+          try{ strip(value, 0); }catch(e){}
+          initial = value;
+        }
+      });
+    }catch(e){}
+    try{ if(initial) strip(initial, 0); }catch(e){}
+
+    // 4) 플레이어가 나중에 다시 채우는 경우를 몇 초 더 지켜봅니다(맨 위 필드만 싸게 확인).
+    var ticks = 0;
+    var timer = setInterval(function(){
+      ticks++;
+      try{ if(initial) dropOwn(initial); }catch(e){}
+      try{
+        var player = window.ytplayer;
+        if(player && player.args && player.args.player_response){
+          dropOwn(player.args.player_response);
+        }
+      }catch(e){}
+      if(ticks >= 30){ clearInterval(timer); }
+    }, 1000);
+  }catch(e){}
+})();
+""".trimIndent()
+
+    /**
      * YouTube (v1.3.0 → v1.4.0): hide the ad slots, skip video ads automatically, and keep the
      * player running when the screen goes away.
      *
      * The request side lives in [AdBlocker.isYouTubeAd]; this script only handles what the
      * player draws and does on the page. Neither touches /youtubei/v1/player or
      * googlevideo.com, so the video itself still loads and plays.
+     *
+     * v2.2.3 (요구사항 2): 광고를 미리 지우는 [YOUTUBE_AD_HOOK] 이 먼저 문을 잠급니다. 이 스크립트의
+     * ad-showing · `.ytp-ad-skip-button` 건너뛰기는 **이중 방어(폴백)** 로 그대로 남깁니다.
      *
      * 배경 재생은 두 겹으로 지킵니다. (1) 유튜브에 페이지가 "보이는 중"이라고 알려 주는
      * 속성(hidden/visibilityState)과, 그것을 바꾸는 이벤트(visibilitychange/blur/pagehide)를

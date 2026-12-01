@@ -2019,6 +2019,18 @@ class MainActivity : Activity() {
                 // v2.1.6: 로딩이 끝나기 전에도 탭 주소를 기억해 둡니다(탭 복원용).
                 if (!url.isNullOrBlank()) tabUrls[it] = url
             }
+            // v2.2.3 (요구사항 2): 유튜브 광고 0초. 유튜브 스크립트가 재생 정보를 받아 가기
+            // 전에 fetch·XMLHttpRequest·ytInitialPlayerResponse 문을 잠급니다. 배경 탭에도
+            // 넣어야 탭을 바꿔 바로 재생할 때도 광고가 붙지 않으므로 아래 isActiveView 검사보다
+            // 앞에 둡니다.
+            if (ytAdBlockOn && view != null && url != null &&
+                AdBlocker.isYouTubeHost(AdBlocker.hostOfUrl(url))
+            ) {
+                try {
+                    view.evaluateJavascript(Scripts.YOUTUBE_AD_HOOK, null)
+                } catch (t: Throwable) {
+                }
+            }
             // 새 페이지로 가면 주소창·하단 바를 다시 보여 주고, 감지해 둔 영상을 비웁니다.
             if (isActiveView(view)) {
                 showBars()
@@ -3120,7 +3132,10 @@ class MainActivity : Activity() {
         }).apply { setIsLongpressEnabled(false) }
 
         // v1.8.0: 밝기(화면 왼쪽) · 소리(오른쪽) 상하 제스처.
-        /** 0 = 없음, 1 = 왼쪽 밝기, 2 = 오른쪽 소리. */
+        /**
+         * 0 = 없음, [GestureZones.BRIGHTNESS] (왼쪽 30%) = 밝기, [GestureZones.VOLUME]
+         * (오른쪽 30%) = 소리. 가운데 40% 는 0 그대로 두어 페이지 스크롤을 막지 않습니다 (v2.2.3).
+         */
         private var gestureMode = 0
         private var gestureStartX = 0f
         private var gestureStartY = 0f
@@ -3410,17 +3425,27 @@ class MainActivity : Activity() {
                     // v1.8.0: 확대되지 않은 상태에서 한 손가락을 위아래로 끌면
                     // 왼쪽은 밝기, 오른쪽은 소리를 바꿉니다.
                     // v1.9.0: `꽉찬화면`(1.25~1.35배)까지도 밝기·볼륨이 되도록 기준을 꽉찬화면 배율로 옮겼습니다.
+                    // v2.2.3 (요구사항 1): 화면을 반으로 가르던 기준을 양쪽 30% 로 좁혔습니다.
+                    // 가운데 40% 에서는 손짓을 잡지 않아, 유튜브 설정 팝업·목록을 스크롤해도
+                    // 밝기·볼륨이 따라 움직이지 않고 터치가 그대로 페이지로 갑니다([GestureZones]).
                     if (zoom <= fillScale + 0.05f && !scaleDetector.isInProgress && ev.pointerCount == 1) {
                         val dx = ev.x - gestureStartX
                         val dy = ev.y - gestureStartY
                         if (gestureMode == 0 && Math.abs(dy) > dp(12) && Math.abs(dy) > Math.abs(dx)) {
-                            gestureMode = if (gestureStartX < width / 2f) 1 else 2
-                            gestureBase = if (gestureMode == 1) currentBrightness() else currentVolume()
+                            val zone = GestureZones.zoneFor(gestureStartX, width)
+                            if (GestureZones.isAdjust(zone)) {
+                                gestureMode = zone
+                                gestureBase = if (gestureMode == GestureZones.BRIGHTNESS) {
+                                    currentBrightness()
+                                } else {
+                                    currentVolume()
+                                }
+                            }
                         }
                         if (gestureMode != 0) {
                             val ratio = -dy / (height.coerceAtLeast(1) * 0.75f)
                             val value = (gestureBase + ratio).coerceIn(0f, 1f)
-                            if (gestureMode == 1) {
+                            if (gestureMode == GestureZones.BRIGHTNESS) {
                                 applyBrightness(value)
                                 showHud("☀️ 밝기 " + Math.round(value.coerceIn(0.05f, 1f) * 100) + "%")
                             } else {
@@ -3612,6 +3637,9 @@ class MainActivity : Activity() {
             }
             val page = target.url ?: pageUrl
             if (AdBlocker.isYouTubeHost(AdBlocker.hostOfUrl(page))) {
+                // v2.2.3 (요구사항 2): 페이지 안에서 주소만 바뀌는 이동(SPA)에서도 광고 문을 잠급니다.
+                // (이미 잠갔으면 스크립트 스스로 아무 일도 하지 않습니다.)
+                if (ytAdBlockOn) target.evaluateJavascript(Scripts.YOUTUBE_AD_HOOK, null)
                 target.evaluateJavascript(Scripts.youtube(backgroundPlayOn), null)
             }
         } catch (t: Throwable) {
@@ -4853,6 +4881,20 @@ class MainActivity : Activity() {
             toast(if (on) "이제 영상을 여러 갈래로 나눠 받아요" else "다시 한 줄기로 받아요")
         }
 
+        // --- v2.2.3 (요구사항 3): 온디바이스 모델(Qwen2.5-1.5B, 약 1.6GB)
+        // 지니 앱 다섯의 공통 모델입니다. 한 앱이 받아 두면 같은 서명 키의 다른 지니 앱이
+        // 그대로 가져다 씁니다. 받는 일은 전경 서비스([ModelDownloadService])가 맡아
+        // 화면이 꺼지거나 다른 앱으로 넘어가도 멈추지 않습니다.
+        val modelRow = settingRow("🧠 온디바이스 모델", modelValueLabel()) { showModelSheet() }
+        box.addView(modelRow)
+        box.addView(TextView(this).apply {
+            text = JiniModel.LABEL + " · " + JiniModel.SIZE_LABEL + " — 한 번만 받으면 다섯 지니 앱이 함께 씁니다. " +
+                "지니메모에서 받은 모델도 그대로 가져오고, 받는 동안 화면이 꺼져도 이어집니다."
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setPadding(dp(2), 0, dp(2), dp(10))
+        })
+
         // --- v2.1.8 (요구사항 5): 설정의 `🔴 화면 녹화` 메뉴는 없앴습니다.
         // 이제는 영상 전체화면과 앱 안 재생 창 안에서 바로 🔴 를 누릅니다.
 
@@ -4893,7 +4935,10 @@ class MainActivity : Activity() {
                 "다운로드 탐색기에서 파일을 길게 눌러 📤 폰으로 내보내면 그때만 공개 폴더에 사본이 생깁니다. " +
                 "화면 녹화는 영상 전체화면이나 앱 안 재생 창의 🔴 로 시작하고, 보관함의 🔴 Recording 폴더에 저장됩니다.\n\n" +
                 "HTTPS 우회연결은 통신사가 사이트 이름(SNI)을 보고 막는 연결을 기기 안에서 한 번 갈라 보내 " +
-                "뚫는 기능입니다. 유튜브나 은행처럼 정상적으로 열리는 사이트에서 문제가 생기면 꺼 주세요."
+                "뚫는 기능입니다. 유튜브나 은행처럼 정상적으로 열리는 사이트에서 문제가 생기면 꺼 주세요.\n\n" +
+                "v2.2.3 부터 영상 전체화면에서는 화면 왼쪽 30% 가 밝기, 오른쪽 30% 가 볼륨이고, " +
+                "가운데 40% 는 손짓을 잡지 않아 유튜브 설정 팝업·목록을 그대로 스크롤할 수 있습니다. " +
+                "유튜브 광고는 재생 정보에서 광고 자리를 미리 지워 0초에 바로 영상이 시작됩니다."
             textSize = 12f
             setTextColor(inkSoft)
             setPadding(0, dp(10), 0, 0)
@@ -4989,6 +5034,154 @@ class MainActivity : Activity() {
         row.addView(valueView)
         row.tag = valueView
         return row
+    }
+
+    // ---------------------------------------------------------------- on-device model (v2.2.3)
+
+    /** 🛡 설정의 모델 줄에 보여 줄 값. */
+    private fun modelValueLabel(): String {
+        if (ModelDownloadBus.state().running) return "받는 중…"
+        val state = ModelStore(this).state()
+        return if (state.ready) "준비됨 · " + state.sizeLabel else "없음"
+    }
+
+    private fun modelStatusText(store: ModelStore): String {
+        val running = ModelDownloadBus.state()
+        if (running.running) return running.text
+        val state = store.state()
+        return if (state.ready) {
+            "이 폰에 이 앱 몫 모델이 있어요 · " + state.sizeLabel
+        } else {
+            "아직 모델이 없어요 · " + JiniModel.SIZE_LABEL
+        }
+    }
+
+    /**
+     * 🧠 온디바이스 모델 창 (v2.2.3, 요구사항 3).
+     *
+     * 내려받기·다른 지니 앱에서 가져오기·지우기를 한 창에서 합니다. 받는 일은
+     * [ModelDownloadService] 가 전경 서비스로 맡아, 이 창을 닫고 앱을 나가도 이어집니다.
+     * 진행률은 이 창의 글자와 알림바가 [ModelDownloadBus] 로 함께 받아 그립니다.
+     */
+    private fun showModelSheet() {
+        val store = ModelStore(this)
+        val status = TextView(this).apply {
+            textSize = 13.5f
+            setTextColor(ink)
+            text = modelStatusText(store)
+        }
+        val guide = TextView(this).apply {
+            text = "지니 앱 다섯(브라더·장기·자막·포토·메모)이 같은 모델을 함께 씁니다. " +
+                "이미 받아 둔 지니 앱이 있으면 1.6GB 를 다시 받지 않고 그대로 가져옵니다. " +
+                "받는 동안 화면을 꺼도 알림바에서 진행률을 보며 이어집니다."
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setPadding(0, dp(8), 0, 0)
+        }
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(status)
+            addView(guide)
+        }
+        // 창이 떠 있는 동안 진행률 글자를 계심 갱신합니다.
+        val listener: (ModelDownloadBus.State) -> Unit = { state ->
+            handler.post {
+                try {
+                    status.text = if (state.running) {
+                        state.text
+                    } else {
+                        modelStatusText(store) +
+                            (if (state.finishedMessage.isNotBlank()) "\n" + state.finishedMessage else "")
+                    }
+                } catch (t: Throwable) {
+                }
+            }
+        }
+        ModelDownloadBus.addListener(listener)
+        val buttons = ArrayList<DlgButton>()
+        if (store.ready()) {
+            buttons.add(DlgButton("지우기", DlgButton.Role.DANGER) { confirmDeleteModel() })
+        } else {
+            buttons.add(DlgButton("내려받기") { confirmModelDownload() })
+            buttons.add(DlgButton("앱에서 가져오기") { importSharedModel() })
+        }
+        buttons.add(DlgButton("닫기", DlgButton.Role.PRIMARY))
+        Dialogs.show(
+            this,
+            "🧠 " + JiniModel.LABEL,
+            body,
+            buttons,
+            maxHeightFraction = 0.5f,
+            onDismiss = { ModelDownloadBus.removeListener(listener) }
+        )
+    }
+
+    /** 1.6GB 를 그냥 받지 않도록 크기와 이어받기를 먼저 알려 줍니다. */
+    private fun confirmModelDownload() {
+        Dialogs.show(
+            this,
+            "🧠 모델 내려받기",
+            null,
+            listOf(
+                DlgButton("나중에"),
+                DlgButton("내려받기", DlgButton.Role.PRIMARY) {
+                    askNotificationPermission()
+                    ModelDownloadService.startDownload(this)
+                    toast("알림바에서 진행률을 볼 수 있어요. 화면을 꺼도 이어집니다")
+                }
+            ),
+            JiniModel.LABEL + " (" + JiniModel.SIZE_LABEL + ")\n\n" +
+                "와이파이에서 받는 것을 권합니다. 받는 동안 화면이 꺼지거나 다른 앱으로 넘어가도 " +
+                "알림바 진행률과 함께 계속 받습니다.\n\n" +
+                "이미 다른 지니 앱(예: 지니메모)이 받아 두었다면 '앱에서 가져오기'가 훨씬 빠릅니다."
+        )
+    }
+
+    /** 다른 지니 앱이 나눠 주는 모델을 찾아, 있으면 이 앱으로 복사합니다. */
+    private fun importSharedModel() {
+        toast("다른 지니 앱에서 모델을 찾고 있어요…")
+        Thread {
+            val found = ModelShare.findShared(this)
+            handler.post {
+                if (found == null) {
+                    toast("다른 지니 앱에 받아 둔 모델이 없어요. 직접 내려받아 주세요")
+                    return@post
+                }
+                val from = ModelShare.labelOf(found.source)
+                Dialogs.show(
+                    this,
+                    "앱에서 가져오기",
+                    null,
+                    listOf(
+                        DlgButton("나중에"),
+                        DlgButton("가져오기", DlgButton.Role.PRIMARY) {
+                            askNotificationPermission()
+                            ModelDownloadService.startSharedImport(this, found)
+                            toast(from + "에서 모델을 가져오기 시작했어요")
+                        }
+                    ),
+                    from + "에 " + found.sizeLabel + " 모델이 있어요.\n\n" +
+                        "1.6GB 를 새로 받지 않고 이 앱 저장소로 복사합니다(폰에 모델이 한 벌만 남습니다). " +
+                        "복사하는 동안 화면이 꺼져도 이어집니다."
+                )
+            }
+        }.start()
+    }
+
+    private fun confirmDeleteModel() {
+        Dialogs.show(
+            this,
+            "🧠 모델 지우기",
+            null,
+            listOf(
+                DlgButton("그대로 두기"),
+                DlgButton("지우기", DlgButton.Role.DANGER) {
+                    ModelStore(this).delete()
+                    toast("받아 둔 모델을 지웠어요")
+                }
+            ),
+            "이 앱 저장소에 받아 둔 모델 파일을 지웁니다. 다른 지니 앱이 자기 몫으로 가져 간 모델은 그대로 남습니다."
+        )
     }
 
     /**

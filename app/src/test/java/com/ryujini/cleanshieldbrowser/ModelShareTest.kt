@@ -119,13 +119,16 @@ class ModelShareTest {
     }
 
     @Test
-    fun theFourJiniAppsAreTheKnownPeers() {
+    fun theJiniAppsAreTheKnownPeersIncludingJiniMemo() {
+        // v2.2.3 (요구사항 3): 지니메모가 목록에 들어와 여섯 주소가 되었습니다(지니메모는 두 주소).
         val peers = ModelShareProvider.peerAuthorities()
-        assertEquals(4, peers.size)
+        assertEquals(6, peers.size)
         assertTrue(peers.contains("com.ryujini.cleanshieldbrowser.modelshare"))
         assertTrue(peers.contains("com.ryujini.jinijanggi.modelshare"))
         assertTrue(peers.contains("com.ryujini.jakolivesubtitle.modelshare"))
         assertTrue(peers.contains("com.ryujini.jiniphoto.modelshare"))
+        assertTrue(peers.contains("com.jinisoft.jinimemo.modelshare"))
+        assertTrue(peers.contains("com.ryujini.jinimemo.modelshare"))
     }
 
     @Test
