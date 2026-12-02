@@ -110,6 +110,10 @@ class MainActivity : Activity() {
     private lateinit var downloadBtn: FrameLayout
     private lateinit var downloadIcon: TextView
     private lateinit var downloadBadge: TextView
+    /** v2.3.0: ☰ 유튜브 대기열 단추 + 대기 개수 배지. */
+    private lateinit var ytQueueBtn: FrameLayout
+    private lateinit var ytQueueIcon: TextView
+    private lateinit var ytQueueBadge: TextView
     private lateinit var translateBtn: TextView
     private lateinit var enBtn: TextView
     private lateinit var ttsBtn: TextView
@@ -299,6 +303,25 @@ class MainActivity : Activity() {
     /** 🛡 설정 창 (v2.1.8: 📁 다운로드 목록 열기 때 함께 닫습니다). */
     private var settingsDialog: AlertDialog? = null
 
+    /**
+     * v2.3.0: 유튜브 로컬 대기열. 앱을 다시 열어도 남도록 SharedPreferences 에 적어 둡니다.
+     * 지금 탭의 유튜브 영상이 끝나면 맨 앞 영상을 꺼내 이어서 재생합니다.
+     */
+    private val ytQueue = YouTubeQueue()
+
+    /** 열려 있는 ☰ 유튜브 대기열 창. */
+    private var ytQueueDialog: AlertDialog? = null
+
+    /**
+     * v2.3.0: 대기열이 넘긴 다음 영상의 ID. 그 페이지가 다 열리면 [Scripts.YT_AUTOPLAY] 로
+     * 재생을 한 번 더 밀어 줍니다(유튜브가 스스로 재생을 시작하지 않을 때 대비).
+     */
+    private var pendingYtAutoplay: String? = null
+
+    /** 같은 영상의 ended 알림이 연달아 와서 두 번 넘어가지 않게 하는 기록. */
+    private var lastYtEndedId = ""
+    private var lastYtEndedAt = 0L
+
     /** ⬇ 영상 다운로드 창 (v2.1.8: 📁 다운로드 목록 열기 때 함께 닫습니다). */
     private var videoSheetDialog: AlertDialog? = null
 
@@ -342,6 +365,8 @@ class MainActivity : Activity() {
         ttsSummaryOn = prefs.getBoolean("tts_summary", true)
         multiThreadDownloadOn = prefs.getBoolean(DownloadService.PREF_MULTI_THREAD, true)
         prefs.getStringSet("allowed_hosts", null)?.let { allowedHosts.addAll(it) }
+        // v2.3.0: 지난번에 담아 둔 유튜브 대기열을 되살립니다.
+        loadYtQueue()
 
         window.statusBarColor = barBg
         window.navigationBarColor = barBgSoft
@@ -1314,6 +1339,47 @@ class MainActivity : Activity() {
             setOnClickListener { showVideoSheet() }
         }
 
+        // v2.3.0 (요구사항 1-2): ☰ 유튜브 대기열 단추. ⬇ 와 같은 모양으로 오른쪽 아래에 대기
+        // 개수 배지를 달고, 유튜브를 보는 중이거나 담아 둔 영상이 있을 때만 보입니다.
+        ytQueueIcon = TextView(this).apply {
+            text = "☰"
+            textSize = 19f
+            gravity = Gravity.CENTER
+            setTextColor(barText)
+            isClickable = false
+            layoutParams = FrameLayout.LayoutParams(
+                dp(32), dp(40), Gravity.START or Gravity.CENTER_VERTICAL
+            )
+        }
+        ytQueueBadge = TextView(this).apply {
+            text = ""
+            textSize = 8.5f
+            gravity = Gravity.CENTER
+            setTextColor(Color.WHITE)
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            background = rounded(accent, dp(8))
+            includeFontPadding = false
+            setPadding(dp(2), 0, dp(2), 0)
+            minWidth = dp(15)
+            minHeight = dp(15)
+            visibility = View.GONE
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.END or Gravity.BOTTOM
+            ).apply {
+                rightMargin = dp(1)
+                bottomMargin = dp(3)
+            }
+        }
+        ytQueueBtn = FrameLayout(this).apply {
+            isClickable = true
+            visibility = View.GONE
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(40))
+            addView(ytQueueIcon)
+            addView(ytQueueBadge)
+            setOnClickListener { showYtQueueSheet() }
+        }
+
         lockIcon = TextView(this).apply {
             text = ""
             textSize = 12f
@@ -1328,6 +1394,7 @@ class MainActivity : Activity() {
         topBar.addView(lockIcon)
         topBar.addView(urlBar)
         topBar.addView(badgeWrap)
+        topBar.addView(ytQueueBtn)
         topBar.addView(downloadBtn)
 
         progressBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
@@ -1402,6 +1469,7 @@ class MainActivity : Activity() {
         setContentView(root)
         updateShieldIcon()
         updateDownloadButton()
+        updateYtQueueButton()
         updateTtsButton()
         Skin.skin(root)
         // 글자 크기 배율을 Skin 이 먼저 적용한 뒤에 탭 단추 글자를 맞춥니다(v1.9.0).
@@ -1569,6 +1637,7 @@ class MainActivity : Activity() {
         stopReadingQuietly()
         clearDetectedMedia()
         updateTabButton()
+        updateYtQueueButton()
         applyWebTheme()
         applyTextZoom()
         if (!urlBar.hasFocus()) {
@@ -2154,6 +2223,8 @@ class MainActivity : Activity() {
             translated = false
             translating = false
             updateTranslateButton()
+            // v2.3.0: 유튜브 페이지로 들어가면 ☰ 대기열 단추를 바로 보여 줍니다.
+            updateYtQueueButton()
             applyTextZoom()
             if (!urlBar.hasFocus()) {
                 urlBar.setText(
@@ -2178,6 +2249,8 @@ class MainActivity : Activity() {
             updateSecurityIcon(pageUrl)
             injectScripts()
             rememberVisit(view?.title)
+            // v2.3.0: 유튜브 페이지인지·담긴 개수가 바뀌었는지에 맞춰 ☰ 단추를 갱신합니다.
+            updateYtQueueButton()
             // v2.1.6: 페이지가 열릴 때마다 지금 탭 주소를 적어 둡니다.
             saveTabSession()
             applyYadongGateCookie(pageUrl)
@@ -3932,6 +4005,15 @@ class MainActivity : Activity() {
                 // 두어, 다음 페이지 이동 없이 목록·배너가 새로 그려지는 경우에도 번쩍이지 않게 합니다.
                 if (ytAdBlockOn) target.evaluateJavascript(Scripts.YOUTUBE_EARLY_STYLE, null)
                 target.evaluateJavascript(Scripts.youtube(backgroundPlayOn), null)
+                // v2.3.0 (요구사항 2): 영상이 끝나면 알려 주는 감시와, 길게 누르기 때 대기열 메뉴를
+                // 여는 통로를 함께 심습니다.
+                target.evaluateJavascript(Scripts.YOUTUBE_QUEUE, null)
+                // 대기열이 넘겨준 영상이 이 페이지면 이어서 재생을 한 번 밀어 줍니다.
+                val pending = pendingYtAutoplay
+                if (pending != null && YouTubeQueue.videoIdOf(page) == pending) {
+                    pendingYtAutoplay = null
+                    target.evaluateJavascript(Scripts.YT_AUTOPLAY, null)
+                }
             }
         } catch (t: Throwable) {
         }
@@ -4174,6 +4256,11 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
         }
         tabSwitcherDialog = null
+        try {
+            ytQueueDialog?.dismiss()
+        } catch (t: Throwable) {
+        }
+        ytQueueDialog = null
         // 위에서 직접 닫은 것들 말고도 그릇에 남은 창이 있으면 한 번 더 닫습니다.
         modals.closeAll()
     }
@@ -5979,6 +6066,410 @@ class MainActivity : Activity() {
         }
     }
 
+    // ---------------------------------------------------------------- youtube queue (v2.3.0)
+
+    /** 저장해 둔 유튜브 대기열을 읽어 옵니다 (앱을 꺼다 켜도 남아 있게). */
+    private fun loadYtQueue() {
+        try {
+            for (entry in YouTubeQueue.decode(prefs.getString(PREF_YT_QUEUE, null))) {
+                ytQueue.addLast(entry)
+            }
+        } catch (t: Throwable) {
+        }
+    }
+
+    private fun saveYtQueue() {
+        try {
+            prefs.edit().putString(PREF_YT_QUEUE, ytQueue.encode()).apply()
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 지금 탭이 유튜브 영상 페이지면 그 영상 ID. (첫 화면·일반 사이트면 null) */
+    private fun currentYtVideoId(): String? =
+        YouTubeQueue.videoIdOf(activeTabOrNull()?.url ?: pageUrl)
+
+    /**
+     * ☰ 대기열 단추를 지금 상황에 맞춥니다 (v2.3.0, 요구사항 1-2).
+     * 유튜브를 보는 중이거나 담아 둔 영상이 있을 때만 보이고, 담긴 개수를 배지로 보여 줍니다.
+     */
+    private fun updateYtQueueButton() {
+        if (!::ytQueueBtn.isInitialized) return
+        val count = ytQueue.size()
+        val onYoutube = AdBlocker.isYouTubeHost(
+            AdBlocker.hostOfUrl(activeTabOrNull()?.url ?: pageUrl)
+        )
+        ytQueueBtn.visibility = if (count > 0 || onYoutube) View.VISIBLE else View.GONE
+        if (count > 0) {
+            ytQueueIcon.setTextColor(accent)
+            ytQueueBadge.background = rounded(accent, dp(8))
+            ytQueueBadge.text = if (count > 99) "99+" else count.toString()
+            ytQueueBadge.visibility = View.VISIBLE
+        } else {
+            ytQueueIcon.setTextColor(if (onYoutube) barText else muted)
+            ytQueueBadge.visibility = View.GONE
+        }
+    }
+
+    /** 대기열 창의 가는 구분선. */
+    private fun ytQueueDivider(): View = View(this).apply {
+        setBackgroundColor(Skin.divider(this@MainActivity))
+        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+    }
+
+    /** 길게 누르기 창에서 고를 항목 한 줄 (제목 + 설명). */
+    private fun ytQueuePickRow(
+        title: String,
+        subtitle: String,
+        strong: Boolean,
+        onClick: () -> Unit
+    ): TextView {
+        return TextView(this).apply {
+            // 제목은 크게, 설명은 작고 흐리게 한 줄에 답습니다.
+            val ssb = android.text.SpannableStringBuilder()
+            ssb.append(title)
+            val subStart = ssb.length
+            ssb.append("\n").append(subtitle)
+            ssb.setSpan(
+                android.text.style.RelativeSizeSpan(0.82f),
+                subStart + 1, ssb.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            ssb.setSpan(
+                android.text.style.ForegroundColorSpan(inkSoft),
+                subStart + 1, ssb.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE
+            )
+            text = ssb
+            textSize = 14f
+            setTextColor(if (strong) accent else ink)
+            setTypeface(Typeface.DEFAULT, if (strong) Typeface.BOLD else Typeface.NORMAL)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(6), dp(11), dp(6), dp(11))
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            )
+            setOnClickListener { onClick() }
+        }
+    }
+
+    /**
+     * 유튜브 영상 링크를 길게 눌렀을 때 (v2.3.0, 요구사항 1-1).
+     * 페이지 쪽 [Scripts.YOUTUBE_QUEUE] 가 [Bridge.ytQueueMenu] 로 알려 옵니다.
+     * 미리보기(Peek) 대신 이 창이 뜨므로 두 메뉴가 겹치지 않습니다.
+     */
+    private fun showYtQueueMenu(url: String, title: String) {
+        if (isFinishing || isDestroyed) return
+        val entry = YouTubeQueue.entryFor(url, title) ?: return
+        hidePeek()
+        var dialog: AlertDialog? = null
+        fun close() {
+            try {
+                dialog?.dismiss()
+            } catch (t: Throwable) {
+            }
+        }
+
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(TextView(this).apply {
+            text = entry.title
+            textSize = 12.5f
+            setTextColor(inkSoft)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(6), 0, dp(6), dp(4))
+        })
+        body.addView(ytQueueDivider())
+        body.addView(ytQueuePickRow("다음 순서로 재생", "지금 영상이 끝나면 바로 이어서 재생해요", true) {
+            close()
+            addToYtQueue(entry, next = true)
+        })
+        body.addView(ytQueueDivider())
+        body.addView(ytQueuePickRow("마지막으로 재생", "대기열 맨 뒤에 담아 둬요", false) {
+            close()
+            addToYtQueue(entry, next = false)
+        })
+        body.addView(ytQueueDivider())
+        body.addView(ytQueuePickRow("지금 열기", "대기열에 담지 않고 바로 재생해요", false) {
+            close()
+            allowedOnce.add(entry.url)
+            try {
+                webView.loadUrl(entry.url)
+            } catch (t: Throwable) {
+            }
+        })
+        dialog = trackModal(
+            "yt_queue_menu",
+            Dialogs.show(
+                this,
+                "▶ 재생 순서에 담기",
+                body,
+                listOf(DlgButton("취소", DlgButton.Role.PRIMARY)),
+                maxHeightFraction = 0.55f
+            )
+        )
+        updateYtQueueButton()
+    }
+
+    /** 대기열에 담고 결과를 알려 줍니다. */
+    private fun addToYtQueue(entry: YouTubeQueue.Entry, next: Boolean) {
+        val result = if (next) ytQueue.addNext(entry) else ytQueue.addLast(entry)
+        when (result) {
+            YouTubeQueue.AddResult.FULL -> {
+                toast("대기열은 " + YouTubeQueue.MAX + "개까지 담을 수 있어요")
+                return
+            }
+            YouTubeQueue.AddResult.ADDED -> {
+                val where = if (next) "다음 순서로 담았어요" else "마지막에 담았어요"
+                // 처음 담을 때는 ☰ 단추가 어디 있는지 함께 알려 줍니다.
+                val hint = if (ytQueue.size() == 1) " · 위 ☰ 에서 순서를 바꿀 수 있어요" else ""
+                toast(where + " · 대기 " + ytQueue.size() + "개" + hint)
+            }
+            YouTubeQueue.AddResult.MOVED ->
+                toast((if (next) "다음 순서로 옮겼어요" else "맨 뒤로 옮겼어요") + " · 대기 " + ytQueue.size() + "개")
+        }
+        saveYtQueue()
+        updateYtQueueButton()
+    }
+
+    /** 대기열 창의 작은 단추 (▲ ▼ ✕). */
+    private fun ytQueueMini(label: String, onClick: () -> Unit): TextView {
+        return TextView(this).apply {
+            text = label
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTextColor(inkSoft)
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(dp(30), dp(34))
+            setOnClickListener { onClick() }
+        }
+    }
+
+    /** 대기열 목록의 한 줄: 차례 · 제목(눌러서 바로 재생) · ▲ ▼ ✕. */
+    private fun ytQueueRow(index: Int, entry: YouTubeQueue.Entry): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(2), dp(3), dp(2), dp(3))
+        }
+        val tap = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            isClickable = true
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            setOnClickListener { playFromYtQueue(index) }
+        }
+        tap.addView(TextView(this).apply {
+            text = (index + 1).toString()
+            textSize = 11.5f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(accent)
+            gravity = Gravity.CENTER
+            layoutParams = LinearLayout.LayoutParams(dp(22), ViewGroup.LayoutParams.WRAP_CONTENT)
+        })
+        tap.addView(TextView(this).apply {
+            text = entry.title
+            textSize = 13f
+            setTextColor(ink)
+            maxLines = 2
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(2), 0, dp(6), 0)
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        })
+        row.addView(tap)
+        row.addView(ytQueueMini("▲") {
+            if (ytQueue.moveUp(index)) {
+                saveYtQueue()
+                refreshYtQueueSheet()
+            }
+        })
+        row.addView(ytQueueMini("▼") {
+            if (ytQueue.moveDown(index)) {
+                saveYtQueue()
+                refreshYtQueueSheet()
+            }
+        })
+        row.addView(ytQueueMini("✕") {
+            val removed = ytQueue.removeAt(index)
+            if (removed != null) {
+                saveYtQueue()
+                updateYtQueueButton()
+                toast("대기열에서 지웠어요")
+                refreshYtQueueSheet()
+            }
+        })
+        return row
+    }
+
+    /**
+     * ☰ 유튜브 대기열 창 (v2.3.0, 요구사항 1-2).
+     * 담긴 순서 보기 · 항목을 눌러 바로 재생 · ▲▼ 로 순서 바꾸기 · ✕ 로 지우기 · 전체 비우기 ·
+     * 지금 보는 영상 담기.
+     */
+    private fun showYtQueueSheet() {
+        if (isFinishing || isDestroyed) return
+        val items = ytQueue.snapshot()
+        val currentId = currentYtVideoId()
+        val currentTitle = activeTabOrNull()?.title
+
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
+        if (currentId != null) {
+            val already = items.any { it.videoId == currentId }
+            val add = TextView(this).apply {
+                text = if (already) "✓ 지금 보는 영상은 이미 담겨 있어요" else "＋ 지금 보는 영상 담기"
+                textSize = 13.5f
+                setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+                setTextColor(if (already) inkSoft else Color.WHITE)
+                gravity = Gravity.CENTER
+                background = if (already) rounded(pillBg, dp(12)) else rounded(accent, dp(12))
+                setPadding(dp(10), dp(10), dp(10), dp(10))
+                isClickable = !already
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply { bottomMargin = dp(8) }
+                if (!already) setOnClickListener {
+                    val entry = YouTubeQueue.entryFor(
+                        YouTubeQueue.watchUrl(currentId), currentTitle
+                    )
+                    if (entry != null) {
+                        ytQueue.addLast(entry)
+                        saveYtQueue()
+                        updateYtQueueButton()
+                        toast("지금 보는 영상을 마지막에 담았어요")
+                        refreshYtQueueSheet()
+                    }
+                }
+            }
+            body.addView(add)
+        }
+
+        if (items.isEmpty()) {
+            body.addView(TextView(this).apply {
+                text = "대기열이 비어 있어요.\n유튜브에서 영상을 길게 누르면 [다음 순서로 재생]·[마지막으로 재생]을 고를 수 있어요."
+                textSize = 13f
+                setTextColor(inkSoft)
+                setLineSpacing(dp(3).toFloat(), 1f)
+                setPadding(dp(4), dp(6), dp(4), dp(8))
+            })
+        } else {
+            body.addView(TextView(this).apply {
+                text = "대기열 " + items.size + "개 · 영상을 누르면 바로 재생해요"
+                textSize = 12f
+                setTextColor(inkSoft)
+                setPadding(dp(4), dp(2), dp(4), dp(6))
+            })
+            for ((index, entry) in items.withIndex()) {
+                if (index > 0) body.addView(ytQueueDivider())
+                body.addView(ytQueueRow(index, entry))
+            }
+        }
+
+        val buttons = ArrayList<DlgButton>()
+        if (items.isNotEmpty()) {
+            buttons.add(DlgButton("전체 비우기", DlgButton.Role.DANGER) { clearYtQueueConfirm() })
+        }
+        buttons.add(DlgButton("닫기", DlgButton.Role.PRIMARY))
+        ytQueueDialog = trackModal(
+            "yt_queue",
+            Dialogs.show(
+                this,
+                "▶ 유튜브 대기열",
+                body,
+                buttons,
+                maxHeightFraction = 0.7f
+            )
+        )
+    }
+
+    /** 대기열 창을 바뀐 내용으로 다시 그립니다(순서 바꾸기·지우기·담기 뒤). */
+    private fun refreshYtQueueSheet() {
+        try {
+            ytQueueDialog?.dismiss()
+        } catch (t: Throwable) {
+        }
+        ytQueueDialog = null
+        handler.post { if (!isFinishing && !isDestroyed) showYtQueueSheet() }
+    }
+
+    private fun closeYtQueueSheet() {
+        try {
+            ytQueueDialog?.dismiss()
+        } catch (t: Throwable) {
+        }
+        ytQueueDialog = null
+    }
+
+    /** 전체 비우기는 되돌릴 수 없으니 한 번 더 묻습니다. */
+    private fun clearYtQueueConfirm() {
+        Dialogs.show(
+            this,
+            "대기열 비우기",
+            null,
+            listOf(
+                DlgButton("비우기", DlgButton.Role.DANGER) {
+                    ytQueue.clear()
+                    saveYtQueue()
+                    updateYtQueueButton()
+                    toast("대기열을 비웠어요")
+                    refreshYtQueueSheet()
+                },
+                DlgButton("취소", DlgButton.Role.PRIMARY)
+            ),
+            message = "담아 둔 영상 " + ytQueue.size() + "개를 모두 지웁니다."
+        )
+    }
+
+    /** 대기열에서 영상 하나를 꺼내 바로 재생합니다. */
+    private fun playFromYtQueue(index: Int) {
+        val entry = ytQueue.removeAt(index) ?: return
+        saveYtQueue()
+        updateYtQueueButton()
+        closeYtQueueSheet()
+        pendingYtAutoplay = entry.videoId
+        allowedOnce.add(entry.url)
+        // 전체 화면으로 보던 중이면 먼저 전체 화면을 닫고 넘어갑니다(검은 화면이 남지 않게).
+        if (fullscreenHolder != null) exitFullscreen()
+        try {
+            webView.loadUrl(entry.url)
+        } catch (t: Throwable) {
+        }
+        toast("대기열에서 재생: " + entry.title)
+    }
+
+    /**
+     * 유튜브 영상이 끝났다는 알림 (v2.3.0, 요구사항 2).
+     * 대기열 맨 앞 영상을 꺼내 그 탭으로 이동하고, 페이지가 열리면 [Scripts.YT_AUTOPLAY] 로
+     * 재생을 이어 줍니다. 대기열이 비어 있으면 아무것도 하지 않습니다(유튜브 화면 그대로).
+     */
+    private fun onYtVideoEnded(videoId: String, href: String, tab: ShieldWebView) {
+        if (isFinishing || isDestroyed) return
+        if (!AdBlocker.isYouTubeHost(AdBlocker.hostOfUrl(href))) return
+        val now = System.currentTimeMillis()
+        if (videoId.isNotEmpty() && videoId == lastYtEndedId && now - lastYtEndedAt < 5000) return
+        lastYtEndedId = videoId
+        lastYtEndedAt = now
+        // 사용자가 지금 보는 영상을 담아 두었다면, 끝난 뒤 같은 영상을 또 트는 일이 없게 걸러 냅니다.
+        val dropped = ytQueue.skipEnded(videoId)
+        if (dropped > 0) {
+            saveYtQueue()
+            updateYtQueueButton()
+        }
+        val next = ytQueue.poll() ?: return
+        saveYtQueue()
+        updateYtQueueButton()
+        pendingYtAutoplay = next.videoId
+        allowedOnce.add(next.url)
+        // 전체 화면으로 보던 중이면 먼저 전체 화면을 닫고 넘어갑니다.
+        if (fullscreenHolder != null) exitFullscreen()
+        try {
+            tab.loadUrl(next.url)
+        } catch (t: Throwable) {
+        }
+        if (isActiveView(tab)) toast("다음 영상: " + next.title)
+    }
+
+    // ---------------------------------------------------------------- downloads sheet
+
     private fun showVideoSheet() {
         val items = VideoRegistry.snapshot()
         val unsupported = VideoRegistry.unsupported()
@@ -6767,6 +7258,26 @@ class MainActivity : Activity() {
             peekHoldAt = System.currentTimeMillis()
         }
 
+        /**
+         * v2.3.0 (요구사항 1-1): 유튜브 영상을 길게 누르면 [Scripts.YOUTUBE_QUEUE] 가 블러 옵니다.
+         * 미리보기 자리에 "다음 순서로 재생 / 마지막으로 재생 / 지금 열기" 창을 띄웁니다.
+         */
+        @JavascriptInterface
+        fun ytQueueMenu(url: String, title: String, page: String) {
+            if (url.length > 2000 || title.length > 300 || page.length > 2000) return
+            handler.post { showYtQueueMenu(url, title) }
+        }
+
+        /**
+         * v2.3.0 (요구사항 2): 지금 재생 중인 유튜브 영상이 끝났다는 알림.
+         * 대기열에 다음 영상이 있으면 그 탭으로 이어서 재생합니다.
+         */
+        @JavascriptInterface
+        fun ytEnded(videoId: String, title: String, page: String) {
+            if (videoId.length > 30 || title.length > 300 || page.length > 2000) return
+            handler.post { onYtVideoEnded(videoId, page, tab) }
+        }
+
         @JavascriptInterface
         fun peekDisarm() {
             peekHoldActive = false
@@ -6901,6 +7412,9 @@ class MainActivity : Activity() {
 
         /** v2.1.6: 열어 둔 탭을 SharedPreferences 에 적어 두는 열쇠. */
         private const val TAB_SESSION_KEY = "browser_tabs"
+
+        /** v2.3.0: 유튜브 대기열을 적어 두는 열쇠. */
+        private const val PREF_YT_QUEUE = "yt_queue_v1"
 
         /** 테마·글꼴·크기를 바꿔 화면을 다시 만들 때 설정 창을 이어서 열지. */
         private var reopenSettingsOnCreate = false

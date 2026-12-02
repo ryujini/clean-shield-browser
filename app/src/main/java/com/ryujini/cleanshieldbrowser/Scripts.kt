@@ -799,6 +799,138 @@ object Scripts {
 })();
 """.trimIndent()
 
+    // ------------------------------------------------------------------ v2.3.0 (유튜브 대기열)
+
+    /**
+     * 유튜브 대기열 — 페이지 쪽 절반 (v2.3.0, 요구사항 1·2).
+     *
+     * 두 가지 일을 합니다.
+     *  1) **영상이 끝났다**고 앱에 알립니다. 지금 재생 중인 `<video>` 에 `ended` 를 걸고,
+     *     같은 영상에 대해 두 번 알리지 않습니다(광고가 끝난 것은 제외).
+     *     유튜브는 한 페이지 안에서 영상만 바꾸는 경우가 많아, 1초마다 `<video>` 가 바뀌었는지
+     *     보고 새 요소에 다시 걸어 줍니다.
+     *  2) **길게 누르기 메뉴**를 대기열 쪽으로 넘깁니다. [PEEK] 이 0.5초를 채웠을 때
+     *     `window.__csYtQueue.menu(url, title)` 을 불러 보고, true 를 돌려주면 미리보기 대신
+     *     앱이 "다음 순서로 재생 / 마지막으로 재생" 창을 띄웁니다. 유튜브 영상 링크가
+     *     아니면 false 를 돌려주어 예전처럼 미리보기가 뜹니다.
+     */
+    val YOUTUBE_QUEUE = """
+(function(){
+  try{
+    if(window.__csYtQueueReady) return;
+    window.__csYtQueueReady = true;
+
+    function call3(name, a, b, c){
+      try{ if(window.CS && window.CS[name]) window.CS[name](a, b, c); }catch(e){}
+    }
+
+    // 지금 페이지의 영상 ID (재생·쇼츠·라이브). 없으면 빈 글자.
+    function pageVideoId(){
+      try{
+        var m = /[?&]v=([A-Za-z0-9_-]{6,20})/.exec(location.search || '');
+        if(m) return m[1];
+        m = /\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{6,20})/.exec(location.pathname || '');
+        if(m) return m[1];
+      }catch(e){}
+      return '';
+    }
+
+    function adShowing(){
+      try{
+        var p = document.querySelector('.html5-video-player');
+        if(!p || !p.classList) return false;
+        return p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting');
+      }catch(e){ return false; }
+    }
+
+    var bound = null;      // ended 를 건 <video> 요소
+    var reported = '';     // 이미 알린 영상 ID (한 영상에 한 번만)
+
+    function bind(){
+      var v = document.querySelector('video');
+      if(!v || v === bound) return;
+      bound = v;
+      reported = '';
+      v.addEventListener('ended', function(){
+        try{
+          if(adShowing()) return;
+          var id = pageVideoId();
+          var key = id || 'x';
+          if(reported === key) return;
+          reported = key;
+          var t = '';
+          try{ t = (document.title || '').slice(0, 120); }catch(e){}
+          call3('ytEnded', id, t, location.href || '');
+        }catch(e){}
+      });
+      // 같은 영상을 처음부터 다시 틀면(맨 앞으로 돌아가 재생) 다시 알릴 수 있게 풀어 둡니다.
+      v.addEventListener('playing', function(){
+        try{ if(v.currentTime < 1) reported = ''; }catch(e){}
+      });
+    }
+
+    window.__csYtQueue = {
+      wants: function(u){
+        try{ return /(?:youtube\.com\/(?:watch\?|shorts\/|live\/|embed\/)|youtu\.be\/)/i.test(u || ''); }
+        catch(e){ return false; }
+      },
+      menu: function(u, title){
+        try{
+          if(!window.__csYtQueue.wants(u)) return false;
+          var t = title || '';
+          if(!t){ try{ t = (document.title || '').slice(0, 120); }catch(e){} }
+          call3('ytQueueMenu', u, t, location.href || '');
+          return true;
+        }catch(e){ return false; }
+      }
+    };
+
+    bind();
+    setInterval(function(){ try{ bind(); }catch(e){} }, 1000);
+  }catch(e){}
+})();
+""".trimIndent()
+
+    /**
+     * 대기열이 넘긴 새 영상을 이어서 재생합니다 (v2.3.0).
+     *
+     * WebView 는 `mediaPlaybackRequiresUserGesture = false` 라 손가락 없이도 재생할 수 있지만,
+     * 유튜브는 자기 플레이어를 따로 세워 두므로 한 번 더 밀어 줍니다. 광고가 나오는 동안은
+     * 건드리지 않고(광고 스킵 스크립트가 맡습니다), 16초까지만 시도합니다.
+     */
+    val YT_AUTOPLAY = """
+(function(){
+  try{
+    var tries = 0;
+    function adShowing(){
+      try{
+        var p = document.querySelector('.html5-video-player');
+        if(!p || !p.classList) return false;
+        return p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting');
+      }catch(e){ return false; }
+    }
+    function tick(){
+      tries++;
+      try{
+        var v = document.querySelector('video');
+        if(v){
+          if(!v.paused && !v.ended) return;
+          if(!adShowing()){
+            var pr = v.play();
+            if(pr && pr.catch) pr.catch(function(){});
+          }
+        }else if(!adShowing()){
+          var b = document.querySelector('.ytp-large-play-button, .ytp-play-button');
+          if(b){ try{ b.click(); }catch(e){} }
+        }
+      }catch(e){}
+      if(tries < 40) setTimeout(tick, 400);
+    }
+    tick();
+  }catch(e){}
+})();
+""".trimIndent()
+
     /**
      * 🔊 읽어 주기용 본문만 뽑기 (v1.3.0 → v1.6.0).
      *
@@ -1448,6 +1580,7 @@ window.__csTtsExtract = function(){
      *  - touchstart: window.CS.peekArmed() 로 "지금 링크를 누르고 있다"고 알려 줍니다.
      *    (앱이 그동안 WebView 의 기본 길게 누르기 = 글자 선택을 막습니다)
      *  - 0.5초: window.CS.peekStart(url, title) → 앱이 화면 가운데에 미리보기 카드를 띄웁니다.
+     *    (v2.3.0: 유튜브 영상 링크면 미리보기 대신 `window.__csYtQueue.menu` 가 대기열 메뉴를 엽니다)
      *  - 3.0초까지 계속 누르고 있으면 window.CS.peekCommit(url) → 카드를 닫고 그 주소로 갑니다.
      *  - 손을 떼거나(touchend/touchcancel) 20px 넘게 움직이면 window.CS.peekCancel() →
      *    카드가 곧바로 사라집니다 (v2.0.0 처럼 남겨 두지 않습니다).
@@ -1509,6 +1642,14 @@ window.__csTtsExtract = function(){
       t1 = setTimeout(function(){
         t1 = null;
         if(!el) return;
+        // v2.3.0: 유튜브 영상 링크는 미리보기 대신 대기열 메뉴("다음 순서로 재생 / 마지막으로 재생")를
+        // 엽니다. 앱이 열었다면(true) 미리보기·3초 자동 열기를 하지 않습니다.
+        try{
+          if(window.__csYtQueue && window.__csYtQueue.menu && window.__csYtQueue.menu(u, title)){
+            shown = false; fired = true; el = null;
+            return;
+          }
+        }catch(e){}
         shown = true; fired = true;
         call2('peekStart', u, title);
       }, START);

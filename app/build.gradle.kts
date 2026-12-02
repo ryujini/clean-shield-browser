@@ -23,8 +23,8 @@ android {
         // 바로 설치 화면으로 잇는 업데이터(DownloadManager 제거), 작은 창(PiP)에서 브라우저 UI 를
         // 걷어내고 영상만 꽉 차게 보여 주며 홈으로 나가도 멈추지 않게 하는 수정, 유튜브
         // 광고가 깜빡이지 않도록 HTML 의 초기 재생 정보·첫 페인트 CSS 로 미리 걷어내는 수정.
-        versionCode = 26
-        versionName = "2.2.4"
+        versionCode = 27
+        versionName = "2.2.5"
 
         // v2.1.0: 지니 AI 가 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 넣습니다.

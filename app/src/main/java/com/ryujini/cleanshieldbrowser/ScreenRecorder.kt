@@ -1,5 +1,6 @@
 package com.ryujini.cleanshieldbrowser
 
+import android.annotation.SuppressLint
 import android.content.ContentValues
 import android.content.Context
 import android.hardware.display.DisplayManager
@@ -278,6 +279,10 @@ class ScreenRecorder(
     }
 
     /** 앱이 내는 소리를 받아 AAC 로 부호화합니다. 안 되는 기기에서는 false(화면만 녹화). */
+    // v2.3.0: 녹화 시작 전에 화면 녹화 권한 창에서 마이크 허용을 받고, 권한이 없거나 거절되면
+    // AudioRecord 가 SecurityException 을 내는 것을 아래 try/catch 가 잡아 false(소리 없이 녹화)로
+    // 넘깁니다. 그래서 lint 의 MissingPermission 경고는 이 자리에서는 해당하지 않습니다.
+    @SuppressLint("MissingPermission")
     private fun setupAudio(): Boolean {
         if (!recordAudio) return false
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return false
