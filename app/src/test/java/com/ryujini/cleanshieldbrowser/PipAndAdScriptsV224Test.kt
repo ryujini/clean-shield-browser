@@ -45,8 +45,10 @@ class PipAndAdScriptsV224Test {
     fun inlineVideoPollAsksOnlyForAPlayingVideo() {
         val js = Scripts.INLINE_VIDEO_PLAYING
         assertTrue(js.contains("csVideos"))
-        assertTrue(js.contains("!l[i].paused"))
+        assertTrue(js.contains("!l[i].paused") || js.contains("v.paused"))
         assertTrue(js.contains("return 'P'"))
+        // 작은 미리보기·배너 영상으로 홈을 누를 때마다 작은 창이 뜨지 않게 크기를 봅니다.
+        assertTrue("화면에 충분히 크게 보이는 영상만 따집니다", js.contains("clientWidth") && js.contains("clientHeight"))
     }
 
     @Test

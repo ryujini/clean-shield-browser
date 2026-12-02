@@ -1363,10 +1363,16 @@ window.__csTtsExtract = function(){
      * 화면의 `<video>` 가 지금 재생 중인지 (v2.2.4, 요구사항 2).
      * 재생 중이면 `'P'`, 아니면 빈 문자열을 돌려줍니다. 전체화면이 아닌 인라인 영상으로
      * 홈에 나가도 작은 창(PiP)과 계속 재생으로 이어 주기 위해 앱이 2초마다 묻습니다.
+     *
+     * 화면에 충분히 크게 보이는 영상만 따집니다. 홈페이지의 작은 미리보기·배너 영상이
+     * 재생 중이라는 이유로 홈을 누를 때마다 작은 창이 튀어나오면 오히려 방해가 됩니다.
      */
     val INLINE_VIDEO_PLAYING = "(function(){try{" + CS_VIDEOS_JS +
-        "var l=csVideos();for(var i=0;i<l.length;i++){try{" +
-        "if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2)return 'P';}catch(e){}}" +
+        "var l=csVideos();for(var i=0;i<l.length;i++){try{var v=l[i];" +
+        "if(v.paused||v.ended||v.currentTime<=0.2)continue;" +
+        "if((v.clientWidth||0)<200||(v.clientHeight||0)<110)continue;" +
+        "if(v.muted&&v.currentTime<3)continue;" +
+        "return 'P';}catch(e){}}" +
         "return '';}catch(e){return '';}})();"
 
     /**
