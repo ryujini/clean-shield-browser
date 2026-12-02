@@ -53,8 +53,8 @@ import java.util.Locale
  *
  * - ▶ ⏸ · 남은 시간 · 끌어서 이동하는 막대
  * - 화면 왼쪽을 위아래로 끌면 밝기, 오른쪽을 끌면 소리 (가운데에 잠깐 안내)
- * - 두 손가락만으로 `원본 → 꽉찬화면 → 최대 8배` (v2.1.7, 요구사항 5) — 별도 배율 단추 없음
- *   · 조금 벌리면 꽉찬화면 배율에 맞춰지고, 더 벌리면 최대 8배, 오므리면 원본으로 돌아옵니다
+ * - 두 손가락만으로 `원본 → 꽉찬화면 → 최대 5배` (v2.1.7, 요구사항 5) — 별도 배율 단추 없음
+ *   · 조금 벌리면 꽉찬화면 배율에 맞춰지고, 더 벌리면 최대 5배, 오므리면 원본으로 돌아옵니다
  *   · 꽉찬화면보다 더 확대하면 한 손가락으로 끌어 이동
  * - 화면을 톡 누르면 재생/멈춤
  * - 오른쪽 위 ✕ 로 닫으면 원래 밝기로 돌아가고 재생이 멈춥니다.
@@ -118,6 +118,16 @@ class VideoPlayerDialog(
     private var skipBtn: TextView? = null
     private var speedBtn: TextView? = null
     private var playerBox: PlayerBox? = null
+
+    /** v2.3.0 (요구사항 13): 배율이 한 단계 바뀔 때 테두리를 따라 도는 흰 빛. */
+    private var lightning: LightningBorder? = null
+
+    /** v2.3.0 (요구사항 14): 왼쪽 밝기·오른쪽 볼륨 세로 막대. */
+    private var gaugeLeft: EdgeGauge? = null
+    private var gaugeRight: EdgeGauge? = null
+
+    /** v2.3.0 (요구사항 10): 처음 열 때 화면 크기에 맞춰(꽉찬화면) 크게 보여 주었는지. */
+    private var autoFillDone = false
 
     /** v2.2.2 (요구사항 3): 벌리기 시작한 배율과 그 뒤의 누적 배율(작은 떨림을 무시). */
     private var pinchStartZoom = 1f
@@ -215,6 +225,36 @@ class VideoPlayerDialog(
         }
         root.addView(texture)
 
+        // v2.3.0 (요구사항 13): 영상 테두리를 따라 흰 빛이 도는 장식. 터치는 잡지 않습니다.
+        lightning = LightningBorder(activity).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            )
+            isClickable = false
+            isFocusable = false
+        }
+        root.addView(lightning)
+
+        // v2.3.0 (요구사항 14): 왼쪽 끝 = 밝기, 오른쪽 끝 = 볼륨 세로 막대.
+        gaugeLeft = EdgeGauge(activity).apply {
+            place(Gravity.START or Gravity.CENTER_VERTICAL)
+            layoutParams = FrameLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                leftMargin = dp(2)
+                topMargin = dp(96)
+                bottomMargin = dp(96)
+            }
+        }
+        gaugeRight = EdgeGauge(activity).apply {
+            place(Gravity.END or Gravity.CENTER_VERTICAL)
+            layoutParams = FrameLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                rightMargin = dp(2)
+                topMargin = dp(96)
+                bottomMargin = dp(96)
+            }
+        }
+        root.addView(gaugeLeft)
+        root.addView(gaugeRight)
+
         // 위쪽: 제목 + ✕
         val top = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -269,10 +309,11 @@ class VideoPlayerDialog(
         }
         playBtn = TextView(activity).apply {
             text = "⏸"
-            textSize = 16f
+            textSize = 17f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(dp(8), dp(6), dp(8), dp(6))
+            includeFontPadding = false
+            setPadding(dp(9), dp(6), dp(9), dp(6))
             isClickable = true
             setOnClickListener { togglePlay() }
         }
@@ -320,7 +361,7 @@ class VideoPlayerDialog(
         controls = bar
 
         // v2.1.7 (요구사항 5): `⛶ 꽉찬화면` 단추를 없앴습니다. 두 손가락만으로
-        // 원본 → 꽉찬화면 → 최대 8배를 오갑니다.
+        // 원본 → 꽉찬화면 → 최대 5배를 오갑니다.
 
         // v2.1.3 (요청 6): 넷플릭스 스타일 `오프닝 건너뛰기`. 누르면 +40초.
         val skip = TextView(activity).apply {
@@ -365,6 +406,8 @@ class VideoPlayerDialog(
 
         // v2.1.6: 한 번 톡 = 재생/멈춤 + HUD, 두 번 톡 = 왼쪽 -10초 / 오른쪽 +10초.
         root.onSingleTap = {
+            // v2.3.0 (요구사항 20): 화면을 톡 누르면 컨트롤 바가 다시 나옵니다.
+            showControls()
             togglePlay()
             showHud(if (isPlaying()) "▶ 재생" else "⏸ 멈춤")
         }
@@ -380,10 +423,16 @@ class VideoPlayerDialog(
             setZoom(PinchZoom.duringPinchFrom(pinchStartZoom, pinchProduct))
         }
         root.onPinchEnd = {
+            val before = zoom
             val target = PinchZoom.snapTarget(zoom, fillScale)
             animateZoomTo(target)
-            showHud(zoomLabel(target))
+            // v2.3.0 (요구사항 13): 원본 ↔ 꽉찬화면처럼 한 단계 바뀔 때 문구를 조금 더 오래
+            // 남기고, 테두리에 흰 빛을 한 바퀴 돌립니다.
+            val jumped = Math.abs(target - before) > 0.35f
+            showHud(zoomLabel(target), if (jumped) 1600L else 900L)
+            if (jumped) lightning?.flash()
             pinchProduct = 1f
+            showControls()
         }
         root.onPan = { dx, dy -> panBy(dx, dy) }
         root.panAllowed = { zoom > fillScale + 0.05f }
@@ -396,16 +445,29 @@ class VideoPlayerDialog(
             val value = (if (side == GestureZones.BRIGHTNESS) startBrightness else startVolume) + ratioFromStart
             if (side == GestureZones.BRIGHTNESS) {
                 setBrightness(value)
-                showHud("☀️ 밝기 " + Math.round(value.coerceIn(0.05f, 1f) * 100) + "%")
+                // v2.3.0 (요구사항 14): 글자 대신 화면 왼쪽 끝의 세로 막대로 보여 줍니다.
+                gaugeLeft?.show(GestureZones.BRIGHTNESS, value)
             } else {
                 setVolume(value)
-                showHud("🔊 볼륨 " + Math.round(value.coerceIn(0f, 1f) * 100) + "%")
+                gaugeRight?.show(GestureZones.VOLUME, value)
             }
+            (if (side == GestureZones.BRIGHTNESS) gaugeLeft else gaugeRight)?.alpha = 1f
         }
         root.onAdjustStart = { side ->
             startBrightness = currentBrightness()
             startVolume = currentVolume()
-            if (side == GestureZones.BRIGHTNESS) hideControlsBriefly() else hideControlsBriefly()
+            showControls()
+            if (side == GestureZones.BRIGHTNESS) {
+                gaugeLeft?.show(GestureZones.BRIGHTNESS, startBrightness)
+            } else {
+                gaugeRight?.show(GestureZones.VOLUME, startVolume)
+            }
+        }
+        root.onAdjustEnd = {
+            // 손을 뗀 뒤 잠깐 뒤에 막대를 사라지게 합니다(멈춰 있을 때만).
+            gaugeLeft?.let { if (it.visibility == View.VISIBLE) it.hideSoon() else Unit }
+            gaugeRight?.let { if (it.visibility == View.VISIBLE) it.hideSoon() else Unit }
+            scheduleHideControls()
         }
 
         Skin.skin(root)
@@ -516,6 +578,15 @@ class VideoPlayerDialog(
                 } catch (t: Throwable) {
                 }
                 applyFit()
+                // v2.3.0 (요구사항 10): 처음 열 때 "작게" 보이지 않게, 화면 크기에 맞춘
+                // 꽉찬화면 배율로 시작합니다. (두 손가락으로 원본까지 줄일 수 있습니다.)
+                if (!autoFillDone) {
+                    autoFillDone = true
+                    if (fillScale > 1.02f) {
+                        zoom = fillScale
+                        applyZoom()
+                    }
+                }
                 val total = try {
                     prepared0.duration
                 } catch (t: Throwable) {
@@ -878,14 +949,33 @@ class VideoPlayerDialog(
         try {
             topBar?.visibility = bar
             controls?.visibility = bar
+            gaugeLeft?.visibility = View.GONE
+            gaugeRight?.visibility = View.GONE
+            lightning?.visibility = if (isInPip) View.GONE else View.VISIBLE
         } catch (t: Throwable) {
         }
         if (isInPip) {
+            handler.removeCallbacks(hideControls)
             try {
                 skipBtn?.visibility = View.GONE
                 hud?.visibility = View.GONE
             } catch (t: Throwable) {
             }
+            // v2.3.0 (요구사항 18): 작은 창에서는 검은 띠 없이 영상이 창을 꽉 채웁니다.
+            // (창 비율을 영상 비율로 맞춰 두었으므로, 늘리면 여백이 남지 않습니다.)
+            try {
+                val lp = texture?.layoutParams as? FrameLayout.LayoutParams
+                if (lp != null) {
+                    lp.width = ViewGroup.LayoutParams.MATCH_PARENT
+                    lp.height = ViewGroup.LayoutParams.MATCH_PARENT
+                    texture?.layoutParams = lp
+                }
+            } catch (t: Throwable) {
+            }
+        } else {
+            // 돌아오면 원래의 "비율 지켜 맞춤"으로 되돌립니다.
+            handler.post { applyFit() }
+            showControls()
         }
     }
 
@@ -919,18 +1009,74 @@ class VideoPlayerDialog(
         fillScale = PinchZoom.fillScaleFor(boxW, boxH, aspect)
     }
 
+    /**
+     * v2.3.0 (요구사항 20): 재생 중에 아무것도 만지지 않으면 컨트롤 바(위 제목·✕, 아래 막대)를
+     * 스르르 감춥니다. 손이 닿으면 다시 나오고, 그때부터 3.5초를 다시 셉니다.
+     * 일시정지·PiP·포커스 녹화 중에는 감추지 않습니다.
+     */
+    private fun scheduleHideControls() {
+        handler.removeCallbacks(hideControls)
+        if (inPip || focusRecording) return
+        handler.postDelayed(hideControls, 3500L)
+    }
+
+    private val hideControls = Runnable {
+        if (inPip || focusRecording) return@Runnable
+        if (!isPlaying()) return@Runnable
+        try {
+            topBar?.let { bar ->
+                bar.animate().cancel()
+                bar.animate().alpha(0f).setDuration(220).withEndAction(Runnable {
+                    if (bar.alpha < 0.05f) bar.visibility = View.GONE
+                }).start()
+            }
+            controls?.let { bar ->
+                bar.animate().cancel()
+                bar.animate().alpha(0f).setDuration(220).withEndAction(Runnable {
+                    if (bar.alpha < 0.05f) bar.visibility = View.GONE
+                }).start()
+            }
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 위·아래 컨트롤을 다시 보여 주고, 3.5초 뒤 감출 시계를 새로 셉니다. */
+    private fun showControls() {
+        try {
+            topBar?.let { bar ->
+                bar.animate().cancel()
+                bar.visibility = View.VISIBLE
+                bar.alpha = 1f
+            }
+            controls?.let { bar ->
+                bar.animate().cancel()
+                bar.visibility = View.VISIBLE
+                bar.alpha = 1f
+            }
+        } catch (t: Throwable) {
+        }
+        scheduleHideControls()
+    }
+
     private fun hideControlsBriefly() {
-        controls?.animate()?.alpha(1f)?.setDuration(120)?.start()
+        showControls()
     }
 
     /**
      * 배율을 바꾸고 영상을 다시 그립니다 (v2.1.2).
-     * 1배로 돌아가면 끌어 둔 위치도 처음으로 돌립니다. 최대 8배.
+     * 1배로 돌아가면 끌어 둔 위치도 처음으로 돌립니다. 최대 5배.
      */
     private fun setZoom(value: Float) {
         zoom = PinchZoom.clamp(value)
+        // v2.3.0 (요구사항 12): 꽉찬화면 이하에서는 끌어 옮기지 않습니다(그 배율에서는 한 손가락
+        // 이동이 막혀 있음). 핀치 도중 손가락 중심이 아래로 움직여 영상이 밀려 내려가던 값도
+        // 여기서 0으로 돌려, 손을 떼면 영상이 제자리(가운데)에 오게 합니다.
+        val movable = fillScale + 0.05f
         if (zoom <= 1.02f) {
             zoom = 1f
+            transX = 0f
+            transY = 0f
+        } else if (zoom <= movable) {
             transX = 0f
             transY = 0f
         }
@@ -956,7 +1102,7 @@ class VideoPlayerDialog(
         anim.duration = 200L
         anim.interpolator = android.view.animation.DecelerateInterpolator()
         anim.addUpdateListener { value ->
-            zoom = (value.animatedValue as Float).coerceIn(1f, 8f)
+            zoom = (value.animatedValue as Float).coerceIn(1f, PinchZoom.MAX_SCALE)
             applyZoom()
         }
         anim.addListener(object : android.animation.AnimatorListenerAdapter() {
@@ -1010,12 +1156,12 @@ class VideoPlayerDialog(
         return x >= view.left && x <= view.right && y >= view.top && y <= view.bottom
     }
 
-    private fun showHud(text: String) {
+    private fun showHud(text: String, durationMs: Long = 900L) {
         val label = hud ?: return
         label.text = text
         label.visibility = View.VISIBLE
         handler.removeCallbacks(hideHud)
-        handler.postDelayed(hideHud, 900)
+        handler.postDelayed(hideHud, durationMs)
     }
 
     private val hideHud = Runnable {
@@ -1103,6 +1249,12 @@ class VideoPlayerDialog(
         try {
             val controller = WindowInsetsControllerCompat(activity.window, activity.window.decorView)
             controller.show(WindowInsetsCompat.Type.systemBars())
+            // v2.3.0 (요구사항 3): 밝은 테마에서 하단 단추 아이콘이 보이도록 색을 되돌립니다.
+            val dark = Skin.dark(activity)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+            activity.window.statusBarColor = Skin.bar(activity)
+            activity.window.navigationBarColor = Skin.barSoft(activity)
         } catch (t: Throwable) {
         }
     }
@@ -1134,6 +1286,7 @@ class VideoPlayerDialog(
         handler.removeCallbacks(ticker)
         handler.removeCallbacks(hideHud)
         handler.removeCallbacks(skipHide)
+        handler.removeCallbacks(hideControls)
         if (root != null) {
             // v2.1.8 (요구사항 4): 닫힐 때도 흐려지며 조금 작아진 뒤 사라집니다.
             val parent = root.parent as? ViewGroup
@@ -1177,13 +1330,15 @@ class VideoPlayerDialog(
 
     private fun dp(value: Int): Int = Skin.dp(activity, value)
 
+    /** v2.3.0 (요구사항 17): 아래 막대의 단추는 모두 같은 글자 크기·같은 여백을 씁니다. */
     private fun barButton(label: String, action: () -> Unit): TextView {
         return TextView(activity).apply {
             text = label
-            textSize = 11f
+            textSize = 12f
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
-            setPadding(dp(6), dp(7), dp(6), dp(7))
+            includeFontPadding = false
+            setPadding(dp(7), dp(8), dp(7), dp(8))
             isClickable = true
             setOnClickListener { action() }
         }

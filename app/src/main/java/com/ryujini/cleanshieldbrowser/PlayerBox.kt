@@ -66,6 +66,9 @@ class PlayerBox(context: Context) : FrameLayout(context) {
     /** 밝기·소리 조절값. 두 번째 값은 시작점에서 움직인 비율(-1 ~ 1, 위로 끌면 +). */
     var onAdjust: ((Int, Float) -> Unit)? = null
 
+    /** v2.3.0 (요구사항 14): 밝기·소리 조절 손짓이 끝났을 때 (막대를 감추는 데 씁니다). */
+    var onAdjustEnd: (() -> Unit)? = null
+
     /** 이 자리가 ✕·재생 막대·배율 단추처럼 재생 창의 부품 위인지. */
     var onOverlay: ((Float, Float) -> Boolean)? = null
 
@@ -278,6 +281,11 @@ class PlayerBox(context: Context) : FrameLayout(context) {
                     // 밝기·소리를 바꾸던 손짓은 톡으로 보지 않습니다.
                     side = 0
                     dragging = false
+                    // v2.3.0 (요구사항 14): 막대를 잠깐 뒤에 감추도록 알립니다.
+                    try {
+                        onAdjustEnd?.invoke()
+                    } catch (t: Throwable) {
+                    }
                     return
                 }
                 if (dragging) {

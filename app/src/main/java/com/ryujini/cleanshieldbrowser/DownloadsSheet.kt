@@ -132,54 +132,60 @@ class DownloadsSheet(
     private fun showSheet() {
         val body = LinearLayout(activity).apply { orientation = LinearLayout.VERTICAL }
 
-        // 위쪽: ⬆ 상위 · 경로(breadcrumb) · 📱 폰 영상
+        // ── v2.3.0 (요구사항 22): 탐색기 머리를 세 줄로 정리했습니다.
+        //  1줄: 지금 위치(경로) — 크게, 왼쪽에 ⬆(한 단계 위). 경로를 누르면 바로 그 폴더로 갑니다.
+        //  2줄: 하는 일 — ➕ 새 폴더 · 🔀 정렬 · 🕒 최근영상 · 📱 폰 영상
+        //  3줄: 보관함 탭 — 화면 폭을 정확히 반으로 나눈 붙임 단추
         val top = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
         }
-        upButton = chip("⬆ 상위") { goUp() }
+        upButton = chip("⬆") { goUp() }
+        upButton.textSize = 14f
+        upButton.setPadding(Skin.dp(activity, 11), Skin.dp(activity, 5), Skin.dp(activity, 11), Skin.dp(activity, 5))
         top.addView(upButton)
         crumbLabel = TextView(activity).apply {
             text = "🏠 전체"
-            textSize = 13.5f
+            textSize = 15f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Skin.text(activity))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.START
-            setPadding(Skin.dp(activity, 8), Skin.dp(activity, 8), Skin.dp(activity, 4), Skin.dp(activity, 8))
+            setPadding(Skin.dp(activity, 6), Skin.dp(activity, 6), Skin.dp(activity, 4), Skin.dp(activity, 6))
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             isClickable = true
             setOnClickListener { showPathJump() }
         }
         top.addView(crumbLabel)
-        // v2.1.6 (요청 2): 🕒 최근 본 영상. 누르면 최근에 본 영상 목록이 열립니다.
-        // v2.1.8 (요구사항 3): 아이콘만 있던 단추에 `최근영상` 이름을 붙였습니다.
-        top.addView(chip("🕒 최근영상") { showRecentVideos() })
-        if (onPickPhoneVideo != null) {
-            // v2.1.7 (요구사항 4): 누르면 이 목록 창을 확실히 닫고 나서 파일 선택기를 엽니다.
-            top.addView(chip("📱 폰 영상") { pickPhoneVideo() })
-        }
         body.addView(top)
 
-        // 둘째 줄: ➕ 새 폴더 · 🔀 정렬 · 보관함 탭
         val tools = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
             gravity = Gravity.CENTER_VERTICAL
-            setPadding(0, Skin.dp(activity, 2), 0, Skin.dp(activity, 6))
+            setPadding(0, Skin.dp(activity, 4), 0, Skin.dp(activity, 8))
         }
         tools.addView(chip("➕ 새 폴더") { askNewFolder() })
         sortButton = chip("🔀 최신순") { askSort() }
         tools.addView(sortButton)
+        // v2.1.6 (요청 2): 🕒 최근 본 영상. 누르면 최근에 본 영상 목록이 열립니다.
+        tools.addView(chip("🕒 최근영상") { showRecentVideos() })
+        if (onPickPhoneVideo != null) {
+            // v2.1.7 (요구사항 4): 누르면 이 목록 창을 확실히 닫고 나서 파일 선택기를 엽니다.
+            tools.addView(chip("📱 폰 영상") { pickPhoneVideo() })
+        }
         body.addView(tools)
 
         val tabs = LinearLayout(activity).apply {
             orientation = LinearLayout.HORIZONTAL
-            setPadding(0, 0, 0, Skin.dp(activity, 8))
+            setPadding(0, 0, 0, Skin.dp(activity, 10))
         }
         publicTab = tab("📁 일반 보관함") { switchVault(DownloadLibrary.VAULT_PUBLIC) }
-        lockedTab = tab("🔒 잠금 보관함") { switchVault(DownloadLibrary.VAULT_LOCKED) }
+        val locked = tab("🔒 잠금 보관함") { switchVault(DownloadLibrary.VAULT_LOCKED) }
+        lockedTab = locked
+        // 붙임 단추처럼 보이게 마지막 칸의 오른쪽 여백을 없앱니다.
+        (locked.layoutParams as? LinearLayout.LayoutParams)?.rightMargin = 0
         tabs.addView(publicTab)
-        tabs.addView(lockedTab)
+        tabs.addView(locked)
         body.addView(tabs)
 
         // v2.1.7 (요구사항 3): 여러 파일을 동시에 받는 모습을 목록 맨 위에 보여 줍니다.
@@ -203,8 +209,8 @@ class DownloadsSheet(
 
         val footer = TextView(activity).apply {
             // v2.1.8 (요구사항 2): 받은 파일·녹화는 앱 보관함에 있어 갤러리·내 파일에 안 보입니다.
-            // 필요한 파일만 📤 폰으로 내보내기 로 공용 폴더에 내보낼 수 있습니다.
-            text = "🗂 폰의 Download 폴더 열기 · 보관함 파일은 갤러리에 안 보여요 (📤 로 내보내기)"
+            // 필요한 파일만 📲 폰으로 내보내기 로 공용 폴더에 내보낼 수 있습니다.
+            text = "🗂 폰의 Download 폴더 열기"
             textSize = 12f
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(Skin.ACCENT)
@@ -219,7 +225,7 @@ class DownloadsSheet(
             title = "⬇ 다운로드 탐색기",
             content = body,
             buttons = listOf(DlgButton("닫기")),
-            maxHeightFraction = 0.84f,
+            maxHeightFraction = 0.94f,
             onDismiss = { dialog = null }
         )
         reload()
@@ -964,8 +970,8 @@ class DownloadsSheet(
         val items = listOf(
             "📂 열기" to { enterFolder(path) },
             "✏️ 이름 바꾸기" to { renameFolderFlow(path) },
-            "📁 다른 폴더로 이동" to { moveFolderFlow(path) },
-            "🗑️ 폴더 지우기" to { confirmDeleteFolder(path) }
+            "📁 이동" to { moveFolderFlow(path) },
+            "🗑️ 삭제" to { confirmDeleteFolder(path) }
         )
         menu = actionMenu(DownloadLibrary.nameOf(path), items) { menu?.dismiss() }
     }
@@ -1297,15 +1303,16 @@ class DownloadsSheet(
     private fun menuForPublic(file: DownloadedFile) {
         var menu: AlertDialog? = null
         val items = ArrayList<Pair<String, () -> Unit>>()
+        // v2.3.0 (요구사항 11): ⋮ 메뉴 글자를 짧고 같은 길이로 맞췄습니다.
         items.add("📂 열기" to { openPublic(file) })
         items.add("📤 공유" to { sharePublic(file) })
         // v2.1.8 (요구사항 2): 앱 보관함 파일은 사용자가 원할 때만 폰(갤러리·내 파일)으로 내보냅니다.
-        if (file.private) items.add("📤 폰으로 내보내기" to { exportToPhone(file) })
+        if (file.private) items.add("📲 폰으로 내보내기" to { exportToPhone(file) })
         items.add("📁 이동" to { moveFileFlow(keyOf(file), file.name) })
         items.add("✏️ 이름 바꾸기" to { renamePublic(file) })
-        items.add("🔒 4자리 비밀번호로 잠금" to { lockFile(file) })
+        items.add("🔒 잠그기" to { lockFile(file) })
         items.add("🗑️ 삭제" to { confirmDeletePublic(file) })
-        menu = actionMenu(file.name, items) { menu?.dismiss() }
+        menu = actionMenu(shortTitle(file.name), items) { menu?.dismiss() }
     }
 
     /** 📤 폰으로 내보내기 (v2.1.8, 요구사항 2) — 보관함 원본은 그대로 두고 공용 Download 로 사본을 냅니다. */
@@ -1333,10 +1340,10 @@ class DownloadsSheet(
             "📤 공유" to { shareLocked(item) },
             "📁 이동" to { moveFileFlow(item.name, item.name) },
             "✏️ 이름 바꾸기" to { renameLocked(item) },
-            "🔓 잠금 해제" to { unlockFile(item) },
+            "🔓 잠금 풀기" to { unlockFile(item) },
             "🗑️ 삭제" to { confirmDeleteLocked(item) }
         )
-        menu = actionMenu(item.name, items) { menu?.dismiss() }
+        menu = actionMenu(shortTitle(item.name), items) { menu?.dismiss() }
     }
 
     // ---------------------------------------------------------------- 이름 바꾸기
@@ -1433,6 +1440,10 @@ class DownloadsSheet(
         focusInput(input, dialog)
     }
 
+    /** 메뉴 제목에 쓰는 파일 이름 — 너무 길면 가운데를 줄입니다(v2.3.0, 요구사항 11). */
+    private fun shortTitle(name: String): String =
+        if (name.length <= 26) name else name.take(14) + "…" + name.takeLast(9)
+
     /** 줄을 길게 눌렀거나 ⋯ 를 눌렀을 때 뜨는 동작 목록. */
     private fun actionMenu(
         title: String,
@@ -1443,10 +1454,16 @@ class DownloadsSheet(
         for ((index, item) in items.withIndex()) {
             if (index > 0) box.addView(divider())
             val row = TextView(activity).apply {
+                // v2.3.0 (요구사항 11): 모든 줄을 같은 글자 크기·같은 높이로 그립니다.
                 text = item.first
-                textSize = 14f
+                textSize = 14.5f
+                includeFontPadding = false
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                gravity = Gravity.CENTER_VERTICAL
+                minHeight = Skin.dp(activity, 48)
                 setTextColor(Skin.text(activity))
-                setPadding(Skin.dp(activity, 4), Skin.dp(activity, 13), Skin.dp(activity, 4), Skin.dp(activity, 13))
+                setPadding(Skin.dp(activity, 6), Skin.dp(activity, 0), Skin.dp(activity, 6), Skin.dp(activity, 0))
                 isClickable = true
                 setOnClickListener {
                     dismissMenu()

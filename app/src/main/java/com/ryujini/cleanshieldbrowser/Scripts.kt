@@ -453,8 +453,19 @@ object Scripts {
                 try{
                   Object.defineProperty(xhr, 'responseText', { configurable: true, get: function(){ return fixed; } });
                 }catch(e){}
+                // v2.3.0 (요구사항 2·8): responseType 이 'json' 인 호출에 **문자열**을 돌려주면
+                // 유튜브 스크립트가 .playabilityStatus 를 읽다가 멈춰 하얀 화면이 됩니다.
+                // 그런 호출에는 원래 형식(객체)으로 돌려줍니다.
                 try{
-                  Object.defineProperty(xhr, 'response', { configurable: true, get: function(){ return fixed; } });
+                  Object.defineProperty(xhr, 'response', {
+                    configurable: true,
+                    get: function(){
+                      try{
+                        if(xhr.responseType === 'json') return JSON.parse(fixed);
+                      }catch(e){}
+                      return fixed;
+                    }
+                  });
                 }catch(e){}
               }catch(e){}
             }, true);
@@ -489,6 +500,11 @@ object Scripts {
         if(player && player.args && player.args.player_response){
           dropOwn(player.args.player_response);
         }
+      }catch(e){}
+      // v2.3.0 (요구사항 8): 첫 화면 정보(ytInitialData)에 섞여 오는 광고 칸도 걷어 냅니다.
+      try{
+        var data = window.ytInitialData;
+        if(data){ dropOwn(data); }
       }catch(e){}
       if(ticks >= 30){ clearInterval(timer); }
     }, 1000);
@@ -690,6 +706,16 @@ object Scripts {
           }catch(e){}
           try{ if(v.paused){ v.play(); } }catch(e){}
         }
+        // v2.3.0 (요구사항 8): 광고가 떠 있으면 끝까지 밀어 바로 본 영상으로 넘깁니다.
+        // (광고 길이를 모르는 라이브 광고는 건드리지 않습니다.)
+        try{
+          var vv = q('video');
+          if(vv && isFinite(vv.duration) && vv.duration > 0 && vv.duration < 90){
+            if(vv.currentTime < vv.duration - 0.3){ vv.currentTime = vv.duration; }
+            var pr = vv.play();
+            if(pr && pr.catch) pr.catch(function(){});
+          }
+        }catch(e){}
         clickAll('.ytp-ad-skip-button');
         clickAll('.ytp-ad-skip-button-modern');
         clickAll('.ytp-skip-ad-button');
@@ -1449,8 +1475,17 @@ window.__csTtsExtract = function(){
         "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0){v=l[i];break;}}catch(e){}}" +
         "if(!v)return '';" +
         "window.__jiniCinemaVideo=v;" +
-        "try{if(v.requestFullscreen){v.requestFullscreen();}else if(v.webkitRequestFullscreen){v.webkitRequestFullscreen();}}catch(e){}" +
-        "return 'F';}catch(e){return '';}})();"
+        // v2.3.0 (요구사항 6): 유튜브는 <video> 가 아니라 플레이어 상자에 전체화면을 청해야
+        // 컨트롤까지 함께 커집니다. 영상 → 유튜브 플레이어 상자 → 문서 순서로 시도합니다.
+        "function fs(el){try{if(!el)return false;" +
+        "if(el.requestFullscreen){el.requestFullscreen();return true;}" +
+        "if(el.webkitRequestFullscreen){el.webkitRequestFullscreen();return true;}" +
+        "}catch(e){}return false;}" +
+        "if(fs(v))return 'F';" +
+        "var box=null;try{box=document.querySelector('.html5-video-player, ytd-player, .html5-main-video');}catch(e){box=null;}" +
+        "if(fs(box))return 'F';" +
+        "if(fs(document.documentElement))return 'F';" +
+        "return '';}catch(e){return '';}})();"
 
     /**
      * 페이지가 전체화면을 거절했을 때의 대신 방법 (v2.2.2, 요구사항 5):
@@ -1542,6 +1577,17 @@ window.__csTtsExtract = function(){
         "try{v.controls=true;}catch(e){}" +
         "if(" + (if (resume) "true" else "false") + "){try{if(v.paused)v.play();}catch(e){}}" +
         "return 'C';}catch(e){return '';}})();"
+
+    /**
+     * v2.3.0 (요구사항 7): 웹 전체화면 영상이 작은 창(PiP)으로 넘어갔을 때, 페이지가 스스로
+     * 멈춘 영상을 다시 재생시킵니다(모양은 건드리지 않습니다 — 전체화면 뷰가 그대로 보임).
+     */
+    val RESUME_VIDEO = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();if(!l.length)return '';" +
+        "for(var i=0;i<l.length;i++){try{var v=l[i];" +
+        "if(v.paused&&!v.ended&&(v.currentTime>0||v.autoplay)){" +
+        "var p=v.play();if(p&&p.catch)p.catch(function(){});}}catch(e){}}" +
+        "return 'R';}catch(e){return '';}})();"
 
     /**
      * PiP 안에서 영상이 멈추지 않고 고정 화면도 유지되게 1초마다 확인합니다 (v2.2.4).

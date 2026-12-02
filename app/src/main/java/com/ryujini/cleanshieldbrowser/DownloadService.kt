@@ -78,6 +78,21 @@ class DownloadService : Service() {
             enqueue(ctx, url, page, userAgent, cookie, name, KIND_DIRECT)
         }
 
+        /**
+         * v2.3.0 (공통 요구사항 1): 외부 인터넷 연결을 끌 때 하던 내려받기를 모두 멈춥니다.
+         * 서비스를 종료하고, 장부의 진행 중 칸은 "멈춤"으로 굳혀 둡니다.
+         */
+        fun stopAll(ctx: Context) {
+            try {
+                ctx.stopService(Intent(ctx, DownloadService::class.java))
+            } catch (t: Throwable) {
+            }
+            try {
+                DownloadCenter.failActive(NetGate.offMessage())
+            } catch (t: Throwable) {
+            }
+        }
+
         fun isMultiThreadOn(ctx: Context): Boolean {
             return try {
                 ctx.getSharedPreferences("clean_shield", Context.MODE_PRIVATE)
@@ -608,11 +623,21 @@ class DownloadService : Service() {
      */
     private fun save(tmp: File, displayName: String, mime: String): String? {
         return try {
-            PrivateStore.importFile(this, tmp, displayName, recording = false)
+            // v2.3.0 (요구사항 9): 영상이 아닌 파일(음악·압축·문서·이미지 등)은 폰의 **공용
+            // Download 폴더**에 그대로 저장합니다. 그래야 폰의 파일 탐색기·음악 앱에서 바로 보입니다.
+            // 영상은 지금처럼 앱 보관함(비공개)으로 가고, 필요할 때 📲 로 내보냅니다.
+            if (isVideoName(displayName) || mime.startsWith("video/", ignoreCase = true)) {
+                PrivateStore.importFile(this, tmp, displayName, recording = false)
+            } else {
+                PrivateStore.saveToPublicDownloads(this, tmp, displayName, mime)
+            }
         } catch (t: Throwable) {
             null
         }
     }
+
+    /** 저장된 이름이 영상 파일인지 (영상이면 앱 보관함, 아니면 공용 Download). */
+    private fun isVideoName(name: String): Boolean = VideoPlayerDialog.isVideoFile(name)
 
     // ---------------------------------------------------------------- notifications
 
@@ -699,9 +724,15 @@ class DownloadService : Service() {
             val pending = PendingIntent.getActivity(
                 this, 1, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
             )
+            // v2.3.0 (요구사항 9): 영상이 아닌 파일은 공용 Download 폴더에 저장했다고 알리고,
+            // 알림을 누르면 앱 안 목록(거기서 🗂 폰 폴더로 이동)이 열립니다.
+            val toPublic = !isVideoName(savedName)
             val notification = Notification.Builder(this, CHANNEL_ID)
                 .setContentTitle("다운로드 완료")
-                .setContentText(savedName + " · 앱 다운로드 목록에 저장했어요")
+                .setContentText(
+                    savedName + " · " + if (toPublic) "폰의 Download 폴더에 저장했어요"
+                    else "앱 다운로드 목록에 저장했어요"
+                )
                 .setSmallIcon(android.R.drawable.stat_sys_download_done)
                 .setAutoCancel(true)
                 .setContentIntent(pending)

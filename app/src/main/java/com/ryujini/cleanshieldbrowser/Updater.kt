@@ -307,6 +307,9 @@ object Updater {
      *  - 30분 안에 확인한 적이 있으면 다시 확인하지 않습니다(앱을 자주 켜도 GitHub 를 두드리지 않게).
      */
     fun autoCheck(context: Context, currentVersion: String = BuildConfig.VERSION_NAME) {
+        // v2.3.0 (공통 요구사항 2): 외부 인터넷 연결이 꺼져 있으면 새 버전을 확인하지 않습니다.
+        // (미리 받아 둔 APK 가 있으면 그것만 알려 줍니다 — 그것도 인터넷이 켜졌을 때만입니다.)
+        if (!NetGate.allowed(context)) return
         // 1) 이미 받아 둔, 지금보다 새 버전이 있으면 바로 알림창.
         val cached = cachedNewerVersion(context, currentVersion)
         if (cached != null) {
@@ -316,6 +319,7 @@ object Updater {
         if (System.currentTimeMillis() - lastCheckedAt(context) < AUTO_CHECK_INTERVAL_MS) return
         fetchLatest { info, _ ->
             if (info == null) return@fetchLatest
+            if (!NetGate.allowed(context)) return@fetchLatest
             markCheckedNow(context)
             if (!isNewer(info.version, currentVersion)) return@fetchLatest
             if (skippedVersion(context) == info.version) return@fetchLatest

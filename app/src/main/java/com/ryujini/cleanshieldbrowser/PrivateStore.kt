@@ -203,6 +203,86 @@ object PrivateStore {
         return target
     }
 
+    // ------------------------------------------------------------- 영상 아닌 파일 → 공용 Download
+
+    /**
+     * v2.3.0 (요구사항 9): 영상이 아닌 파일(음원·압축·문서·이미지 등)을 폰의 **공용 Download 폴더**에
+     * 바로 저장합니다. 폰의 '내 파일'·음악 앱에서 바로 보이고, 앱 다운로드 탐색기에서도 보입니다.
+     *
+     * 저장에 성공하면 화면에 보일 이름을, 실패하면 null 을 돌려줍니다.
+     */
+    fun saveToPublicDownloads(context: Context, source: File, name: String, mime: String): String? {
+        val type = mime.ifBlank { mimeOf(name).ifBlank { "application/octet-stream" } }
+        val target = uniquePublicName(context, name)
+        var inserted: Uri? = null
+        val ok = try {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, target)
+                put(MediaStore.MediaColumns.MIME_TYPE, type)
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            inserted = context.contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+            val uri = inserted ?: return null
+            context.contentResolver.openOutputStream(uri)?.use { out ->
+                source.inputStream().use { input -> input.copyTo(out, 64 * 1024) }
+            }
+            val done = ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }
+            context.contentResolver.update(uri, done, null, null)
+            true
+        } catch (t: Throwable) {
+            false
+        }
+        if (!ok) {
+            try {
+                inserted?.let { context.contentResolver.delete(it, null, null) }
+            } catch (t: Throwable) {
+            }
+            try {
+                source.delete()
+            } catch (t: Throwable) {
+            }
+            return null
+        }
+        // 앱 탐색기에서도 볼 수 있도록 사본을 보관함에 남겨 둡니다.
+        try {
+            importFile(context, source, target, recording = false)
+        } catch (t: Throwable) {
+        }
+        try {
+            source.delete()
+        } catch (t: Throwable) {
+        }
+        return target
+    }
+
+    /** 같은 이름이 공용 Download 에 있으면 `이름 (2).확장자` 로 피합니다. */
+    private fun uniquePublicName(context: Context, name: String): String {
+        val base = name.substringBeforeLast('.', name)
+        val ext = name.substringAfterLast('.', "")
+        var candidate = name
+        var n = 2
+        while (n < 50 && publicNameExists(context, candidate)) {
+            candidate = base + " (" + n + ")" + if (ext.isBlank()) "" else "." + ext
+            n++
+        }
+        return candidate
+    }
+
+    private fun publicNameExists(context: Context, name: String): Boolean {
+        return try {
+            val projection = arrayOf(MediaStore.MediaColumns._ID)
+            val selection = MediaStore.MediaColumns.DISPLAY_NAME + "=? AND " +
+                MediaStore.MediaColumns.RELATIVE_PATH + " LIKE ?"
+            val args = arrayOf(name, Environment.DIRECTORY_DOWNLOADS + "%")
+            context.contentResolver.query(
+                MediaStore.Downloads.EXTERNAL_CONTENT_URI, projection, selection, args, null
+            )?.use { cursor -> cursor.count > 0 } ?: false
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
     /** 화면 녹화가 쓸 빈 파일 이름(지니녹화_20261130_213700.mp4). */
     fun recordingName(now: Long = System.currentTimeMillis()): String {
         val stamp = try {

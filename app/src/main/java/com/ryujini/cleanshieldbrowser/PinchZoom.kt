@@ -1,14 +1,14 @@
 package com.ryujini.cleanshieldbrowser
 
 /**
- * 두 손가락만으로 `원본 → 꽉찬화면 → 최대 8배` 를 오가는 배율 규칙 (v2.1.7, 요구사항 5).
+ * 두 손가락만으로 `원본 → 꽉찬화면 → 최대 5배` 를 오가는 배율 규칙 (v2.1.7, 요구사항 5).
  *
  * v2.1.6 까지는 구석에 `⛶ 꽉찬화면` 단추를 두어 눌러서 배율을 돌렸습니다. v2.1.7 부터는
  * 그 단추를 없애고, **손가락을 벌리고 오므리는 것만으로** 세 단계를 오갑니다.
  *
  *  - 1.0배(원본)에서 조금 벌리면 → 꽉찬화면 배율([fillScale])에 딱 맞춰집니다.
- *  - 꽉찬화면에서 더 벌리면 → 그 배율 그대로 최대 8배까지 커집니다.
- *  - 8배에서 오므리면 → 꽉찬화면에서 한 번 잠깐 멈춘 듯 맞춰지고, 더 오므리면 1.0배로 돌아옵니다.
+ *  - 꽉찬화면에서 더 벌리면 → 그 배율 그대로 최대 5배까지 커집니다.
+ *  - 5배에서 오므리면 → 꽉찬화면에서 한 번 잠깐 멈춘 듯 맞춰지고, 더 오므리면 1.0배로 돌아옵니다.
  *
  * 손을 떼는 순간 어디에 맞출지는 [snapTarget] 이 정합니다. 배율 계산만 하는 순수 함수라
  * 기기 없이 단위 테스트로도 그대로 확인할 수 있습니다. (PlayerBoxTouchTest)
@@ -16,7 +16,12 @@ package com.ryujini.cleanshieldbrowser
 object PinchZoom {
 
     const val MIN_SCALE = 1f
-    const val MAX_SCALE = 8f
+
+    /**
+     * v2.3.0 (요구사항 16): 최대 확대 배율을 8배 → **5배**로 낮췄습니다.
+     * 8배는 손가락으로 맞추기 어렵고 영상이 흐려지기만 해서, 5배면 충분합니다.
+     */
+    const val MAX_SCALE = 5f
 
     /** 원본으로 볼지 꽉찬화면으로 볼지 가르는 경계 비율 (꽉찬화면 배율까지의 55%). */
     private const val TO_ORIGINAL = 0.55f
@@ -82,7 +87,7 @@ object PinchZoom {
         val fill = fillScale.coerceIn(1.05f, MAX_SCALE)
         return when {
             z <= 1.02f -> "원본 크기"
-            z >= MAX_SCALE - 0.1f -> "×8 최대"
+            z >= MAX_SCALE - 0.1f -> "×" + Math.round(MAX_SCALE) + " 최대"
             Math.abs(z - fill) < 0.05f -> "꽉찬화면"
             else -> "×" + String.format(java.util.Locale.KOREA, "%.1f", z)
         }

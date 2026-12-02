@@ -91,6 +91,21 @@ object DownloadCenter {
 
     fun activeCount(): Int = synchronized(lock) { jobs.values.count { it.isActive() } }
 
+    /**
+     * v2.3.0 (공통 요구사항 1): 외부 인터넷 연결을 끄면 하던 내려받기를 모두 멈춥니다.
+     * 지금 내려받던 줄은 "멈춤"으로 표시해, 목록에서 왜 멈췄는지 볼 수 있게 합니다.
+     */
+    fun failActive(note: String) {
+        synchronized(lock) {
+            for (job in jobs.values) {
+                if (job.isActive()) {
+                    job.state = STATE_FAILED
+                    job.note = note
+                }
+            }
+        }
+    }
+
     /** 화면에서 다 본 끝난 줄을 지웁니다. */
     fun clearFinished() {
         synchronized(lock) {

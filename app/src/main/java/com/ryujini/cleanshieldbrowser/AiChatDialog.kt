@@ -57,7 +57,7 @@ class AiChatDialog(
     private var messages = JSONArray()
     /** 지금 대화의 전체 메시지(저장되는 것). `messages` 는 여기서 최근 20개만 골라 서버로 보냅니다. */
     private var threadMessages = JSONArray()
-    private var modelName = DEFAULT_MODEL
+    private var modelName = AiSettings.BASIC_MODEL
 
     private var dialog: Dialog? = null
     private var bubbleBox: LinearLayout? = null
@@ -91,12 +91,15 @@ class AiChatDialog(
         .readTimeout(45, TimeUnit.SECONDS)
         .build()
 
-    /** CI secret 에서 빌드할 때 넣어 준 Google Gemini 키 (없으면 빈 문자열). */
-    private val geminiKey: String = try {
-        BuildConfig.GEMINI_API_KEY.trim()
-    } catch (t: Throwable) {
-        ""
-    }
+    /**
+     * 지금 쓸 Gemini 키 (v2.3.0, 요구사항 1).
+     * 설정에서 넣은 사용자 키가 먼저이고, 비어 있으면 앱에 심어 둔 개발자 키입니다.
+     * 설정에서 키를 바꾸면 이 창을 다시 열지 않아도 다음 질문부터 바로 새 키를 씁니다.
+     */
+    private fun geminiKey(): String = AiSettings.geminiKey(activity)
+
+    /** 앱의 AI 갈래가 제미나이 API 인지. (기본이면 무료 AI 로 답합니다.) */
+    private fun geminiMode(): Boolean = AiSettings.mode(activity) == AiSettings.MODE_GEMINI
 
     /** 다른 모델이 막히거나 늦을 때 대신 답하는 모델. */
     private var geminiNotice: String? = null
@@ -104,6 +107,11 @@ class AiChatDialog(
     // ---------------------------------------------------------------- ui
 
     fun show() {
+        // v2.3.0 (공통 요구사항 1): 외부 인터넷 연결이 꺼져 있으면 AI 는 답하지 못합니다.
+        if (!NetGate.allowed(activity)) {
+            toast(NetGate.offMessage())
+            return
+        }
         val screenW = activity.resources.displayMetrics.widthPixels
 
         loadStore()
@@ -148,7 +156,7 @@ class AiChatDialog(
             gravity = Gravity.CENTER_VERTICAL
             setPadding(0, dp(6), 0, 0)
         }
-        modelAdapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, ArrayList(listOf(modelLabel(DEFAULT_MODEL))))
+        modelAdapter = ArrayAdapter(activity, android.R.layout.simple_spinner_item, ArrayList(listOf(modelLabel(AiSettings.modelFor(activity)))))
         modelAdapter.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
         modelSpinner = Spinner(activity).apply {
             adapter = modelAdapter
@@ -726,8 +734,9 @@ class AiChatDialog(
     // ---------------------------------------------------------------- models
 
     private fun loadModels() {
-        // v2.1.0: Gemini 키가 들어 있으면 모델 목록은 정해져 있습니다(인터넷 조회 없이 바로).
-        if (geminiKey.isNotBlank()) {
+        // v2.3.0 (요구사항 1): 설정에서 고른 갈래가 제미나이 API 이고 키가 있으면,
+        // 모델 이름은 정해져 있습니다(인터넷 조회 없이 바로).
+        if (geminiMode() && geminiKey().isNotBlank()) {
             applyModels(GEMINI_MODELS)
             return
         }
@@ -771,7 +780,8 @@ class AiChatDialog(
         modelAdapter.notifyDataSetChanged()
         spinnerReady = true
         val preferred = when {
-            list.contains(DEFAULT_MODEL) -> DEFAULT_MODEL
+            geminiMode() -> AiSettings.GEMINI_MODEL
+            list.contains(AiSettings.BASIC_MODEL) -> AiSettings.BASIC_MODEL
             list.contains("openai") -> "openai"
             else -> list[0]
         }
@@ -896,14 +906,9 @@ class AiChatDialog(
     // ------------------------------------------------------------ 구글 Gemini (v2.1.0)
 
     private fun isGeminiModel(name: String): Boolean =
-        name.startsWith("gemini-") || name.startsWith("gemma-")
+        geminiMode() && (name.startsWith("gemini-") || name.startsWith("gemma-"))
 
-    private fun greeting(): String =
-        if (geminiKey.isNotBlank()) {
-            "안녕하세요, 지니 AI예요. 구글 Gemini 로 답해 드려요. 무엇이든 물어보세요."
-        } else {
-            GREETING
-        }
+    private fun greeting(): String = AiSettings.greeting(activity)
 
     /**
      * 구글 Gemini 에 물어봅니다 (v2.1.0).
@@ -912,9 +917,10 @@ class AiChatDialog(
      * `gemini-3.5-flash-lite` 로 한 번 더 물어봅니다 (3.8 Flash 가 503·지연일 때 대비).
      */
     private fun askGemini(model: String, history: JSONArray): Pair<String?, String?> {
-        val key = geminiKey
+        val key = geminiKey()
         if (key.isBlank()) {
-            return null to "지니 AI 열쇠가 앱에 들어 있지 않아요. 새 버전을 설치해 주세요."
+            // v2.3.0 (요구사항 1): "키가 없습니다" 로 막히지 않게, 넣는 곳을 알려 줍니다.
+            return null to "제미나이 API 키가 없어요. 🛡 설정 → ✨ AI 모델 에서 키를 넣거나, 기본 AI 로 바꿔 주세요."
         }
         var attempt = model
         var lastProblem: String? = null

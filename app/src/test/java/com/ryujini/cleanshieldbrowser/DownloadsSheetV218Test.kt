@@ -62,7 +62,7 @@ class DownloadsSheetV218Test {
         openMenuOf(sheet, "받은 영상.mp4")
 
         val menuTexts = allTexts(ShadowDialog.getLatestDialog())
-        assertTrue("보관함 파일은 폰으로 내보낼 수 있어야 합니다: " + menuTexts, menuTexts.contains("📤 폰으로 내보내기"))
+        assertTrue("보관함 파일은 폰으로 내보낼 수 있어야 합니다: " + menuTexts, menuTexts.any { it.contains("폰으로 내보내기") })
     }
 
     @Test

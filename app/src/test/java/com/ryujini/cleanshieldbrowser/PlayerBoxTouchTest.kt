@@ -264,7 +264,7 @@ class PlayerBoxTouchTest {
     fun pinchInFromEightReturnsToOriginal() {
         val fill = 1.3f
         // 8배까지 확대해 둔 상태에서 오므립니다.
-        val zoom = installPinchSnap(fill, startZoom = 8f)
+        val zoom = installPinchSnap(fill, startZoom = PinchZoom.MAX_SCALE)
 
         // 크게 오므리면 꽉찬화면이나 원본, 또는 그 사이 확대 중 하나에 맞춰집니다.
         pinch(540f, 900f, 260f)

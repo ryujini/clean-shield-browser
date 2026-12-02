@@ -15,14 +15,6 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_MEDIA_PROJECTION" />
     <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
-    <!-- v2.2.2 (요구사항 0): 지니 앱끼리 모델을 나눠 쓰는 통로.
-         네 앱(브라우저·장기·포토·자막)이 각자 모델 공급원이 되어, 같은 권한을 가진 앱끼리만
-         `content://<패키지>.modelshare` 로 모델 파일을 주고받습니다. protectionLevel="signature"
-         이므로 공통 서명 키(jini-apps-release.p12)로 서명된 지니 앱만 이 권한을 받습니다. -->
-    <permission
-        android:name="com.ryujini.permission.JINI_MODEL_SHARE"
-        android:protectionLevel="signature" />
-    <uses-permission android:name="com.ryujini.permission.JINI_MODEL_SHARE" />
     <!-- 앱 안 다운로드 목록: Android 12 이하에서 Download 폴더를 읽기 위해 필요한 권한만 받습니다. -->
     <uses-permission
         android:name="android.permission.READ_EXTERNAL_STORAGE"
@@ -55,17 +47,6 @@
         <intent>
             <action android:name="android.intent.action.VIEW_DOWNLOADS" />
         </intent>
-        <!-- v2.2.2 (요구사항 0): 지니 앱들의 모델 공급자(modelshare)를 찾을 수 있게 합니다.
-             허브 앱 없이 네 앱이 서로 모델을 주고받습니다. 없으면 아무 일도 일어나지 않습니다. -->
-        <provider android:authorities="com.ryujini.cleanshieldbrowser.modelshare" />
-        <provider android:authorities="com.ryujini.jinijanggi.modelshare" />
-        <provider android:authorities="com.ryujini.jakolivesubtitle.modelshare" />
-        <provider android:authorities="com.ryujini.jiniphoto.modelshare" />
-        <!-- v2.2.3 (요구사항 3): 지니메모는 앱 id 가 `com.jinisoft.jinimemo` 라 공유 주소가 다르고,
-             예전 규칙(`com.ryujini.*`)으로도 함께 열어 둡니다. 두 주소를 모두 찾아볼 수 있어야
-             지니메모에서 받은 Qwen2.5 모델을 그대로 가져올 수 있습니다. -->
-        <provider android:authorities="com.jinisoft.jinimemo.modelshare" />
-        <provider android:authorities="com.ryujini.jinimemo.modelshare" />
     </queries>
 
     <application
@@ -105,13 +86,6 @@
             android:exported="false"
             android:foregroundServiceType="mediaPlayback" />
 
-        <!-- v2.2.3 (요구사항 3): 온디바이스 모델(Qwen2.5-1.5B, 약 1.6GB) 내려받기.
-             화면이 꺼지거나 다른 앱으로 넘어가도 멈추지 않도록 dataSync 전경 서비스로 돌립니다. -->
-        <service
-            android:name=".ModelDownloadService"
-            android:exported="false"
-            android:foregroundServiceType="dataSync" />
-
         <!-- v2.2.4 (요구사항 1): 새 버전 APK 를 앱 전용 폴더(cacheDir/updates)로 조용히
              미리 받아 두는 전경 서비스. DownloadManager 는 완전히 걷어냈습니다. -->
         <service
@@ -124,14 +98,6 @@
             android:name=".ScreenRecordService"
             android:exported="false"
             android:foregroundServiceType="mediaProjection" />
-
-        <!-- v2.2.2 (요구사항 0): 이 앱도 모델 공급원입니다. 같은 서명 키로 서명된 지니 앱만
-             `content://com.ryujini.cleanshieldbrowser.modelshare` 로 모델을 읽어 갈 수 있습니다. -->
-        <provider
-            android:name=".ModelShareProvider"
-            android:authorities="com.ryujini.cleanshieldbrowser.modelshare"
-            android:exported="true"
-            android:permission="com.ryujini.permission.JINI_MODEL_SHARE" />
 
         <!-- 다운로드 목록에서 받아 둔 파일을 열기·공유할 때 쓰는 content:// 통로 -->
         <provider

@@ -206,6 +206,13 @@ class MainActivity : Activity() {
     private val allowedHosts = HashSet<String>()
 
     private var adBlockOn = true
+
+    /**
+     * v2.3.0 (공통 요구사항 1): 외부 인터넷 연결 허용 (기본 켜짐).
+     * 끄면 웹·AI·번역·업데이트·내려받기·VPN 이 모두 멈춥니다([NetGate]).
+     */
+    private var internetOn = true
+
     private var redirectGuardOn = true
     private var ytAdBlockOn = true
     private var backgroundPlayOn = true
@@ -322,6 +329,23 @@ class MainActivity : Activity() {
     private var lastYtEndedId = ""
     private var lastYtEndedAt = 0L
 
+    /**
+     * v2.3.0 (요구사항 2): 대기열에서 영상을 열 때는 유튜브 HTML 손질을 **한 번 건너뜁니다.**
+     *
+     * 대기열 항목을 누르면 watch 주소를 새로 불러오는데, 그때 앱이 대신 받아 고친 HTML 이
+     * 유튜브의 첫 화면 스크립트와 어긋나면 **하얀 화면**(재생기 없음)만 남는 일이 있었습니다.
+     * 대기열로 넘어갈 때는 손대지 않은 원래 페이지를 받아 재생을 확실히 하고, 그 뒤로는
+     * 평소대로 광고를 미리 지웁니다.
+     */
+    private var skipYtRewriteUntil = 0L
+
+    /** v2.3.0 (요구사항 2): 하얀 화면을 한 페이지에서 두 번 되풀이하지 않게 하는 표시. */
+    private var ytBlankRetried = false
+
+    private fun skipYtRewriteOnce(windowMs: Long = 15000L) {
+        skipYtRewriteUntil = System.currentTimeMillis() + windowMs
+    }
+
     /** ⬇ 영상 다운로드 창 (v2.1.8: 📁 다운로드 목록 열기 때 함께 닫습니다). */
     private var videoSheetDialog: AlertDialog? = null
 
@@ -356,6 +380,8 @@ class MainActivity : Activity() {
         // 화면을 만들다가 죽는 경우까지 잡으려면 다른 무엇보다 앞서야 합니다.
         CrashLog.install(this)
         adBlockOn = prefs.getBoolean("adblock", true)
+        // v2.3.0 (공통 요구사항 1): 외부 인터넷 연결 허용 — 기본 켜짐.
+        internetOn = NetGate.allowed(this)
         redirectGuardOn = prefs.getBoolean("guard", true)
         ytAdBlockOn = prefs.getBoolean("ytadblock", true)
         backgroundPlayOn = prefs.getBoolean("bgplay", true)
@@ -739,11 +765,20 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- quick panel (v1.8.0)
+    // ---------------------------------------------------------------- quick panel (v1.8.0 → v2.3.0)
+
+    /** 주소창 아래 즐겨찾기 칸 한 줄에 놓는 개수 (v2.3.0, 요구사항 4). */
+    private val quickPanelColumns = 4
 
     /**
-     * 주소창을 누르면 topBar 바로 아래에 즐겨찾기와 자주 가는 TOP 5 를 알약 단추로 띄웁니다.
+     * 주소창을 누르면 topBar 바로 아래에 즐겨찾기와 자주 가는 TOP 5 를 띄웁니다.
      * 하나를 누르면 그 주소가 지금 탭에서 열리고, 바깥을 누르거나 주소를 보내면 사라집니다.
+     *
+     * v2.3.0 (요구사항 4): 즐겨찾기 칸이 **찌그러져 두 줄로 뭉개지던** 문제를 고쳤습니다.
+     *  - 줄마다 높이를 34dp 로 못 박고, 칸은 4개씩 똑같은 폭으로 나눕니다.
+     *  - 마지막 줄이 덜 찼으면 보이지 않는 빈 칸으로 메워, 칸 폭이 위 줄과 같게 합니다.
+     *  - 이름은 한 줄로만 그리고 길면 `…` 로 줄입니다(여러 줄로 접히지 않음).
+     *  - 즐겨찾기가 많아도 화면을 넘지 않게, 카드에 높이 제한과 스크롤을 두었습니다.
      */
     private fun showQuickPanel() {
         hideQuickPanel()
@@ -779,13 +814,31 @@ class MainActivity : Activity() {
 
         if (favs.isNotEmpty()) {
             card.addView(panelLabel("⭐ 즐겨찾기"))
+            var row: LinearLayout? = null
             for ((index, fav) in favs.withIndex()) {
-                val target = if (index % 4 == 0) {
-                    LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }.also { card.addView(it) }
-                } else {
-                    card.getChildAt(card.childCount - 1) as LinearLayout
+                if (index % quickPanelColumns == 0) {
+                    row = LinearLayout(this).apply {
+                        orientation = LinearLayout.HORIZONTAL
+                        gravity = Gravity.CENTER_VERTICAL
+                        layoutParams = LinearLayout.LayoutParams(
+                            ViewGroup.LayoutParams.MATCH_PARENT,
+                            ViewGroup.LayoutParams.WRAP_CONTENT
+                        )
+                    }.also { card.addView(it) }
                 }
-                target.addView(panelChip(fav.label, fav.url))
+                row?.addView(panelChip(fav.label, fav.url))
+            }
+            // 마지막 줄을 빈 칸으로 메워, 남은 칸이 늘어나며 뭉개지지 않게 합니다.
+            val rest = favs.size % quickPanelColumns
+            if (rest != 0 && row != null) {
+                for (i in rest until quickPanelColumns) {
+                    row.addView(View(this).apply {
+                        layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                            leftMargin = dp(3)
+                            rightMargin = dp(3)
+                        }
+                    })
+                }
             }
         }
 
@@ -832,8 +885,16 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener { hideQuickPanel() }
         }, FrameLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT))
+        // 즐겨찾기가 많아도 화면을 넘지 않게 높이를 제한하고 그 안에서 스크롤합니다.
+        // (MaxHeightScroll 은 내용이 짧으면 내용 높이만큼만 차지합니다.)
+        val maxHeight = (contentHolder.height.takeIf { it > 0 }
+            ?: resources.displayMetrics.heightPixels) * 62 / 100
+        val scroller = MaxHeightScroll(this, maxHeight).apply {
+            isFillViewport = false
+            addView(card)
+        }
         layer.addView(
-            card,
+            scroller,
             FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -866,19 +927,24 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * 즐겨찾기 칸 하나 (v2.3.0, 요구사항 4).
+     * 높이를 34dp 로 못 박고, 글자는 한 줄만 그립니다. 칸 폭은 줄마다 똑같이 4등분합니다.
+     */
     private fun panelChip(label: String, url: String): TextView {
         return TextView(this).apply {
-            text = label.ifBlank { AdBlocker.hostOfUrl(url) }.take(10)
+            text = label.ifBlank { AdBlocker.hostOfUrl(url) }.trim()
             textSize = 12f
             gravity = Gravity.CENTER
             setTextColor(ink)
             background = Skin.stroked(Skin.pill(this@MainActivity), Skin.divider(this@MainActivity), 12, this@MainActivity)
-            setPadding(dp(8), dp(7), dp(8), dp(7))
+            setPadding(dp(6), 0, dp(6), 0)
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
             isClickable = true
-            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                rightMargin = dp(6)
+            layoutParams = LinearLayout.LayoutParams(0, dp(34), 1f).apply {
+                leftMargin = dp(3)
+                rightMargin = dp(3)
             }
             setOnClickListener { openFromQuickPanel(url) }
         }
@@ -892,6 +958,12 @@ class MainActivity : Activity() {
             val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
             imm.hideSoftInputFromWindow(urlBar.windowToken, 0)
         } catch (t: Throwable) {
+        }
+        // v2.3.0 (공통 요구사항 1): 인터넷이 꺼져 있으면 열지 않고 이유를 보여 줍니다.
+        if (!NetGate.allowed(this)) {
+            toast(NetGate.offMessage())
+            showInternetOffPage()
+            return
         }
         urlBar.setText(compactUrl(url))
         webView.loadUrl(url)
@@ -1416,14 +1488,19 @@ class MainActivity : Activity() {
             layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(54))
         }
 
-        bottomBar.addView(bottomButton("◀", 16f) {
+        // v2.3.0 (요구사항 23): 하단 툴바 아이콘의 크기·굵기·색을 한 가지로 통일했습니다.
+        //  - 이동·새로고침·홈·즐겨찾기: 같은 글자 크기(GLYPH_SP)와 같은 색(barText)
+        //  - 글자가 있는 단추(🌐한·EN)와 소리(🔊)는 활자 크기를 작게, 강조색은 그대로
+        //  - 모든 칸이 같은 폭(가중치 1)과 같은 높이(54dp 바 전체)를 씁니다.
+        val glyphSp = 17f
+        bottomBar.addView(bottomButton("◀", glyphSp) {
             if (webView.canGoBack()) webView.goBack() else toast("뒤로 갈 페이지가 없어요")
         })
-        bottomBar.addView(bottomButton("▶", 16f) {
+        bottomBar.addView(bottomButton("▶", glyphSp) {
             if (webView.canGoForward()) webView.goForward() else toast("앞으로 갈 페이지가 없어요")
         })
-        bottomBar.addView(bottomButton("↻", 17f) { webView.reload() })
-        bottomBar.addView(bottomButton("🏠", 16f) { goHome() })
+        bottomBar.addView(bottomButton("↻", glyphSp) { webView.reload() })
+        bottomBar.addView(bottomButton("⌂", glyphSp) { goHome() })
 
         // v1.9.0: 탭 개수 단추 — 크롬처럼 둥근 네모 테두리 안에 숫자만 넣고, 하단 바 가운데에 둡니다.
         // (역할은 v1.8.0 그대로: 누르면 탭 바꾸기 창이 열립니다.)
@@ -1447,17 +1524,17 @@ class MainActivity : Activity() {
         }
         bottomBar.addView(tabWrap)
 
-        bottomBar.addView(bottomButton("★", 16f) { showBookmarks() })
+        bottomBar.addView(bottomButton("★", glyphSp) { showBookmarks() })
 
         translateBtn = bottomButton("🌐한", 11.5f) { onTranslateTap() }
         translateBtn.setTextColor(accent)
         bottomBar.addView(translateBtn)
 
-        enBtn = bottomButton("EN", 13f) { onEnTap() }
+        enBtn = bottomButton("EN", 11.5f) { onEnTap() }
         enBtn.setTextColor(accent)
         bottomBar.addView(enBtn)
 
-        ttsBtn = bottomButton("🔊", 14f) { onTtsTap() }
+        ttsBtn = bottomButton("🔊", 15f) { onTtsTap() }
         ttsBtn.setTextColor(accent)
         bottomBar.addView(ttsBtn)
 
@@ -1488,14 +1565,21 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * 하단 툴바 단추 하나 (v2.3.0, 요구사항 23).
+     * 모든 칸이 같은 폭(가중치 1)·같은 높이를 쓰고, 아이콘이 위아래 가운데에 오도록 여백을 맞춥니다.
+     * 이모지(🏠)와 기호(◀)가 섞이면 크기가 달라 보여, 기호·글자 모두 같은 방식으로 그립니다.
+     */
     private fun bottomButton(label: String, sizeSp: Float, onClick: () -> Unit): TextView {
         return TextView(this).apply {
             text = label
             textSize = sizeSp
             gravity = Gravity.CENTER
+            includeFontPadding = false
             setTextColor(barText)
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             isClickable = true
+            setPadding(dp(2), 0, dp(2), 0)
             layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT, 1f)
             setOnClickListener { onClick() }
         }
@@ -1690,6 +1774,12 @@ class MainActivity : Activity() {
     private fun openNewTab(url: String? = null) {
         if (tabs.size >= MAX_TABS) {
             toast("탭은 " + MAX_TABS + "개까지 열 수 있어요")
+            return
+        }
+        // v2.3.0 (공통 요구사항 1): 인터넷이 꺼져 있으면 바깥 주소는 열지 않습니다.
+        if (!url.isNullOrBlank() && !NetGate.allowed(this)) {
+            toast(NetGate.offMessage())
+            showInternetOffPage()
             return
         }
         hideQuickPanel()
@@ -2082,6 +2172,9 @@ class MainActivity : Activity() {
      */
     private fun applyWebTheme() {
         val dark = Skin.dark(this)
+        // v2.3.0 (요구사항 3): 밝은 테마에서는 하단 내비게이션 바(뒤로·홈) 아이콘을 **어둗게**
+        // 그려야 보입니다. 테마를 바꾸거나 화면을 다시 만들 때마다 같이 맞춥니다.
+        applySystemBars()
         try {
             webView.setBackgroundColor(if (dark) 0xFF0F1218.toInt() else Color.WHITE)
         } catch (t: Throwable) {
@@ -2100,11 +2193,50 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * v2.3.0 (요구사항 3): 상태바·하단 내비게이션 바의 글자/아이콘 색을 배경에 맞춥니다.
+     *
+     * v2.2.5 까지는 밝은 테마에서도 시스템이 **흰 아이콘**을 그려, 연한 회색 바 위에서
+     * 뒤로·홈 단추가 거의 보이지 않았습니다. (다크모드에서도 같은 일이 반대 방향으로 생길 수
+     * 있어 두 경우를 모두 맞춥니다.)
+     *  - 밝은 테마 → 바 배경을 밝게, 아이콘을 어둗게 (isAppearanceLight* = true)
+     *  - 어두운 테마 → 바 배경을 어둗게, 아이콘을 밝게 (false)
+     * Android 10+ 의 자동 대비 음영(contrast scrim)은 두지 않아, 바 색이 제각기 변하지 않습니다.
+     */
+    private fun applySystemBars() {
+        val dark = Skin.dark(this)
+        try {
+            window.statusBarColor = barBg
+            window.navigationBarColor = barBgSoft
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                window.isStatusBarContrastEnforced = false
+                window.isNavigationBarContrastEnforced = false
+            }
+            val controller = WindowInsetsControllerCompat(window, window.decorView)
+            controller.isAppearanceLightStatusBars = !dark
+            controller.isAppearanceLightNavigationBars = !dark
+        } catch (t: Throwable) {
+        }
+    }
+
     private inner class BrowserClient : WebViewClient() {
 
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             if (request == null) return null
             val url = request.url?.toString() ?: return null
+            // v2.3.0 (공통 요구사항 1): 외부 인터넷 연결이 꺼져 있으면 밖으로 나가는 요청을
+            // 하나도 내보내지 않습니다. 앱 안 첫 화면·글꼴(assetLoader)만 그대로 통과합니다.
+            if (!NetGate.allowed(this@MainActivity) && !NetGate.canOpenWeb(this@MainActivity, url)) {
+                if (request.isForMainFrame) {
+                    val html = NetGate.blockedPageHtml(Skin.dark(this@MainActivity))
+                    return WebResourceResponse(
+                        "text/html", "utf-8", 200, "OK",
+                        mapOf("Cache-Control" to "no-store"),
+                        ByteArrayInputStream(html.toByteArray(Charsets.UTF_8))
+                    )
+                }
+                return blockedResponse()
+            }
             val method = try {
                 request.method ?: "GET"
             } catch (t: Throwable) {
@@ -2147,7 +2279,8 @@ class MainActivity : Activity() {
                     url,
                     method,
                     request.isForMainFrame,
-                    ytAdBlockOn && !YouTubePage.isDisabled(this@MainActivity)
+                    ytAdBlockOn && !YouTubePage.isDisabled(this@MainActivity) &&
+                    System.currentTimeMillis() > skipYtRewriteUntil
                 )
             ) {
                 val rewritten = YouTubePage.fetch(url, userAgentString, YouTubePage.cookieFor(url))
@@ -2195,6 +2328,8 @@ class MainActivity : Activity() {
             // 전에 fetch·XMLHttpRequest·ytInitialPlayerResponse 문을 잠급니다. 배경 탭에도
             // 넣어야 탭을 바꿔 바로 재생할 때도 광고가 붙지 않으므로 아래 isActiveView 검사보다
             // 앞에 둡니다.
+            // v2.3.0 (요구사항 2): 새 페이지마다 "하얀 화면 되불러오기"를 한 번만 하도록 풉니다.
+            ytBlankRetried = false
             if (ytAdBlockOn && view != null && url != null &&
                 AdBlocker.isYouTubeHost(AdBlocker.hostOfUrl(url))
             ) {
@@ -2254,6 +2389,30 @@ class MainActivity : Activity() {
             // v2.1.6: 페이지가 열릴 때마다 지금 탭 주소를 적어 둡니다.
             saveTabSession()
             applyYadongGateCookie(pageUrl)
+            // v2.3.0 (요구사항 2): 유튜브 화면이 **하얗게** 남는 경우(영상 요소도, 글도 없는 상태)를
+            // 2.5초 뒤에 살펴, 그때는 HTML 손질을 끄고 한 번 다시 불러옵니다.
+            val checkedUrl = pageUrl
+            handler.postDelayed({
+                if (isFinishing || isDestroyed || ytBlankRetried) return@postDelayed
+                if (!AdBlocker.isYouTubePageDocument(checkedUrl)) return@postDelayed
+                // 앱이 HTML 을 고친 지 오래됐으면(30초) 이 문제와 상관없으므로 그냥 둡니다.
+                if (System.currentTimeMillis() - ytPageRewrittenAt > 30_000L) return@postDelayed
+                val target = activeTabOrNull() ?: return@postDelayed
+                target.evaluateJavascript(
+                    "(function(){try{var v=document.querySelector('video');" +
+                        "var b=document.body;var t=b?b.innerText.trim():'';" +
+                        "return v?'V':(t.length>60?'T':'B');}catch(e){return 'B';}})();"
+                ) { raw ->
+                    if (decodeJsString(raw) == "B" && !ytBlankRetried) {
+                        ytBlankRetried = true
+                        skipYtRewriteOnce(120_000L)
+                        try {
+                            target.reload()
+                        } catch (t: Throwable) {
+                        }
+                    }
+                }
+            }, 2500L)
         }
 
         /**
@@ -2361,7 +2520,7 @@ class MainActivity : Activity() {
             customView = view
             customViewCallback = callback
 
-            // 영상 위에 손가락 두 개로 확대(최대 8배)·한 손가락 이동을 얹습니다.
+            // 영상 위에 손가락 두 개로 확대(최대 5배)·한 손가락 이동을 얹습니다.
             // v2.1.7 (요구사항 5): 구석의 `꽉찬화면` 단추는 없앴습니다.
             val holder = FullscreenHolder(this@MainActivity)
             holder.setBackgroundColor(Color.BLACK)
@@ -2376,7 +2535,36 @@ class MainActivity : Activity() {
             // v2.1.3 (요청 6): 재생 초반에 뜨는 넷플릭스 스타일 `오프닝 건너뛰기` 단추.
             holder.addView(fullscreenSkipButton())
             // v2.1.8 (요구사항 5): 전체화면 안에서 바로 누르는 🔴 포커스 녹화 단추.
+            // v2.3.0 (요구사항 15): 처음에는 숨겨 두고, 영상을 톡 눌러 컨트롤이 나올 때만 보입니다.
             holder.addView(fullscreenRecordButton())
+            // v2.3.0 (요구사항 13·14): 테두리를 도는 빛과 좌우 밝기·볼륨 막대.
+            holder.addView(LightningBorder(this@MainActivity).apply {
+                layoutParams = FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+                )
+                isClickable = false
+                isFocusable = false
+                tag = "lightning"
+            })
+            // v2.3.0 (요구사항 14): 왼쪽 끝 = 밝기, 오른쪽 끝 = 볼륨 세로 막대.
+            holder.addView(EdgeGauge(this@MainActivity).apply {
+                tag = "gauge_left"
+                place(Gravity.START or Gravity.CENTER_VERTICAL)
+                layoutParams = FrameLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                    leftMargin = dp(2)
+                    topMargin = dp(92)
+                    bottomMargin = dp(92)
+                }
+            })
+            holder.addView(EdgeGauge(this@MainActivity).apply {
+                tag = "gauge_right"
+                place(Gravity.END or Gravity.CENTER_VERTICAL)
+                layoutParams = FrameLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.MATCH_PARENT).apply {
+                    rightMargin = dp(2)
+                    topMargin = dp(92)
+                    bottomMargin = dp(92)
+                }
+            })
             holder.bindVideo(view)
             fullscreenHolder = holder
             contentHolder.addView(
@@ -2588,9 +2776,12 @@ class MainActivity : Activity() {
         try {
             tab.evaluateJavascript(Scripts.AUTO_FULLSCREEN) { raw ->
                 if (decodeJsString(raw) != "F") return@evaluateJavascript
+                // v2.3.0 (요구사항 6): 페이지가 전체화면을 받아 주면 onShowCustomView 로 들어옵니다.
+                // 0.35초 안에 안 열리면(손짓 없는 요청은 브라우저가 거절) 영상만 크게 보는 방식으로
+                // 바로 넘어가, 가로로 돌렸을 때 "아무 일도 안 일어나는" 시간을 줄였습니다.
                 handler.postDelayed({
                     if (fullscreenHolder == null && customView == null) enterCinemaMode()
-                }, 800L)
+                }, 350L)
             }
         } catch (t: Throwable) {
         }
@@ -2769,6 +2960,8 @@ class MainActivity : Activity() {
             } catch (t2: Throwable) {
             }
         }
+        // v2.3.0 (요구사항 3): 전체화면을 나온 뒤에도 바 아이콘 색을 테마에 맞춥니다.
+        applySystemBars()
     }
 
     private fun exitFullscreen() {
@@ -2868,6 +3061,9 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER
             background = Skin.rounded(0x881B1B1B.toInt(), 18, this@MainActivity)
             setPadding(dp(9), dp(6), dp(9), dp(6))
+            // v2.3.0 (요구사항 15): 늘 떠 있지 않고, 영상을 톡 눌렀을 때만 3초쯤 보입니다.
+            visibility = View.GONE
+            alpha = 0f
             isClickable = true
             setOnClickListener { startFocusRecording(fullscreenRecordCrop()) }
             layoutParams = FrameLayout.LayoutParams(
@@ -3355,11 +3551,15 @@ class MainActivity : Activity() {
                 return
             pipVideoTicks++
             try {
+                val tab = activeTabOrNull()
                 if (fullscreenHolder == null) {
-                    val tab = activeTabOrNull()
                     tab?.evaluateJavascript(Scripts.PIP_KEEP_PLAYING) { raw ->
                         if (decodeJsString(raw) == "C") pipVideoFillApplied = true
                     }
+                } else {
+                    // v2.3.0 (요구사항 7): 웹 전체화면 영상은 전체화면 뷰가 그대로 작은 창을 채우므로
+                    // 모양은 두고, 페이지만 다시 재생을 밀어 줍니다(멈춰 있던 문제).
+                    tab?.evaluateJavascript(Scripts.RESUME_VIDEO, null)
                 }
             } catch (t: Throwable) {
             }
@@ -3502,6 +3702,50 @@ class MainActivity : Activity() {
         private var gestureStartY = 0f
         private var gestureBase = 0f
         private var hud: TextView? = null
+
+        /** v2.3.0: 테두리 빛과 좌우 막대 (onShowCustomView 가 tag 로 붙여 둡니다). */
+        private val lightningView: LightningBorder?
+            get() = try {
+                findViewWithTag<View>("lightning") as? LightningBorder
+            } catch (t: Throwable) {
+                null
+            }
+
+        private fun gaugeFor(side: Int): EdgeGauge? = try {
+            findViewWithTag<View>(if (side == GestureZones.BRIGHTNESS) "gauge_left" else "gauge_right") as? EdgeGauge
+        } catch (t: Throwable) {
+            null
+        }
+
+        /** v2.3.0 (요구사항 15): 🔴 단추를 3초만 보여 주기 위한 시계. */
+        private val recordHide = Runnable {
+            val button = fullscreenRecord ?: return@Runnable
+            try {
+                button.animate().cancel()
+                button.animate().alpha(0f).setDuration(200).withEndAction(Runnable {
+                    if (button.alpha < 0.05f) button.visibility = View.GONE
+                }).start()
+            } catch (t: Throwable) {
+                button.visibility = View.GONE
+            }
+        }
+
+        /** 영상을 톡 눌렀을 때: 🔴 단추를 3초만 띄웁니다. */
+        private fun showRecordBriefly() {
+            val button = fullscreenRecord ?: return
+            try {
+                button.animate().cancel()
+                button.visibility = View.VISIBLE
+                button.alpha = 0f
+                button.animate().alpha(1f).setDuration(150).start()
+            } catch (t: Throwable) {
+                button.visibility = View.VISIBLE
+                button.alpha = 1f
+            }
+            removeCallbacks(recordHide)
+            postDelayed(recordHide, 3000L)
+        }
+
         private val hudHide = Runnable {
             try {
                 hud?.visibility = View.GONE
@@ -3557,7 +3801,7 @@ class MainActivity : Activity() {
         }
 
         /** 화면 가운데에 잠깐 뜨는 반투명 안내 (☀️ 밝기 65% / 🔊 볼륨 50%). */
-        private fun showHud(text: String) {
+        private fun showHud(text: String, durationMs: Long = 900L) {
             val label = hud ?: TextView(context).apply {
                 textSize = 13f
                 setTextColor(Color.WHITE)
@@ -3580,7 +3824,7 @@ class MainActivity : Activity() {
             label.visibility = View.VISIBLE
             label.alpha = 0.95f
             removeCallbacks(hudHide)
-            postDelayed(hudHide, 900)
+            postDelayed(hudHide, durationMs)
         }
 
         private val scaleDetector = ScaleGestureDetector(context, object : ScaleGestureDetector.SimpleOnScaleGestureListener() {
@@ -3596,7 +3840,7 @@ class MainActivity : Activity() {
 
             override fun onScale(detector: ScaleGestureDetector): Boolean {
                 // v2.2.2 (요구사항 3): 시작 배율 × 누적 배율로 셈해, 손가락이 거의 안 움직였을 때
-                // 생기는 오차가 쌓이지 않게 합니다(작은 떨림은 무시, 최대 8배).
+                // 생기는 오차가 쌓이지 않게 합니다(작은 떨림은 무시, 최대 5배).
                 val factor = detector.scaleFactor
                 if (factor.isFinite() && factor > 0f) pinchProduct *= factor
                 setZoom(PinchZoom.duringPinchFrom(pinchStartZoom, pinchProduct))
@@ -3618,10 +3862,14 @@ class MainActivity : Activity() {
 
             override fun onScaleEnd(detector: ScaleGestureDetector) {
                 // 손을 떼면 원본 ↔ 꽉찬화면 ↔ 확대 중 알맞은 배율로 부드럽게 맞춥니다.
+                val before = zoom
                 val target = PinchZoom.snapTarget(zoom, fillScale)
                 animateZoomTo(target)
-                // v2.2.2 (요구사항 3): `꽉찬화면`·`×8 최대` 를 재생 창과 같은 문구로 알려 줍니다.
-                showHud(PinchZoom.zoomLabel(target, fillScale))
+                // v2.2.2 (요구사항 3): `꽉찬화면`·`×5 최대` 를 재생 창과 같은 문구로 알려 줍니다.
+                // v2.3.0 (요구사항 13): 한 단계 바뀌면 문구를 조금 더 오래 두고, 테두리에 흰 빛을 돌립니다.
+                val jumped = Math.abs(target - before) > 0.35f
+                showHud(PinchZoom.zoomLabel(target, fillScale), if (jumped) 1600L else 900L)
+                if (jumped) lightningView?.flash()
             }
         })
 
@@ -3680,8 +3928,13 @@ class MainActivity : Activity() {
 
         fun setZoom(value: Float) {
             zoom = PinchZoom.clamp(value)
+            // v2.3.0 (요구사항 12): 꽉찬화면 이하에서는 끌어 옮기지 않으므로, 핀치 도중 손가락
+            // 중심이 내려가며 생긴 이동값을 0으로 돌려 영상이 아래로 밀려 내려가지 않게 합니다.
             if (zoom <= 1.02f) {
                 zoom = 1f
+                transX = 0f
+                transY = 0f
+            } else if (zoom <= fillScale + 0.05f) {
                 transX = 0f
                 transY = 0f
             }
@@ -3706,7 +3959,7 @@ class MainActivity : Activity() {
             anim.duration = 200L
             anim.interpolator = android.view.animation.DecelerateInterpolator()
             anim.addUpdateListener { value ->
-                zoom = (value.animatedValue as Float).coerceIn(1f, 8f)
+                zoom = (value.animatedValue as Float).coerceIn(1f, PinchZoom.MAX_SCALE)
                 applyTransform()
             }
             anim.addListener(object : android.animation.AnimatorListenerAdapter() {
@@ -3747,6 +4000,15 @@ class MainActivity : Activity() {
         }
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+            // v2.3.0 (요구사항 7): 작은 창(PiP)에서는 손짓을 잡지 않고 영상(페이지 컨트롤)에
+            // 그대로 넘깁니다. 그래야 작은 창을 눌러 조작·확대가 됩니다.
+            if (pipMode) {
+                return try {
+                    super.dispatchTouchEvent(ev)
+                } catch (t: Throwable) {
+                    true
+                }
+            }
             scaleDetector.onTouchEvent(ev)
             // v2.2.2 (요구사항 2): 두 번 톡(왼쪽 -10초 / 오른쪽 +10초)을 알아챕니다.
             tapDetector.onTouchEvent(ev)
@@ -3801,6 +4063,7 @@ class MainActivity : Activity() {
                                 } else {
                                     currentVolume()
                                 }
+                                gaugeFor(gestureMode)?.show(gestureMode, gestureBase)
                             }
                         }
                         if (gestureMode != 0) {
@@ -3808,10 +4071,11 @@ class MainActivity : Activity() {
                             val value = (gestureBase + ratio).coerceIn(0f, 1f)
                             if (gestureMode == GestureZones.BRIGHTNESS) {
                                 applyBrightness(value)
-                                showHud("☀️ 밝기 " + Math.round(value.coerceIn(0.05f, 1f) * 100) + "%")
+                                // v2.3.0 (요구사항 14): 가운데 글자 대신 왼쪽 끝의 세로 막대.
+                                gaugeFor(GestureZones.BRIGHTNESS)?.show(GestureZones.BRIGHTNESS, value)
                             } else {
                                 applyVolume(value)
-                                showHud("🔊 볼륨 " + Math.round(value * 100) + "%")
+                                gaugeFor(GestureZones.VOLUME)?.show(GestureZones.VOLUME, value)
                             }
                             return true
                         }
@@ -3837,9 +4101,15 @@ class MainActivity : Activity() {
                 }
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     if (gestureMode != 0) {
+                        val used = gestureMode
                         gestureMode = 0
                         removeCallbacks(hudHide)
                         postDelayed(hudHide, 900)
+                        // v2.3.0 (요구사항 14): 손을 뗀 뒤 막대를 잠깐 뒤에 감춥니다.
+                        try {
+                            gaugeFor(used)?.hideSoon()
+                        } catch (t: Throwable) {
+                        }
                         return true
                     }
                     if (moving) {
@@ -3855,6 +4125,8 @@ class MainActivity : Activity() {
                         elapsed in 0L..249L && maxMove < dp(10).toFloat()
                     ) {
                         // 짧은 누르기는 사이트 플레이어가 받아 재생/멈춤이 됩니다.
+                        // v2.3.0 (요구사항 15): 이때만 🔴 녹화 단추를 3초 보여 줍니다.
+                        showRecordBriefly()
                     }
                 }
 
@@ -4511,6 +4783,120 @@ class MainActivity : Activity() {
         }
     }
 
+    /**
+     * v2.3.0 (요구사항 19): 3·2·1 카운트다운이 끝나고 화면에서 글자가 완전히 사라진 뒤 녹화를 켭니다.
+     *
+     * - 카운트다운 동안 재생 창·전체화면의 단추(🔴·⏹ 안내 포함)를 먼저 감춥니다.
+     * - 안드로이드 녹화는 **화면에 그려진 것**을 그대로 담으므로, 숫자를 지운 뒤 120ms 를 더 기다려
+     *   한 프레임도 남지 않게 한 다음 시작합니다.
+     * - 실패하면 아무것도 남기지 않고 안내만 합니다.
+     */
+    private fun startRecordingAfterCountdown(resultCode: Int, data: Intent) {
+        if (isFinishing || isDestroyed) return
+        val crop = pendingRecordCrop
+        pendingRecordCrop = null
+        // 녹화 중이 될 화면의 단추·안내를 미리 걷어 둡니다.
+        try {
+            VideoPlayerDialog.active?.setFocusRecording(true)
+        } catch (t: Throwable) {
+        }
+        topBar.visibility = View.GONE
+        bottomBar.visibility = View.GONE
+        fullscreenRecord?.visibility = View.GONE
+        fullscreenSkip?.visibility = View.GONE
+
+        val number = TextView(this).apply {
+            textSize = 64f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            background = Skin.rounded(0xCC151B24.toInt(), 96, this@MainActivity)
+            setPadding(dp(30), dp(14), dp(30), dp(14))
+        }
+        val caption = TextView(this).apply {
+            text = "녹화를 시작해요"
+            textSize = 13f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            background = Skin.rounded(0xAA151B24.toInt(), 12, this@MainActivity)
+            setPadding(dp(12), dp(6), dp(12), dp(6))
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            ).apply { topMargin = dp(120) }
+        }
+        val layer = FrameLayout(this).apply {
+            isClickable = true
+            addView(number, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.CENTER
+            ))
+            addView(caption)
+            alpha = 0f
+        }
+        try {
+            contentHolder.addView(layer, FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.MATCH_PARENT
+            ))
+            Pop.fadeIn(layer, 140L)
+        } catch (t: Throwable) {
+            toast("화면 녹화를 시작하지 못했어요")
+            return
+        }
+
+        // 3 → 2 → 1 (1초씩). 마지막 숫자는 0.6초만 보여 주고 걷어 냅니다.
+        val steps = listOf(3, 2, 1)
+        for ((index, value) in steps.withIndex()) {
+            handler.postDelayed({
+                if (isFinishing || isDestroyed) return@postDelayed
+                number.text = value.toString()
+                try {
+                    number.animate().cancel()
+                    number.scaleX = 1.15f
+                    number.scaleY = 1.15f
+                    number.animate().scaleX(1f).scaleY(1f).setDuration(600L).start()
+                } catch (t: Throwable) {
+                }
+            }, (index * 1000).toLong())
+        }
+        handler.postDelayed({
+            // 안내 글자·숫자를 완전히 걷어 냅니다.
+            try {
+                Pop.disappear(layer, 140L) {
+                    try {
+                        contentHolder.removeView(layer)
+                    } catch (t: Throwable) {
+                    }
+                }
+            } catch (t: Throwable) {
+                try {
+                    contentHolder.removeView(layer)
+                } catch (t2: Throwable) {
+                }
+            }
+            // 글자가 화면에서 사라진 뒤 한 프레임 더 기다렸다가 녹화를 켭니다.
+            handler.postDelayed({
+                if (isFinishing || isDestroyed) return@postDelayed
+                try {
+                    ScreenRecordService.start(
+                        this,
+                        resultCode,
+                        data,
+                        withAudio = recordAudioAllowed,
+                        crop = crop
+                    )
+                    enterFocusRecording()
+                } catch (t: Throwable) {
+                    toast("화면 녹화를 시작하지 못했어요")
+                    showBars()
+                }
+            }, 220L)
+        }, (steps.size * 1000).toLong())
+    }
+
     /** 전체화면 영상에서 잘라 낼 네모(가운데 기준, 영상 비율). */
     private fun fullscreenRecordCrop(): android.graphics.Rect? {
         val view = customView ?: fullscreenHolder ?: return null
@@ -4579,21 +4965,9 @@ class MainActivity : Activity() {
                 toast("화면 녹화를 취소했어요")
                 return
             }
-            try {
-                // v2.1.8 (요구사항 5): 순수 영상 뷰만 잘라 담고, 포커스 녹화 모드로 들어갑니다.
-                ScreenRecordService.start(
-                    this,
-                    resultCode,
-                    data,
-                    withAudio = recordAudioAllowed,
-                    crop = pendingRecordCrop
-                )
-                pendingRecordCrop = null
-                enterFocusRecording()
-                toast("포커스 녹화를 시작했어요. 화면의 ⏹ 정지 로 끝냅니다")
-            } catch (t: Throwable) {
-                toast("화면 녹화를 시작하지 못했어요")
-            }
+            // v2.3.0 (요구사항 19): 바로 녹화를 켜면 "시작했어요" 안내·컨트롤이 영상에 찍혔습니다.
+            // 이제 3·2·1 을 화면에 띄운 뒤, 그 글자가 **완전히 사라진 다음** 녹화를 시작합니다.
+            startRecordingAfterCountdown(resultCode, data)
             return
         }
         if (requestCode == REQ_VOICE) {
@@ -4637,6 +5011,13 @@ class MainActivity : Activity() {
         val uri = request.url ?: return false
         val target = uri.toString()
         val scheme = uri.scheme?.lowercase() ?: ""
+
+        // v2.3.0 (공통 요구사항 1): 인터넷이 꺼져 있으면 바깥 주소로 가지 않습니다.
+        if (!NetGate.allowed(this) && !NetGate.canOpenWeb(this, target)) {
+            toast(NetGate.offMessage())
+            showInternetOffPage()
+            return true
+        }
 
         if (scheme != "http" && scheme != "https") {
             countBlocked("app")
@@ -4760,7 +5141,48 @@ class MainActivity : Activity() {
         urlBar.clearFocus()
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(urlBar.windowToken, 0)
-        webView.loadUrl(normalizeAddress(text))
+        // v2.3.0 (공통 요구사항 1): 외부 인터넷이 꺼져 있으면 열지 않고 이유를 보여 줍니다.
+        if (!NetGate.allowed(this)) {
+            toast(NetGate.offMessage())
+            showInternetOffPage()
+            return
+        }
+        // v2.3.0 (요구사항 5): 주소를 치고 이동할 때 **보고 있던 탭을 덮어쓰지 않습니다.**
+        // 첫 화면을 보고 있었다면 그 탭에서 바로 열고, 실제 페이지를 보고 있었다면 새 탭으로 엽니다.
+        val target = normalizeAddress(text)
+        if (isHomePage()) {
+            webView.loadUrl(target)
+        } else {
+            openNewTab(target)
+        }
+    }
+
+    /**
+     * v2.3.0 (공통 요구사항 1): 외부 인터넷이 꺼졌을 때 보여 주는 앱 안 안내 화면.
+     * 받아 둔 파일은 그대로 볼 수 있다는 것까지 이 화면에서 알려 줍니다.
+     */
+    private fun showInternetOffPage() {
+        hideQuickPanel()
+        hidePeek()
+        showBars()
+        pageUrl = START_ORIGIN
+        updateSecurityIcon(null)
+        urlBar.setText("")
+        try {
+            webView.stopLoading()
+        } catch (t: Throwable) {
+        }
+        try {
+            webView.loadDataWithBaseURL(
+                START_ORIGIN,
+                NetGate.blockedPageHtml(Skin.dark(this)),
+                "text/html",
+                "UTF-8",
+                null
+            )
+        } catch (t: Throwable) {
+            toast(NetGate.offMessage())
+        }
     }
 
     private fun normalizeAddress(input: String): String {
@@ -4795,6 +5217,11 @@ class MainActivity : Activity() {
         val imm = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
         imm.hideSoftInputFromWindow(urlBar.windowToken, 0)
         applyTextZoom()
+        // v2.3.0 (공통 요구사항 1): 인터넷이 꺼져 있으면 첫 화면 대신 안내를 보여 줍니다.
+        if (!NetGate.allowed(this)) {
+            showInternetOffPage()
+            return
+        }
         webView.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
     }
 
@@ -5084,6 +5511,38 @@ class MainActivity : Activity() {
             prefs.edit().putBoolean(key, value).apply()
         }
 
+        // --- v2.3.0 (공통 요구사항 1): 🌐 외부 인터넷 연결 허용 — 모든 설정의 맨 위
+        addSwitch(
+            "🌐 외부 인터넷 연결 허용",
+            internetOn,
+            "끄면 웹페이지·검색·AI·번역·새 버전 확인·내려받기·VPN 이 모두 멈춥니다. " +
+                "이미 받아 둔 파일은 다운로드 탐색기와 내장 플레이어에서 그대로 볼 수 있어요."
+        ) { on ->
+            internetOn = on
+            NetGate.setAllowed(this, on)
+            if (!on) {
+                // 밖으로 나가던 일을 지금 즉시 멈춥니다.
+                try {
+                    DownloadService.stopAll(this)
+                } catch (t: Throwable) {
+                }
+                try {
+                    UpdateDownloadService.cancel(this)
+                } catch (t: Throwable) {
+                }
+                try {
+                    VpnTunnel.disconnect(this)
+                } catch (t: Throwable) {
+                }
+                // 보고 있던 웹페이지는 앱 안의 안내 화면으로 바꿔, 왜 안 열리는지 분명히 보여 줍니다.
+                if (!isHomePage()) showInternetOffPage()
+                toast("외부 인터넷 연결을 껐어요. 받아 둔 파일은 그대로 볼 수 있어요")
+            } else {
+                toast("외부 인터넷 연결을 켰어요")
+                reloadIfWebPage()
+            }
+        }
+
         addSwitch("광고 · 팝업 차단", adBlockOn, null) { on ->
             adBlockOn = on
             save("adblock", on)
@@ -5259,18 +5718,33 @@ class MainActivity : Activity() {
             toast(if (on) "이제 영상을 여러 갈래로 나눠 받아요" else "다시 한 줄기로 받아요")
         }
 
-        // --- v2.2.3 (요구사항 3): 온디바이스 모델(Qwen2.5-1.5B, 약 1.6GB)
-        // 지니 앱 다섯의 공통 모델입니다. 한 앱이 받아 두면 같은 서명 키의 다른 지니 앱이
-        // 그대로 가져다 씁니다. 받는 일은 전경 서비스([ModelDownloadService])가 맡아
-        // 화면이 꺼지거나 다른 앱으로 넘어가도 멈추지 않습니다.
-        val modelRow = settingRow("🧠 온디바이스 모델", modelValueLabel()) { showModelSheet() }
-        box.addView(modelRow)
+        // --- v2.3.0 (요구사항 1): ✨ AI 모델 — [1. 기본 / 2. 제미나이 API]
+        // v2.2.5 까지의 온디바이스 모델(Qwen2.5-1.5B, 1.6GB)은 무겁고 느려 통째로 걷어 냈습니다.
+        // 제미나이 API 를 고르면 사용자 키를 쓰고, 비워 두면 앱에 심어 둔 개발자 키로 답합니다.
+        val aiRow = settingRow("✨ AI 모델", aiModelLabel()) { showAiModelSheet() }
+        box.addView(aiRow)
         box.addView(TextView(this).apply {
-            text = JiniModel.LABEL + " · " + JiniModel.SIZE_LABEL + " — 한 번만 받으면 다섯 지니 앱이 함께 씁니다. " +
-                "지니메모에서 받은 모델도 그대로 가져오고, 받는 동안 화면이 꺼져도 이어집니다."
+            text = "기본은 열쇠 없이 바로 쓰는 무료 AI 이고, 제미나이 API 는 키를 넣으면 더 똑똑하게 답해요. " +
+                "키를 비워 두면 앱에 들어 있는 키로 답합니다."
             textSize = 11.5f
             setTextColor(inkSoft)
             setPadding(dp(2), 0, dp(2), dp(10))
+            isClickable = true
+            setOnClickListener { showAiModelSheet() }
+        })
+
+        // --- v2.3.0 (요구사항 24): 🌐 무료 VPN(VPNGate) — 가장 빠른 서버를 골라 넘겨 줍니다.
+        val vpnRow = settingRow("🌐 무료 VPN (IP 변경)", VpnTunnel.statusLabel(this)) { showVpnSheet() }
+        box.addView(vpnRow)
+        box.addView(TextView(this).apply {
+            text = "VPNGate 의 공개 서버 중 가장 빠른 곳을 골라 설정을 만들어 드려요. " +
+                "안드로이드 VpnService 는 OpenVPN·L2TP·SSTP 를 직접 말하지 못해, 앱 안에서 터널을 " +
+                "여는 대신 폰의 OpenVPN 앱·VPN 설정으로 한 번에 넘깁니다. 외부 인터넷 연결을 끄면 함께 꺼져요."
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setPadding(dp(2), 0, dp(2), dp(10))
+            isClickable = true
+            setOnClickListener { showVpnSheet() }
         })
 
         // --- v2.1.8 (요구사항 5): 설정의 `🔴 화면 녹화` 메뉴는 없앴습니다.
@@ -5418,151 +5892,302 @@ class MainActivity : Activity() {
         return row
     }
 
-    // ---------------------------------------------------------------- on-device model (v2.2.3)
+    // ---------------------------------------------------------------- AI 모델 (v2.3.0)
 
-    /** 🛡 설정의 모델 줄에 보여 줄 값. */
-    private fun modelValueLabel(): String {
-        if (ModelDownloadBus.state().running) return "받는 중…"
-        val state = ModelStore(this).state()
-        return if (state.ready) "준비됨 · " + state.sizeLabel else "없음"
-    }
-
-    private fun modelStatusText(store: ModelStore): String {
-        val running = ModelDownloadBus.state()
-        if (running.running) return running.text
-        val state = store.state()
-        return if (state.ready) {
-            "이 폰에 이 앱 몫 모델이 있어요 · " + state.sizeLabel
-        } else {
-            "아직 모델이 없어요 · " + JiniModel.SIZE_LABEL
+    /** 🛡 설정의 AI 모델 줄에 보여 줄 값. */
+    private fun aiModelLabel(): String {
+        val mode = AiSettings.mode(this)
+        if (mode == AiSettings.MODE_GEMINI) {
+            return if (AiSettings.geminiReady(this)) "제미나이 API" else "제미나이 API · 키 없음"
         }
+        return "기본"
     }
 
     /**
-     * 🧠 온디바이스 모델 창 (v2.2.3, 요구사항 3).
+     * ✨ AI 모델 고르기 (v2.3.0, 요구사항 1).
      *
-     * 내려받기·다른 지니 앱에서 가져오기·지우기를 한 창에서 합니다. 받는 일은
-     * [ModelDownloadService] 가 전경 서비스로 맡아, 이 창을 닫고 앱을 나가도 이어집니다.
-     * 진행률은 이 창의 글자와 알림바가 [ModelDownloadBus] 로 함께 받아 그립니다.
+     * v2.2.5 까지의 `🧠 온디바이스 모델`(Qwen2.5-1.5B, 1.6GB)은 통째로 걷어 냈습니다.
+     * 이제 두 가지뿐입니다.
+     *  1. 기본 — 열쇠 없이 바로 쓰는 무료 AI
+     *  2. 제미나이 API — 내 키(없으면 앱에 들어 있는 키)
      */
-    private fun showModelSheet() {
-        val store = ModelStore(this)
-        val status = TextView(this).apply {
-            textSize = 13.5f
-            setTextColor(ink)
-            text = modelStatusText(store)
+    private fun showAiModelSheet() {
+        val mode = AiSettings.mode(this)
+        val body = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, 0, 0, dp(2))
         }
-        val guide = TextView(this).apply {
-            text = "지니 앱 다섯(브라더·장기·자막·포토·메모)이 같은 모델을 함께 씁니다. " +
-                "이미 받아 둔 지니 앱이 있으면 1.6GB 를 다시 받지 않고 그대로 가져옵니다. " +
-                "받는 동안 화면을 꺼도 알림바에서 진행률을 보며 이어집니다."
-            textSize = 11.5f
-            setTextColor(inkSoft)
-            setPadding(0, dp(8), 0, 0)
+
+        fun option(number: Int, title: String, subtitle: String, selected: Boolean, pick: () -> Unit) {
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                setPadding(dp(2), dp(10), dp(2), dp(10))
+                setOnClickListener { pick() }
+            }
+            row.addView(TextView(this).apply {
+                text = if (selected) "●" else "○"
+                textSize = 15f
+                setTextColor(if (selected) accent else muted)
+                setPadding(0, 0, dp(10), 0)
+            })
+            row.addView(LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                addView(TextView(this@MainActivity).apply {
+                    text = number.toString() + ". " + title
+                    textSize = 15f
+                    setTextColor(ink)
+                    setTypeface(Typeface.DEFAULT, if (selected) Typeface.BOLD else Typeface.NORMAL)
+                })
+                addView(TextView(this@MainActivity).apply {
+                    text = subtitle
+                    textSize = 11.5f
+                    setTextColor(inkSoft)
+                    setPadding(0, dp(2), 0, 0)
+                })
+            })
+            body.addView(row)
+        }
+
+        option(1, "기본", "열쇠 없이 바로 쓰는 무료 AI", mode == AiSettings.MODE_BASIC) {
+            chooseAiMode(AiSettings.MODE_BASIC)
+        }
+        option(2, "제미나이 API", "내 Gemini 키로 더 똑똑하게 (키를 비우면 앱 키로 답해요)", mode == AiSettings.MODE_GEMINI) {
+            chooseAiMode(AiSettings.MODE_GEMINI)
+        }
+
+        if (mode == AiSettings.MODE_GEMINI) {
+            val mine = AiSettings.userKey(this)
+            val value = when {
+                mine.isNotBlank() -> AiSettings.maskedKey(mine)
+                AiSettings.builtInKey().isNotBlank() -> "앱 키 사용 중"
+                else -> "없음"
+            }
+            body.addView(View(this).apply {
+                setBackgroundColor(Skin.divider(this@MainActivity))
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, dp(1)).apply {
+                    topMargin = dp(4)
+                    bottomMargin = dp(4)
+                }
+            })
+            body.addView(settingRow("🔑 내 Gemini API 키", value) { showGeminiKeyDialog() })
+            body.addView(TextView(this).apply {
+                text = "비워 두면 앱에 심어 둔 키로 답합니다. 키는 이 폰 안에만 저장되고 밖으로 나가지 않아요."
+                textSize = 11.5f
+                setTextColor(inkSoft)
+                setPadding(dp(2), 0, dp(2), dp(6))
+            })
+        }
+
+        Dialogs.show(
+            this,
+            "✨ AI 모델",
+            body,
+            listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
+            maxHeightFraction = 0.5f
+        )
+    }
+
+    /** 갈래를 바꾸고 설정 창을 새로 그려 값이 바로 보이게 합니다. */
+    private fun chooseAiMode(mode: String) {
+        AiSettings.setMode(this, mode)
+        toast(
+            if (mode == AiSettings.MODE_GEMINI) {
+                if (AiSettings.geminiReady(this)) "이제 제미나이 API 로 답해요"
+                else "제미나이 API 를 골랐어요. 열쇠를 넣어 주세요"
+            } else {
+                "이제 기본 AI 로 답해요"
+            }
+        )
+        closeAllModals()
+        this@MainActivity.handler.post { showShieldSettings() }
+        if (mode == AiSettings.MODE_GEMINI && !AiSettings.geminiReady(this)) {
+            handler.postDelayed({ showGeminiKeyDialog() }, 320)
+        }
+    }
+
+    /** 🔑 Gemini API 키 넣기·지우기 (v2.3.0). */
+    private fun showGeminiKeyDialog() {
+        val field = EditText(this).apply {
+            hint = "AIza… 로 시작하는 키"
+            setSingleLine(true)
+            textSize = 14f
+            setTextColor(ink)
+            setHintTextColor(inkSoft)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
+            setPadding(dp(8), dp(10), dp(8), dp(10))
         }
         val body = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            addView(status)
-            addView(guide)
+            addView(field)
+            addView(TextView(this@MainActivity).apply {
+                text = "Google AI Studio(aistudio.google.com)에서 발급한 키를 붙여 넣으세요. " +
+                    "비워 두면 앱에 들어 있는 키로 답합니다."
+                textSize = 11.5f
+                setTextColor(inkSoft)
+                setPadding(dp(2), dp(8), dp(2), 0)
+            })
         }
-        // 창이 떠 있는 동안 진행률 글자를 계심 갱신합니다.
-        val listener: (ModelDownloadBus.State) -> Unit = { state ->
-            handler.post {
-                try {
-                    status.text = if (state.running) {
-                        state.text
+        Dialogs.show(
+            this,
+            "🔑 제미나이 API 키",
+            body,
+            listOf(
+                DlgButton("지우기", DlgButton.Role.DANGER) {
+                    AiSettings.setUserKey(this, "")
+                    toast("내 키를 지웠어요. 앱 키로 답합니다")
+                    refreshSettingsLater()
+                },
+                DlgButton("저장", DlgButton.Role.PRIMARY) {
+                    val key = field.text?.toString()?.trim().orEmpty()
+                    if (key.isEmpty()) {
+                        toast("키를 넣거나, 지우기를 눌러 주세요")
                     } else {
-                        modelStatusText(store) +
-                            (if (state.finishedMessage.isNotBlank()) "\n" + state.finishedMessage else "")
+                        AiSettings.setUserKey(this, key)
+                        toast("키를 저장했어요. 이제 제미나이 API 로 답해요")
+                        refreshSettingsLater()
                     }
-                } catch (t: Throwable) {
-                }
+                },
+                DlgButton("닫기")
+            ),
+            maxHeightFraction = 0.4f
+        )
+    }
+
+    private fun refreshSettingsLater() {
+        closeAllModals()
+        this@MainActivity.handler.post { showShieldSettings() }
+    }
+
+    // ---------------------------------------------------------------- 무료 VPN (v2.3.0)
+
+    /**
+     * 🌐 무료 VPN 창 (요구사항 24).
+     *
+     * VPNGate 목록을 받아 **가장 빠른 서버**를 맨 위에 보여 주고, 고르면 `.ovpn` 설정을 만들어
+     * 폰의 OpenVPN 앱으로 넘깁니다. 앱 안에서 터널을 직접 열지 않는 이유는 [VpnTunnel] 주석에
+     * 적었습니다(OpenVPN 프로토콜·GPL 문제).
+     */
+    private fun showVpnSheet() {
+        if (!NetGate.allowed(this)) {
+            toast(NetGate.offMessage())
+            return
+        }
+        val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        val status = TextView(this).apply {
+            text = "VPNGate 에서 가장 빠른 서버를 찾고 있어요…"
+            textSize = 13f
+            setTextColor(ink)
+            setPadding(dp(2), dp(2), dp(2), dp(8))
+        }
+        body.addView(status)
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(listBox)
+        val note = TextView(this).apply {
+            text = "· 안드로이드의 VpnService 는 OpenVPN·L2TP·SSTP 같은 VPN 방식을 직접 다루지 못합니다.\n" +
+                "· 그래서 고른 서버의 설정(.ovpn)을 만들어 폰의 OpenVPN 앱으로 넘기고, 그 앱에서 한 번 더 누르면 연결됩니다.\n" +
+                "· L2TP 방식을 쓰려면 폰 설정의 VPN 에 서버 주소를 직접 넣어야 합니다."
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(2), dp(10), dp(2), dp(2))
+        }
+        body.addView(note)
+
+        var dialog: AlertDialog? = null
+        fun close() {
+            try {
+                dialog?.dismiss()
+            } catch (t: Throwable) {
             }
         }
-        ModelDownloadBus.addListener(listener)
-        val buttons = ArrayList<DlgButton>()
-        if (store.ready()) {
-            buttons.add(DlgButton("지우기", DlgButton.Role.DANGER) { confirmDeleteModel() })
-        } else {
-            buttons.add(DlgButton("내려받기") { confirmModelDownload() })
-            buttons.add(DlgButton("앱에서 가져오기") { importSharedModel() })
-        }
-        buttons.add(DlgButton("닫기", DlgButton.Role.PRIMARY))
-        Dialogs.show(
-            this,
-            "🧠 " + JiniModel.LABEL,
-            body,
-            buttons,
-            maxHeightFraction = 0.5f,
-            onDismiss = { ModelDownloadBus.removeListener(listener) }
-        )
-    }
 
-    /** 1.6GB 를 그냥 받지 않도록 크기와 이어받기를 먼저 알려 줍니다. */
-    private fun confirmModelDownload() {
-        Dialogs.show(
-            this,
-            "🧠 모델 내려받기",
-            null,
-            listOf(
-                DlgButton("나중에"),
-                DlgButton("내려받기", DlgButton.Role.PRIMARY) {
-                    askNotificationPermission()
-                    ModelDownloadService.startDownload(this)
-                    toast("알림바에서 진행률을 볼 수 있어요. 화면을 꺼도 이어집니다")
-                }
-            ),
-            JiniModel.LABEL + " (" + JiniModel.SIZE_LABEL + ")\n\n" +
-                "와이파이에서 받는 것을 권합니다. 받는 동안 화면이 꺼지거나 다른 앱으로 넘어가도 " +
-                "알림바 진행률과 함께 계속 받습니다.\n\n" +
-                "이미 다른 지니 앱(예: 지니메모)이 받아 두었다면 '앱에서 가져오기'가 훨씬 빠릅니다."
-        )
-    }
-
-    /** 다른 지니 앱이 나눠 주는 모델을 찾아, 있으면 이 앱으로 복사합니다. */
-    private fun importSharedModel() {
-        toast("다른 지니 앱에서 모델을 찾고 있어요…")
-        Thread {
-            val found = ModelShare.findShared(this)
-            handler.post {
-                if (found == null) {
-                    toast("다른 지니 앱에 받아 둔 모델이 없어요. 직접 내려받아 주세요")
-                    return@post
-                }
-                val from = ModelShare.labelOf(found.source)
-                Dialogs.show(
+        fun useServer(server: VpnGate.Server) {
+            val uri = VpnGate.saveConfig(this, server)
+            if (uri == null) {
+                toast("설정 파일을 만들지 못했어요")
+                return
+            }
+            VpnTunnel.rememberServer(this, server.ip)
+            VpnTunnel.setOn(this, true)
+            val opened = VpnGate.openWithVpnApp(this, uri)
+            close()
+            if (opened) {
+                toast(server.label + " 설정을 OpenVPN 앱으로 넘겼어요. 연결을 눌러 주세요")
+            } else {
+                Dialogs.note(
                     this,
-                    "앱에서 가져오기",
-                    null,
-                    listOf(
-                        DlgButton("나중에"),
-                        DlgButton("가져오기", DlgButton.Role.PRIMARY) {
-                            askNotificationPermission()
-                            ModelDownloadService.startSharedImport(this, found)
-                            toast(from + "에서 모델을 가져오기 시작했어요")
-                        }
-                    ),
-                    from + "에 " + found.sizeLabel + " 모델이 있어요.\n\n" +
-                        "1.6GB 를 새로 받지 않고 이 앱 저장소로 복사합니다(폰에 모델이 한 벌만 남습니다). " +
-                        "복사하는 동안 화면이 꺼져도 이어집니다."
+                    "OpenVPN 앱이 없어요",
+                    "설정 파일은 만들어 두었어요. 폰에 OpenVPN 앱(OpenVPN for Android 등)을 설치한 뒤 " +
+                        "다시 눌러 주세요.\n\n서버: " + server.ip + " (" + server.label + ")"
                 )
             }
-        }.start()
-    }
+        }
 
-    private fun confirmDeleteModel() {
-        Dialogs.show(
-            this,
-            "🧠 모델 지우기",
-            null,
-            listOf(
-                DlgButton("그대로 두기"),
-                DlgButton("지우기", DlgButton.Role.DANGER) {
-                    ModelStore(this).delete()
-                    toast("받아 둔 모델을 지웠어요")
+        VpnGate.fetch(this) { servers, problem ->
+            if (isFinishing || isDestroyed) return@fetch
+            listBox.removeAllViews()
+            if (servers == null || servers.isEmpty()) {
+                status.text = problem ?: "지금 쓸 수 있는 서버가 없어요"
+                status.setTextColor(inkSoft)
+                return@fetch
+            }
+            val best = VpnGate.fastest(servers)
+            status.text = "서버 " + servers.size + "대를 찾았어요. 가장 빠른 곳부터 보여 드려요."
+            val top = servers.filter { it.configBase64.isNotBlank() }
+                .sortedWith(
+                    compareByDescending<VpnGate.Server> { it.score }
+                        .thenBy { if (it.pingMs <= 0) Int.MAX_VALUE else it.pingMs }
+                )
+                .take(5)
+            for ((index, server) in top.withIndex()) {
+                val row = LinearLayout(this).apply {
+                    orientation = LinearLayout.VERTICAL
+                    setPadding(dp(6), dp(10), dp(6), dp(10))
+                    isClickable = true
+                    setOnClickListener { useServer(server) }
                 }
-            ),
-            "이 앱 저장소에 받아 둔 모델 파일을 지웁니다. 다른 지니 앱이 자기 몫으로 가져 간 모델은 그대로 남습니다."
+                row.addView(TextView(this).apply {
+                    text = (if (server.ip == best?.ip) "⭐ " else "") + server.label +
+                        " · " + server.speedLabel
+                    textSize = 14f
+                    setTextColor(if (server.ip == best?.ip) accent else ink)
+                    setTypeface(Typeface.DEFAULT, if (server.ip == best?.ip) Typeface.BOLD else Typeface.NORMAL)
+                })
+                row.addView(TextView(this).apply {
+                    text = "점수 " + server.score + " · 지연 " +
+                        (if (server.pingMs > 0) server.pingMs.toString() + "ms" else "-") +
+                        " · 접속 " + server.sessions + "명"
+                    textSize = 11.5f
+                    setTextColor(inkSoft)
+                })
+                listBox.addView(row)
+                if (index < top.size - 1) {
+                    listBox.addView(View(this).apply {
+                        setBackgroundColor(Skin.divider(this@MainActivity))
+                        layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
+                    })
+                }
+            }
+            Skin.skin(listBox)
+        }
+
+        dialog = trackModal(
+            "vpn",
+            Dialogs.show(
+                this,
+                "🌐 무료 VPN (VPNGate)",
+                body,
+                listOf(
+                    DlgButton("폰 VPN 설정") {
+                        if (!VpnGate.openSystemVpnSettings(this)) toast("VPN 설정을 열지 못했어요")
+                    },
+                    DlgButton("닫기", DlgButton.Role.PRIMARY)
+                ),
+                maxHeightFraction = 0.72f
+            )
         )
     }
 
@@ -6426,6 +7051,7 @@ class MainActivity : Activity() {
         updateYtQueueButton()
         closeYtQueueSheet()
         pendingYtAutoplay = entry.videoId
+        skipYtRewriteOnce()
         allowedOnce.add(entry.url)
         // 전체 화면으로 보던 중이면 먼저 전체 화면을 닫고 넘어갑니다(검은 화면이 남지 않게).
         if (fullscreenHolder != null) exitFullscreen()
@@ -6458,6 +7084,7 @@ class MainActivity : Activity() {
         saveYtQueue()
         updateYtQueueButton()
         pendingYtAutoplay = next.videoId
+        skipYtRewriteOnce()
         allowedOnce.add(next.url)
         // 전체 화면으로 보던 중이면 먼저 전체 화면을 닫고 넘어갑니다.
         if (fullscreenHolder != null) exitFullscreen()
@@ -6542,6 +7169,11 @@ class MainActivity : Activity() {
         }
 
         var dialog: AlertDialog? = null
+        // v2.3.0 (요구사항 21): 목록에는 긴 네트워크 주소를 쓰지 않고, 스트림 종류와 페이지 제목만 보여 줍니다.
+        val pageTitle = (tabTitles[webView] ?: webView.title)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
+            ?: if (isHomePage()) "" else compactUrl(pageUrl)
 
         for ((index, item) in items.withIndex()) {
             if (index > 0) {
@@ -6560,17 +7192,21 @@ class MainActivity : Activity() {
                 layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
             }
             texts.addView(TextView(this).apply {
-                text = kindLabel(item.kind) + " · " + shortHost(item.url)
+                // 첫 줄: 스트림 종류 (+ 해상도·길이 같은 짧은 설명이 있으면 함께)
+                text = if (item.note.isBlank()) kindLabel(item.kind) else kindLabel(item.kind) + " · " + item.note
                 textSize = 14f
                 setTypeface(Typeface.DEFAULT, Typeface.BOLD)
                 setTextColor(ink)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             })
             texts.addView(TextView(this).apply {
-                text = if (item.note.isBlank()) item.url else item.note + " · " + item.url
+                // 둘째 줄: 이 영상이 있던 페이지 제목 (주소는 길어서 보여 주지 않습니다)
+                text = if (pageTitle.isBlank()) "지금 연 페이지" else pageTitle
                 textSize = 11.5f
                 setTextColor(inkSoft)
-                maxLines = 2
-                ellipsize = TextUtils.TruncateAt.MIDDLE
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
             })
             val action = TextView(this).apply {
                 text = if (item.kind == VideoRegistry.Kind.HLS) "HLS 저장" else "저장"
@@ -6623,6 +7259,11 @@ class MainActivity : Activity() {
     }
 
     private fun downloadItem(item: VideoRegistry.Item) {
+        // v2.3.0 (공통 요구사항 1): 인터넷이 꺼져 있으면 내려받지 않습니다.
+        if (!NetGate.allowed(this)) {
+            toast(NetGate.offMessage())
+            return
+        }
         val ua = webView.settings.userAgentString ?: ""
         val cookie = CookieManager.getInstance().getCookie(item.url)
             ?: CookieManager.getInstance().getCookie(pageUrl)
@@ -6783,9 +7424,9 @@ class MainActivity : Activity() {
         if (token != ttsToken) return
         val short = Reader.isShort(body)
         val summarize = ttsSummaryOn && !short
-        if (summarize && body.length >= AiSummary.MIN_CHARS && AiSummary.available()) {
+        if (summarize && body.length >= AiSummary.MIN_CHARS && AiSummary.available(this)) {
             toast("지니 AI가 귀로 듣기 좋게 요약하는 중…")
-            AiSummary.summarize(body) { summary ->
+            AiSummary.summarize(this, body) { summary ->
                 if (token != ttsToken) return@summarize
                 if (summary != null) {
                     startReading(

@@ -55,9 +55,15 @@ object AiSummary {
     private val main = Handler(Looper.getMainLooper())
 
     /** 앱에 지니 AI 열쇠가 들어 있는지. 없으면 요약을 시도하지 않습니다. */
-    fun available(): Boolean {
+    fun available(): Boolean = available(null)
+
+    /**
+     * v2.3.0: 설정에서 넣은 사용자 키까지 함께 봅니다.
+     * (사용자 키가 비어 있으면 앱에 심은 개발자 키로 답합니다.)
+     */
+    fun available(context: android.content.Context?): Boolean {
         return try {
-            BuildConfig.GEMINI_API_KEY.trim().isNotBlank()
+            AiSettings.geminiReady(context)
         } catch (t: Throwable) {
             false
         }
@@ -67,9 +73,12 @@ object AiSummary {
      * [body] 를 3~5문장 구어체로 요약합니다.
      * 실패하면(열쇠 없음·오프라인·시간 초과·빈 응답) [onDone] 에 null 을 넘깁니다.
      */
-    fun summarize(body: String, onDone: (String?) -> Unit) {
+    fun summarize(body: String, onDone: (String?) -> Unit) = summarize(null, body, onDone)
+
+    /** v2.3.0: 사용자 키 → 앱에 심은 키 순서로 고릅니다. */
+    fun summarize(context: android.content.Context?, body: String, onDone: (String?) -> Unit) {
         val key = try {
-            BuildConfig.GEMINI_API_KEY.trim()
+            AiSettings.geminiKey(context)
         } catch (t: Throwable) {
             ""
         }

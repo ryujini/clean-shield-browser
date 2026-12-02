@@ -296,6 +296,8 @@ class UpdateDownloadService : Service() {
          * 같은 버전을 이미 받는 중이면 다시 시작하지 않고 true 를 돌려줍니다.
          */
         fun start(context: Context, url: String, version: String): Boolean {
+            // v2.3.0 (공통 요구사항 1): 외부 인터넷 연결이 꺼져 있으면 받지 않습니다.
+            if (!NetGate.allowed(context)) return false
             if (Updater.isDownloading(version)) return true
             return try {
                 ContextCompat.startForegroundService(
@@ -308,6 +310,14 @@ class UpdateDownloadService : Service() {
                 true
             } catch (t: Throwable) {
                 false
+            }
+        }
+
+        /** v2.3.0 (공통 요구사항 1): 인터넷을 끌 때 미리 받던 APK 도 멈춥니다. */
+        fun cancel(context: Context) {
+            try {
+                context.stopService(Intent(context, UpdateDownloadService::class.java))
+            } catch (t: Throwable) {
             }
         }
     }

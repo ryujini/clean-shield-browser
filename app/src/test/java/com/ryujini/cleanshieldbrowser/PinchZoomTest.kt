@@ -43,9 +43,9 @@ class PinchZoomTest {
 
     @Test
     fun eightTimesIsTheCeiling() {
-        assertEquals(8f, PinchZoom.snapTarget(8f, fill), 0.001f)
-        assertEquals(8f, PinchZoom.snapTarget(20f, fill), 0.001f)
-        assertEquals(8f, PinchZoom.duringPinch(4f, 10f), 0.001f)
+        assertEquals(PinchZoom.MAX_SCALE, PinchZoom.snapTarget(PinchZoom.MAX_SCALE, fill), 0.001f)
+        assertEquals(PinchZoom.MAX_SCALE, PinchZoom.snapTarget(20f, fill), 0.001f)
+        assertEquals(PinchZoom.MAX_SCALE, PinchZoom.duringPinch(4f, 10f), 0.001f)
     }
 
     @Test
@@ -61,7 +61,7 @@ class PinchZoomTest {
     @Test
     fun duringPinchFollowsTheFingersAndNeverExceedsEight() {
         assertEquals(1.5f, PinchZoom.duringPinch(1f, 1.5f), 0.001f)
-        assertEquals(8f, PinchZoom.duringPinch(6f, 2f), 0.001f)
+        assertEquals(PinchZoom.MAX_SCALE, PinchZoom.duringPinch(6f, 2f), 0.001f)
         assertEquals(1f, PinchZoom.duringPinch(2f, 0.1f), 0.001f)
         // 이상한 값이 들어와도 배율이 망가지지 않습니다.
         assertEquals(1f, PinchZoom.duringPinch(1f, Float.NaN), 0.001f)
@@ -77,7 +77,7 @@ class PinchZoomTest {
         assertEquals(1f, PinchZoom.fillScaleFor(1920f, 1080f, 16f / 9f), 0.01f)
         // 알 수 없는 비율이어도 1~8배 안에서 답합니다.
         val weird = PinchZoom.fillScaleFor(1080f, 1920f, 0f)
-        assertTrue(weird in 1f..8f)
+        assertTrue(weird in 1f..PinchZoom.MAX_SCALE)
     }
 
     @Test
@@ -101,7 +101,7 @@ class PinchZoomTest {
 
     @Test
     fun cumulativePinchStaysBetweenOneAndEight() {
-        assertEquals(8f, PinchZoom.duringPinchFrom(4f, 10f), 0.001f)
+        assertEquals(PinchZoom.MAX_SCALE, PinchZoom.duringPinchFrom(4f, 10f), 0.001f)
         assertEquals(1f, PinchZoom.duringPinchFrom(2f, 0.1f), 0.001f)
         assertEquals(1.3f, PinchZoom.duringPinchFrom(1.3f, Float.NaN), 0.001f)
         assertEquals(1.3f, PinchZoom.duringPinchFrom(1.3f, 0f), 0.001f)
@@ -111,7 +111,7 @@ class PinchZoomTest {
     fun zoomLabelSaysFillScreenAndEightTimes() {
         assertEquals("원본 크기", PinchZoom.zoomLabel(1f, 1.3f))
         assertEquals("꽉찬화면", PinchZoom.zoomLabel(1.3f, 1.3f))
-        assertEquals("×8 최대", PinchZoom.zoomLabel(8f, 1.3f))
+        assertEquals("×5 최대", PinchZoom.zoomLabel(PinchZoom.MAX_SCALE, 1.3f))
         assertEquals("×2.5", PinchZoom.zoomLabel(2.5f, 1.3f))
     }
 }
