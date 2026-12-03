@@ -3649,6 +3649,15 @@ class MainActivity : Activity() {
     /** 작은 창 동안 브라우저 바를 숨겨 둔 상태인지 (숨긴 동안에는 스크롤이 바를 되살리지 않게). */
     private var pipChromeHidden = false
 
+    /**
+     * v2.3.4 (사용자 제보): 유튜브는 작은 창으로 바뀌며 visibilityState 가 hidden 이 되면
+     * 스스로 영상을 멈춥니다. 이번 작은 창에서 영상을 깨워 둘지 기억합니다.
+     */
+    private var pipKeepPlaying = false
+
+    /** tryEnterPip 에서 페이지 영상이 실제로 재생 중임을 확인했는지. */
+    private var pipPagePlaying = false
+
     /** 시스템이 보는 작은 창 상태 (onPause 안에서도 믿을 수 있는 값). */
     private fun isInPipNow(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
@@ -3672,6 +3681,7 @@ class MainActivity : Activity() {
         if (!pipOn) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (inPip || isInPipNow()) return
+        pipPagePlaying = false
         // 1) 웹 전체화면 영상이면 그대로 작은 창으로.
         if (customView != null || fullscreenHolder != null) {
             enterPip()
@@ -3688,7 +3698,10 @@ class MainActivity : Activity() {
         if (isHomePage()) return
         try {
             tab.evaluateJavascript(Scripts.PIP_PLAYING) { raw ->
-                if (decodeJsString(raw) == "P" && !isFinishing && !isDestroyed) enterPip()
+                if (decodeJsString(raw) == "P" && !isFinishing && !isDestroyed) {
+                    pipPagePlaying = true
+                    enterPip()
+                }
             }
         } catch (t: Throwable) {
         }
@@ -3707,6 +3720,18 @@ class MainActivity : Activity() {
             val params = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, height))
                 .build()
+            // v2.3.4 (사용자 제보): 유튜브는 작은 창으로 바뀌면 visibilityState 가 hidden 이 되어
+            // 스스로 영상을 멈춥니다. 들어가기 직전에 배경 재생 잠금을 켜 두고, 작은 창이 된 뒤
+            // ([onPictureInPictureModeChanged]) 한 번 더 재생을 밀어 줍니다.
+            pipKeepPlaying = isYouTubePage() &&
+                (pipPagePlaying || fullscreenVideoPlaying || customView != null || fullscreenHolder != null)
+            pipPagePlaying = false
+            if (pipKeepPlaying) {
+                try {
+                    activeTabOrNull()?.evaluateJavascript(Scripts.bgToggle(true), null)
+                } catch (t: Throwable) {
+                }
+            }
             pipRequestAt = System.currentTimeMillis()
             enterPictureInPictureMode(params)
         } catch (t: Throwable) {
@@ -3734,9 +3759,30 @@ class MainActivity : Activity() {
                 }
             }
             applyPipChrome(true)
+            // v2.3.4 (사용자 제보): 유튜브에서만 작은 창이 잘 안 되던 문제.
+            // 유튜브는 hidden/visibilitychange 를 보고 스스로 영상을 멈추거나 전체화면을 풉니다.
+            // 배경 재생 잠금을 다시 켜고, 멈춰 있으면 한 번 더 재생을 밀어 줍니다.
+            if (pipKeepPlaying) {
+                val tab = activeTabOrNull()
+                try {
+                    tab?.onResume()
+                    tab?.resumeTimers()
+                    tab?.evaluateJavascript(Scripts.bgToggle(true), null)
+                    tab?.evaluateJavascript(Scripts.PIP_RESUME, null)
+                } catch (t: Throwable) {
+                }
+            }
         } else {
             applyPipChrome(false)
             if (fullscreenHolder == null && !cinemaMode) resetBars()
+            if (pipKeepPlaying) {
+                pipKeepPlaying = false
+                // 작은 창을 나오면 유튜브 배경 재생 잠금을 사용자가 고른 값으로 되돌립니다.
+                try {
+                    activeTabOrNull()?.evaluateJavascript(Scripts.bgToggle(backgroundPlayOn), null)
+                } catch (t: Throwable) {
+                }
+            }
         }
     }
 

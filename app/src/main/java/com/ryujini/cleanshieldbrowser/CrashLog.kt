@@ -77,8 +77,12 @@ object CrashLog {
             val previous = Thread.getDefaultUncaughtExceptionHandler()
             Thread.setDefaultUncaughtExceptionHandler { thread, throwable ->
                 // 1) 먼저 기록합니다. 예전 처리기가 프로세스를 끝내 버리면 그 뒤에는 못 적습니다.
+                // v2.3.4 (사용자 지시): 앱이 시작하자마자 꺼지면 화면의 [파일로 저장] 을 누를 수
+                // 없어 기록을 꺼낼 방법이 없었습니다. 이제는 크래시 처리기 안에서 곧바로
+                // 공개 다운로드 폴더(Download/CleanShield)에 사본을 써 두고, 그 뒤에 예전
+                // 처리기로 넘겨 프로세스를 마무리합니다.
                 try {
-                    record(app, throwable, thread?.name ?: "?")
+                    autoSave(app, throwable, thread?.name ?: "?")
                 } catch (t: Throwable) {
                     Log.d(TAG, "오류를 적지 못했습니다", t)
                 }
@@ -126,6 +130,35 @@ object CrashLog {
             true
         } catch (t: Throwable) {
             false
+        }
+    }
+
+    /**
+     * v2.3.4 (사용자 지시): 예외가 잡히는 **즉시**, 사용자가 아무것도 누르지 않아도
+     * 공개 다운로드 폴더에 `지니오류기록_yyyyMMdd-HHmmss.txt` 사본을 남깁니다.
+     *
+     * 사용자가 [파일로 저장] 을 눌렀을 때와 **같은 자리(Download/CleanShield)·같은 이름**이라,
+     * 앱이 바로 꺼져도 [내 파일] 에서 그 파일을 찾아 보낼 수 있습니다. 앱 안 기록
+     * (`last_crash.txt`)과 지난 오류 사본(`crashlogs/`)도 함께 남깁니다.
+     *
+     * @param exportTo 실제 파일을 쓰는 통로. 테스트에서 갈아 끼울 수 있게 열어 둡니다.
+     * @return 저장한 파일 이름, 못 하면 null.
+     */
+    fun autoSave(
+        context: Context,
+        throwable: Throwable,
+        threadName: String = Thread.currentThread().name ?: "?",
+        now: Long = System.currentTimeMillis(),
+        exportTo: (Context, String, Long) -> String? = { app, text, at -> export(app, text, at) }
+    ): String? {
+        return try {
+            val text = format(throwable, threadName, now)
+            writeFile(file(context), text)
+            saveHistory(context, text, now)
+            exportTo(context, text, now)
+        } catch (t: Throwable) {
+            Log.d(TAG, "오류 기록을 다운로드 폴더에 남기지 못했습니다", t)
+            null
         }
     }
 
@@ -202,7 +235,7 @@ object CrashLog {
      */
     fun export(context: Context, text: String, now: Long = System.currentTimeMillis()): String? {
         return try {
-            val name = "지니오류기록_" + fileTime(now) + ".txt"
+            val name = exportName(now)
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, name)
                 put(MediaStore.MediaColumns.MIME_TYPE, "text/plain")
@@ -225,6 +258,10 @@ object CrashLog {
             null
         }
     }
+
+    /** 공개 다운로드 폴더에 저장할 때 쓰는 파일 이름 (자동 저장·수동 저장이 같습니다, v2.3.4). */
+    fun exportName(now: Long = System.currentTimeMillis()): String =
+        "지니오류기록_" + fileTime(now) + ".txt"
 
     // ---------------------------------------------------------------- 마지막 동작 메모
 

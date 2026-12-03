@@ -680,6 +680,22 @@ object Scripts {
             "; if(!" + value + "){window.__csBg.since=0; window.__csBg.userPause=0;}}}catch(e){}"
     }
 
+    /**
+     * v2.3.4 (사용자 제보): 유튜브에서만 작은 창(PiP)이 잘 안 되던 문제.
+     *
+     * 유튜브 모바일은 작은 창으로 바뀌며 `document.visibilityState` 가 `hidden` 이 되면 자체
+     * 스크립트로 `<video>` 를 멈추거나 전체화면을 풀어 버립니다. 작은 창으로 들어가는 순간
+     * 배경 재생 잠금을 다시 켜고(`bgToggle(true)`), 그런데도 멈춰 있으면 한 번 재생을 밀어 줍니다.
+     * 사용자가 직접 멈춰 둔 영상인지는 앱이 [PIP_PLAYING] 으로 먼저 확인하므로, 여기서는
+     * "작은 창 때문에 멈춘" 경우만 되살립니다.
+     */
+    val PIP_RESUME = "(function(){try{" +
+        "if(window.__csBg){window.__csBg.on=true;window.__csBg.since=0;}" +
+        "var v=document.querySelector('video');" +
+        "if(!v)return '';" +
+        "if(v.paused&&!v.ended){var p=v.play();if(p&&p.catch)p.catch(function(){});}" +
+        "return v.paused?'p':'P';}catch(e){return '';}})();"
+
     val YOUTUBE = """
 (function(){
   try{

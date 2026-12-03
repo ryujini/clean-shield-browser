@@ -3,6 +3,7 @@ package com.ryujini.cleanshieldbrowser
 import android.content.Context
 import androidx.test.core.app.ApplicationProvider
 import org.junit.After
+import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
@@ -172,5 +173,46 @@ class CrashLogTest {
         // 폰에 쓸 곳이 없거나 MediaStore 가 막혀 있어도 예외 없이 null 을 돌려주어야 합니다.
         val name = CrashLog.export(context, CrashLog.format(RuntimeException("저장 시험"), "main", 0L))
         assertTrue("저장에 성공하면 파일 이름, 실패하면 null", name == null || name.endsWith(".txt"))
+    }
+
+    @Test
+    fun aCrashIsSavedToDownloadsWithoutAnyTap() {
+        val time = fixedTime("2026-12-04 08:15:00")
+        var exportedText: String? = null
+        var exportedName: String? = null
+        val name = CrashLog.autoSave(
+            context,
+            IllegalStateException("시작하자마자 꺼졌어요"),
+            "main",
+            time
+        ) { _, text, at ->
+            exportedText = text
+            exportedName = CrashLog.exportName(at)
+            CrashLog.exportName(at)
+        }
+
+        assertEquals("지니오류기록_20261204-081500.txt", name)
+        assertEquals("자동 저장 이름이 수동 저장과 같아야 합니다", CrashLog.exportName(time), exportedName)
+        assertTrue(
+            "다운로드로 넘긴 본문에 예외가 있어야 합니다",
+            exportedText != null && exportedText!!.contains("시작하자마자 꺼졌어요")
+        )
+        assertEquals("앱 안 기록과 같은 본문이어야 합니다", CrashLog.peek(context), exportedText!!.trim())
+        val kept = CrashLog.historyDir(context).listFiles { file -> file.isFile } ?: emptyArray()
+        assertTrue("지난 오류 폴더에도 남아야 합니다", kept.size == 1)
+    }
+
+    @Test
+    fun theCrashHandlerSavesTheFileBeforeItHandsOver() {
+        val source = File(
+            listOf(File("src/main"), File("app/src/main")).first { it.isDirectory },
+            "java/com/ryujini/cleanshieldbrowser/CrashLog.kt"
+        ).readText()
+        val handler = source.indexOf("setDefaultUncaughtExceptionHandler")
+        val save = source.indexOf("autoSave(app, throwable")
+        val handOver = source.indexOf("previous.uncaughtException")
+        assertTrue("처리기 안에서 부릅니다", handler >= 0 && save > handler)
+        assertTrue("예전 처리기로 넘기기 전에 먼저 저장합니다", handOver > save)
+        assertTrue("저장 실패도 앱을 죽이지 않게 감쌉니다", source.contains("catch (t: Throwable) {"))
     }
 }
