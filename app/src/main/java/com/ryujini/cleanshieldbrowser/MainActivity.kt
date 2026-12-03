@@ -3720,23 +3720,34 @@ class MainActivity : Activity() {
             val params = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, height))
                 .build()
-            // v2.3.4 (사용자 제보): 유튜브는 작은 창으로 바뀌면 visibilityState 가 hidden 이 되어
-            // 스스로 영상을 멈춥니다. 들어가기 직전에 배경 재생 잠금을 켜 두고, 작은 창이 된 뒤
-            // ([onPictureInPictureModeChanged]) 한 번 더 재생을 밀어 줍니다.
-            pipKeepPlaying = isYouTubePage() &&
-                (pipPagePlaying || fullscreenVideoPlaying || customView != null || fullscreenHolder != null)
-            pipPagePlaying = false
-            if (pipKeepPlaying) {
-                try {
-                    activeTabOrNull()?.evaluateJavascript(Scripts.bgToggle(true), null)
-                } catch (t: Throwable) {
-                }
-            }
+            // v2.3.4 (사용자 제보): 유튜브가 작은 창에서 스스로 영상을 멈추지 않게 미리 준비합니다.
+            pipKeepPlaying = armYouTubeForPip()
             pipRequestAt = System.currentTimeMillis()
             enterPictureInPictureMode(params)
         } catch (t: Throwable) {
             // 작은 창을 지원하지 않는 기기·런처에서는 그냥 넘어갑니다.
         }
+    }
+
+    /**
+     * v2.3.4 (사용자 제보): 유튜브는 작은 창으로 바뀌면 `visibilityState` 가 hidden 이 되어
+     * 스스로 영상을 멈춥니다. 들어가기 직전에 배경 재생 잠금을 다시 켜 두고, 작은 창이 된 뒤
+     * ([onPictureInPictureModeChanged]) 한 번 더 재생을 밀어 줍니다.
+     *
+     * 사용자가 직접 멈춰 둔 영상은 [tryEnterPip] 에서 걸러지므로, 여기서는 "작은 창 때문에
+     * 멈추는" 유튜브만 되살립니다. 다른 사이트는 건드리지 않습니다.
+     */
+    private fun armYouTubeForPip(): Boolean {
+        val keep = isYouTubePage() &&
+            (pipPagePlaying || fullscreenVideoPlaying || customView != null || fullscreenHolder != null)
+        pipPagePlaying = false
+        if (keep) {
+            try {
+                activeTabOrNull()?.evaluateJavascript(Scripts.bgToggle(true), null)
+            } catch (t: Throwable) {
+            }
+        }
+        return keep
     }
 
     /**

@@ -24,8 +24,16 @@ class PipYouTubeV234Test {
 
     @Test
     fun enteringTheSmallWindowArmsYouTubePlayback() {
-        assertTrue("들어가기 직전에 유튜브인지 봅니다", main.contains("pipKeepPlaying = isYouTubePage() &&"))
-        assertTrue("배경 재생 잠금을 다시 켭니다", main.contains("activeTabOrNull()?.evaluateJavascript(Scripts.bgToggle(true), null)"))
+        assertTrue("들어가기 직전에 준비합니다", main.contains("pipKeepPlaying = armYouTubeForPip()"))
+        val start = main.indexOf("private fun armYouTubeForPip(")
+        assertTrue("준비 함수를 찾지 못했습니다", start >= 0)
+        val body = main.substring(start, main.indexOf("private fun applyPipChrome", start))
+        assertTrue("유튜브인지 봅니다", body.contains("isYouTubePage()"))
+        assertTrue("재생 중이었을 때만 켭니다", body.contains("pipPagePlaying"))
+        assertTrue(
+            "배경 재생 잠금을 다시 켭니다",
+            body.contains("activeTabOrNull()?.evaluateJavascript(Scripts.bgToggle(true), null)")
+        )
     }
 
     @Test
