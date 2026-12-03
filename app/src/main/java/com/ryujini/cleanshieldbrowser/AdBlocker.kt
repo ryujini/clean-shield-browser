@@ -233,6 +233,17 @@ object AdBlocker {
      * listed: /youtubei/v1/player (the video's own metadata) and googlevideo.com (the video
      * bytes) are never touched, which is what keeps playback working.
      */
+    /** v2.3.3: 유튜브가 광고를 불러오는 Google 광고 서버들. */
+    private val YOUTUBE_AD_HOSTS = listOf(
+        "doubleclick.net",
+        "googleadservices.com",
+        "googlesyndication.com",
+        "googletagservices.com",
+        "2mdn.net",
+        "adservice.google.com",
+        "adservice.google.co.kr"
+    )
+
     private val YOUTUBE_AD_PATHS = listOf(
         "/pagead/",
         "/api/stats/ads",
@@ -275,9 +286,38 @@ object AdBlocker {
         "co.in", "com.br", "com.mx", "com.ar", "com.tr", "co.id", "co.th"
     )
 
-    fun isBlocked(rawUrl: String, enabled: Boolean): Boolean {
+    /**
+     * 일반 `광고 · 팝업 차단` 판단 (v2.3.3).
+     *
+     * [keepYouTubeAds] 가 true 면(유튜브 광고 차단 스위치가 꺼져 있고 지금이 유튜브일 때),
+     * 유튜브가 광고를 불러오는 **Google 광고 서버**는 막지 않습니다. 팝업·낚시 창 같은 다른
+     * 광고는 그대로 막습니다 — 두 스위치를 서로 독립적으로 쓰기 위해서입니다.
+     */
+    fun isBlocked(rawUrl: String, enabled: Boolean, keepYouTubeAds: Boolean = false): Boolean {
         if (!enabled) return false
+        if (keepYouTubeAds && isYouTubeAdServer(rawUrl)) return false
         return isAdUrl(rawUrl)
+    }
+
+    /**
+     * 유튜브가 광고를 불러오는 서버인지 (v2.3.3).
+     *
+     * 유튜브 광고 차단 스위치가 꺼져 있을 때, 일반 광고 차단 목록이 이 요청들을 막아
+     * 광고가 나오지 못하던 문제를 가려내기 위한 함수입니다.
+     *  - Google 광고 서버: doubleclick.net · googlesyndication.com · googleadservices.com 등
+     *  - 유튜브 자체 광고 경로: `youtube.com/pagead`, `/api/stats/ads` 등
+     */
+    fun isYouTubeAdServer(rawUrl: String): Boolean {
+        if (rawUrl.isEmpty()) return false
+        val lower = rawUrl.lowercase()
+        if (!lower.startsWith("http")) return false
+        val host = hostOf(lower)
+        if (host.isEmpty()) return false
+        if (YOUTUBE_AD_HOSTS.any { host == it || host.endsWith("." + it) }) return true
+        if (!isYouTubeHost(host)) return false
+        val path = pathOf(lower)
+        if (path.isEmpty()) return false
+        return YOUTUBE_AD_PATHS.any { path.contains(it) } || path.contains("pagead")
     }
 
     fun isAdUrl(rawUrl: String): Boolean {

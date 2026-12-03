@@ -1,7 +1,6 @@
 package com.ryujini.cleanshieldbrowser
 
 import android.app.Activity
-import android.app.PictureInPictureParams
 import android.content.Context
 import android.graphics.Color
 import android.graphics.SurfaceTexture
@@ -15,7 +14,6 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.text.TextUtils
-import android.util.Rational
 import android.view.Gravity
 import android.view.Surface
 import android.view.TextureView
@@ -45,8 +43,6 @@ import java.util.Locale
  *   `setBackgroundColor(BLACK)` 이 걸리면 영상 위에 검은색이 덮여 소리만 났습니다.
  *   이제 **TextureView + MediaPlayer** 로 그립니다. 검은 배경은 뒤쪽 컨테이너에만 있고,
  *   영상은 그 위에 그려집니다.
- * - **홈으로 나가면 작은 창(PiP)** — 재생 중에 홈/다른 앱으로 가면 자동으로
- *   `enterPictureInPictureMode` 로 넘어가 계속 볼 수 있습니다.
  * - **오프닝 건너뛰기(+40초)** — 재생 초반 3분 안에 화면 오른쪽 아래에 넷플릭스 스타일
  *   단추가 떴다가, 누르면 40초 앞으로 가고 바로 사라집니다(15초 뒤 자동으로 사라짐).
  * - ⏪10 · 10⏩ · 배속(0.75x~2x) 단추를 더했습니다.
@@ -60,7 +56,7 @@ import java.util.Locale
  * - 오른쪽 위 ✕ 로 닫으면 원래 밝기로 돌아가고 재생이 멈춥니다.
  *
  * v2.1.3 부터는 Dialog 가 아니라 **지금 화면(Activity) 위에 얹는 전체 화면 뷰** 입니다.
- * 그래야 PiP(작은 창)로 나갈 때 영상이 그대로 보입니다.
+ * 앱 위에 그대로 떠 있어, 페이지로 돌아가도 재생 창이 남습니다.
  */
 class VideoPlayerDialog(
     private val activity: Activity,
@@ -79,7 +75,7 @@ class VideoPlayerDialog(
 ) {
 
     companion object {
-        /** 지금 떠 있는 재생 창. PiP 전환·앱 종료 때 씁니다. */
+        /** 지금 떠 있는 재생 창. 앱 종료 때 정리하려고 씁니다. */
         @Volatile
         var active: VideoPlayerDialog? = null
             private set
@@ -146,7 +142,6 @@ class VideoPlayerDialog(
     private var savedBrightness = WindowManager.LayoutParams.BRIGHTNESS_OVERRIDE_NONE
     private var prepared = false
     private var zoom = 1f
-    private var inPip = false
 
     /** v2.1.3: 오프닝 건너뛰기 단추를 이미 썼는지(한 번만 뜨게). */
     private var skipUsed = false
@@ -154,9 +149,6 @@ class VideoPlayerDialog(
 
     /** v2.1.5: 이 영상에서 `오프닝 건너뛰기` 를 한 번이라도 보여 줬는지(세션당 1회). */
     private var skipSeen = false
-
-    /** v2.1.4: Android 12+ 자동 PiP 를 켜 둔 상태인지. */
-    private var pipAutoEnterOn = false
 
     /**
      * v2.1.5: 폰 저장소에서 고른 동영상(content://...)을 MediaPlayer 가 바로 못 읽을 때
@@ -588,8 +580,6 @@ class VideoPlayerDialog(
                     prepared0.start()
                 } catch (t: Throwable) {
                 }
-                // v2.1.4: 재생이 시작되면 Android 12+ 자동 PiP 를 켜 둡니다.
-                setPipAutoEnter(true)
                 updatePlayButton()
                 ticker.run()
             }
@@ -600,8 +590,6 @@ class VideoPlayerDialog(
                 }
             }
             mp.setOnCompletionListener {
-                // v2.1.4: 영상이 끝나면 자동 PiP 를 끕니다.
-                setPipAutoEnter(false)
                 updatePlayButton()
             }
             mp.setOnErrorListener { _, _, _ ->
@@ -727,8 +715,6 @@ class VideoPlayerDialog(
             if (v.isPlaying) v.pause() else v.start()
         } catch (t: Throwable) {
         }
-        // v2.1.4: 재생할 때만 자동 PiP 를 켭니다.
-        setPipAutoEnter(isPlaying())
         updatePlayButton()
         if (controls?.visibility != View.VISIBLE) {
             controls?.visibility = View.VISIBLE
@@ -741,34 +727,12 @@ class VideoPlayerDialog(
         playBtn?.text = if (playing) "⏸" else "▶"
     }
 
-    /** 지금 영상이 재생 중인지 (PiP 로 나갈지 판단할 때 씁니다). */
+    /** 지금 영상이 재생 중인지. */
     fun isPlaying(): Boolean {
         return try {
             player?.isPlaying == true
         } catch (t: Throwable) {
             false
-        }
-    }
-
-    /** 재생 창이 화면에 떠 있는지 (v2.1.4 — 멈춰 있어도 PiP 로 넘어가게). */
-    fun isOpen(): Boolean = overlay != null
-
-    /**
-     * Android 12+ 자동 PiP 를 켜거나 끕니다 (v2.1.4).
-     *
-     * 재생이 시작될 때 미리 켜 두면, 제스처 내비게이션에서 위로 밀어 홈으로 나갈 때
-     * `onUserLeaveHint()` 가 불리지 않아도 시스템이 알아서 작은 창으로 넘겨 줍니다.
-     * 재생을 멈추거나 창을 닫으면 꺼 둡니다.
-     */
-    private fun setPipAutoEnter(on: Boolean) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        if (pipAutoEnterOn == on) return
-        if (inPip) return
-        val params = pipParams(on) ?: return
-        try {
-            activity.setPictureInPictureParams(params)
-            pipAutoEnterOn = on
-        } catch (t: Throwable) {
         }
     }
 
@@ -835,10 +799,6 @@ class VideoPlayerDialog(
      */
     private fun updateSkipHint(position: Int) {
         val button = skipBtn ?: return
-        if (inPip) {
-            if (button.visibility == View.VISIBLE) hideSkip()
-            return
-        }
         // 이미 눌렀거나(썼거나) 한 번 보여 주고 사라진 뒤에는 다시 띄우지 않습니다.
         if (skipUsed || (skipSeen && button.visibility != View.VISIBLE)) {
             if (button.visibility == View.VISIBLE) hideSkip(true)
@@ -907,66 +867,6 @@ class VideoPlayerDialog(
 
     private val skipHide = Runnable { hideSkip() }
 
-    // ---------------------------------------------------------------- 작은 창(PiP)
-
-    /** PiP 로 들어갈 때 쓸 화면 비율과 설정 (v2.1.3, 요청 5 / v2.1.4 자동 진입). */
-    fun pipParams(autoEnter: Boolean = true): PictureInPictureParams? {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return null
-        return try {
-            val aspect = if (videoAspect > 0.01f) videoAspect else 16f / 9f
-            // PiP 는 0.42 ~ 2.39 사이 비율만 받습니다.
-            val width = 16
-            var height = Math.round(width / aspect)
-            if (height < 7) height = 7
-            if (height > 38) height = 38
-            val builder = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(width, height))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                builder.setAutoEnterEnabled(autoEnter)
-            }
-            builder.build()
-        } catch (t: Throwable) {
-            null
-        }
-    }
-
-    /** PiP 로 들어가면 조작 단추를 모두 숨기고, 돌아오면 다시 보여 줍니다. */
-    fun onPipMode(isInPip: Boolean) {
-        inPip = isInPip
-        val bar = if (isInPip) View.GONE else View.VISIBLE
-        try {
-            topBar?.visibility = bar
-            controls?.visibility = bar
-            gaugeLeft?.visibility = View.GONE
-            gaugeRight?.visibility = View.GONE
-            lightning?.visibility = if (isInPip) View.GONE else View.VISIBLE
-        } catch (t: Throwable) {
-        }
-        if (isInPip) {
-            handler.removeCallbacks(hideControls)
-            try {
-                skipBtn?.visibility = View.GONE
-                hud?.visibility = View.GONE
-            } catch (t: Throwable) {
-            }
-            // v2.3.0 (요구사항 18): 작은 창에서는 검은 띠 없이 영상이 창을 꽉 채웁니다.
-            // (창 비율을 영상 비율로 맞춰 두었으므로, 늘리면 여백이 남지 않습니다.)
-            try {
-                val lp = texture?.layoutParams as? FrameLayout.LayoutParams
-                if (lp != null) {
-                    lp.width = ViewGroup.LayoutParams.MATCH_PARENT
-                    lp.height = ViewGroup.LayoutParams.MATCH_PARENT
-                    texture?.layoutParams = lp
-                }
-            } catch (t: Throwable) {
-            }
-        } else {
-            // 돌아오면 원래의 "비율 지켜 맞춤"으로 되돌립니다.
-            handler.post { applyFit() }
-            showControls()
-        }
-    }
-
     // ---------------------------------------------------------------- 화면 맞춤·확대
 
     /** 영상 비율을 지키며 화면 안에 맞춥니다(레터박스). 검은 배경은 뒤쪽 컨테이너가 칠합니다. */
@@ -1000,16 +900,16 @@ class VideoPlayerDialog(
     /**
      * v2.3.0 (요구사항 20): 재생 중에 아무것도 만지지 않으면 컨트롤 바(위 제목·✕, 아래 막대)를
      * 스르르 감춥니다. 손이 닿으면 다시 나오고, 그때부터 3.5초를 다시 셉니다.
-     * 일시정지·PiP·포커스 녹화 중에는 감추지 않습니다.
+     * 일시정지·포커스 녹화 중에는 감추지 않습니다.
      */
     private fun scheduleHideControls() {
         handler.removeCallbacks(hideControls)
-        if (inPip || focusRecording) return
+        if (focusRecording) return
         handler.postDelayed(hideControls, 3500L)
     }
 
     private val hideControls = Runnable {
-        if (inPip || focusRecording) return@Runnable
+        if (focusRecording) return@Runnable
         if (!isPlaying()) return@Runnable
         try {
             topBar?.let { bar ->
@@ -1269,8 +1169,6 @@ class VideoPlayerDialog(
         } catch (t: Throwable) {
         }
         cachedCopy = null
-        // v2.1.4: 창을 닫으면 자동 PiP 도 끕니다.
-        setPipAutoEnter(false)
         handler.removeCallbacks(ticker)
         handler.removeCallbacks(hideHud)
         handler.removeCallbacks(skipHide)

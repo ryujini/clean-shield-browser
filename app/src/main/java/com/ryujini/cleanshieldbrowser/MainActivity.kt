@@ -5,9 +5,9 @@ import android.animation.ValueAnimator
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.AlertDialog
-import android.app.PictureInPictureParams
 import android.content.ClipData
 import android.content.ClipboardManager
+import android.app.PictureInPictureParams
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -136,7 +136,7 @@ class MainActivity : Activity() {
     /** 전체 화면 영상용 껍데기(확대·이동·꽉 찬 화면 단추). */
     private var fullscreenHolder: FullscreenHolder? = null
 
-    // v2.1.3 (요청 5·6): 전체 화면 영상의 오프닝 건너뛰기 단추와 작은 창(PiP) 상태.
+    // v2.1.3 (요청 6): 전체 화면 영상의 오프닝 건너뛰기 단추.
     private var fullscreenSkip: TextView? = null
     /** v2.1.8 (요구사항 5): 전체화면 영상의 🔴 포커스 녹화 단추. */
     private var fullscreenRecord: TextView? = null
@@ -152,32 +152,6 @@ class MainActivity : Activity() {
     @Volatile
     private var fullscreenVideoAspect = 16f / 9f
 
-    /** 지금 작은 창(PiP) 안에 있는지. */
-    private var inPip = false
-
-    /** v2.1.4: PiP 진입을 요청한 시각. onPause 가 먼저 오는 경우를 메우는 데 씁니다. */
-    private var pipRequestAt = 0L
-
-    /**
-     * v2.2.4 (요구사항 2): 작은 창(PiP) 동안 브라우저 바를 숨겨 두었는지.
-     * 이 값이 true 인 동안에는 [showBars]·[hideBars]·[resetBars] 가 바를 되살리지 않습니다.
-     */
-    private var pipChromeHidden = false
-
-    /** v2.2.4: PiP 안에서 웹 영상만 꽉 차게 고정해 두었는지 (나올 때 되돌립니다). */
-    private var pipVideoFillApplied = false
-
-    /** v2.2.4: PiP 에 들어갈 때 영상이 재생 중이었는지 (돌아와도 계속 재생되게). */
-    private var pipResumeVideo = false
-
-    /**
-     * v2.2.4 (요구사항 2): 지금 화면의 페이지에서 `<video>` 가 재생 중인지.
-     * 전체화면이 아닌 인라인 영상(예: m.youtube.com)으로 홈에 나가도 영상이 멈추지 않고
-     * 작은 창으로 이어지게 하려고 2초마다 페이지에 물어 갱신합니다.
-     */
-    @Volatile
-    private var inlineVideoPlaying = false
-
     /** 설치 허용을 켜고 돌아왔을 때 이어서 물어볼 버전 (v2.2.4). */
     private var pendingUpdateVersion: String? = null
 
@@ -186,16 +160,6 @@ class MainActivity : Activity() {
      * 혹 화면이 안 뜨면 이 시간을 보고 "우리가 손댄 탓인지" 가려 잠시 기능을 꺼 둡니다.
      */
     private var ytPageRewrittenAt = 0L
-
-    /** 시스템이 보는 PiP 상태 (onPause 안에서도 믿을 수 있는 값). */
-    private fun isInPipNow(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
-        return try {
-            isInPictureInPictureMode
-        } catch (t: Throwable) {
-            false
-        }
-    }
 
     // ---------------------------------------------------------------- state
 
@@ -400,6 +364,8 @@ class MainActivity : Activity() {
         internetOn = NetGate.allowed(this)
         redirectGuardOn = prefs.getBoolean("guard", true)
         ytAdBlockOn = prefs.getBoolean("ytadblock", true)
+        // v2.3.3: 동영상 작은 창(PiP) 스위치. 기본은 켜짐입니다.
+        pipOn = prefs.getBoolean("pip", true)
         backgroundPlayOn = prefs.getBoolean("bgplay", true)
         // v2.3.1: 기본은 "바를 숨기지 않음". (숨겼다가 안 돌아오던 문제를 기본값에서 없앱니다)
         barsAutoHideOn = prefs.getBoolean("hide_bars_on_scroll", false)
@@ -535,8 +501,6 @@ class MainActivity : Activity() {
 
     override fun onPause() {
         super.onPause()
-        // v2.2.4: 화면을 떠나면 영상 상태를 묻지 않습니다(배터리).
-        stopVideoWatch()
         // v2.2.2 (요구사항 5): 화면이 내려가면 방향 감지를 꺼 둡니다(배터리).
         handler.removeCallbacks(rotateEnterFullscreenCheck)
         try {
@@ -546,15 +510,9 @@ class MainActivity : Activity() {
         // YouTube background play: WebView.onPause() freezes timers and audio. 화면만
         // 내려가도 소리가 이어지도록 WebView 는 계속 활성 상태로 두고, 앱이 얼지 않도록
         // 전경 서비스를 띄웁니다. 취침 타이머가 도는 동안에도 같은 이유로 살려 둡니다.
-        // v2.1.4: 작은 창(PiP)으로 나갈 때도 화면이 보이는 동안 영상이 멈추지 않도록
-        // WebView 를 쉬게 하지 않습니다. (PiP 는 onPause 까지만 불립니다)
-        // 시스템이 PiP 상태를 먼저 알려 주기도 하고 onPictureInPictureModeChanged 가
-        // 나중에 오기도 해서, 세 가지를 모두 봅니다.
-        val pipNow = inPip || isInPipNow() || System.currentTimeMillis() - pipRequestAt < 4000L
-        // v2.2.4 (요구사항 2): 인라인 `video`(예: m.youtube.com)가 재생 중이면 홈에 나가도
-        // WebView 를 쉬게 하지 않습니다. 작은 창으로 넘어가지 못한 폰에서도 소리와 화면이 이어집니다.
-        val keepAlive = pipNow || inlineVideoPlaying ||
-            (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0
+        // v2.3.3: 작은 창(PiP)에서는 영상이 보이는 중이므로 WebView 를 쉬게 하지 않습니다.
+        val pipNow = inPip || isInPipNow() || System.currentTimeMillis() - pipRequestAt < 3000L
+        val keepAlive = pipNow || (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0
         // v2.1.6 (요청 1): 화면이 내려갈 때마다 지금 열린 탭을 적어 둡니다(앱이 꺼져도 되살림).
         saveTabSession()
         if (keepAlive) {
@@ -562,20 +520,17 @@ class MainActivity : Activity() {
                 for (tab in tabs) tab.onResume()
             } catch (t: Throwable) {
             }
-            // v2.3.2 (PiP 수정 2): Android 12+ 자동 PiP 는 onUserLeaveHint() 없이 onPause() 를
-            // 먼저 부릅니다. 여기서 페이지에 "지금 작은 창"을 알려 주고 WebView 타이머를 살려야
-            // 유튜브가 스스로 pause() 를 치지 않아, 작은 창이 꺼졌다 켜졌다 하지 않습니다.
             if (pipNow) {
-                try {
-                    activeTabOrNull()?.evaluateJavascript(Scripts.PIP_ENTER, null)
-                } catch (t: Throwable) {
+                // 작은 창에서는 타이머까지 살려 유튜브가 스스로 멈추지 않게 합니다.
+                for (tab in tabs) {
+                    try {
+                        tab.resumeTimers()
+                    } catch (t: Throwable) {
+                    }
                 }
-                try {
-                    for (tab in tabs) tab.resumeTimers()
-                } catch (t: Throwable) {
-                }
+            } else {
+                startBackgroundPlayService()
             }
-            if (!pipNow) startBackgroundPlayService()
         } else {
             for (tab in tabs) {
                 try {
@@ -593,8 +548,6 @@ class MainActivity : Activity() {
         // (웹 화면에서 세로 → 가로로 돌리면 재생 중인 영상을 전체화면에 넣습니다)
         if (fullscreenHolder == null) rotateToFullscreenGuard.start()
         if (this::topBar.isInitialized) watchOrientation()
-        // v2.2.4 (요구사항 2): 화면의 영상이 재생 중인지 지켜봅니다(인라인 영상 PiP·계속 재생).
-        startVideoWatch()
         // v2.2.4 (요구사항 1): 설치 허용을 켜고 돌아왔으면 업데이트를 이어서 물어봅니다.
         val pendingUpdate = pendingUpdateVersion
         if (pendingUpdate != null && Updater.canInstall(this)) {
@@ -623,8 +576,6 @@ class MainActivity : Activity() {
         // v2.3.1: VPN 서버 감시와 창 상태 알림을 정리합니다. (터널 자체는 엔진이 계속 돌립니다.)
         stopVpnWatch()
         VpnTunnel.removeListener(vpnPhaseWatcher)
-        stopVideoWatch()
-        handler.removeCallbacks(pipVideoWatch)
         // v2.2.2: 방향 감지와 돌려서 전체화면 예약도 함께 정리합니다.
         try {
             orientationListener?.disable()
@@ -1277,8 +1228,8 @@ class MainActivity : Activity() {
 
     private fun hideBars() {
         if (barsHidden) return
-        // v2.2.4 (요구사항 2): 작은 창(PiP) 안에서는 바가 영상을 가리지 않게 사그라지지 않습니다.
-        if (pipChromeHidden || inPip) return
+        // 작은 창(PiP) 안에서는 바를 만지지 않습니다(v2.3.3).
+        if (pipChromeHidden) return
         if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
         if (topBar.visibility != View.VISIBLE && bottomBar.visibility != View.VISIBLE) return
         barsHidden = true
@@ -1296,9 +1247,8 @@ class MainActivity : Activity() {
 
     private fun showBars() {
         scrollAccum = 0
-        // v2.2.4 (요구사항 2): PiP 안에서는 페이지가 새로 그려져도 바를 되살리지 않습니다.
-        // (페이지 로딩이 끝나며 바가 나타나 작은 창 안에서 영상을 가리던 문제를 막습니다)
-        if (pipChromeHidden || inPip) return
+        // 작은 창(PiP) 안에서는 페이지가 새로 그려져도 바를 되살리지 않습니다(v2.3.3).
+        if (pipChromeHidden) return
         if (!barsHidden) return
         if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
         barsHidden = false
@@ -1312,8 +1262,8 @@ class MainActivity : Activity() {
     private fun resetBars() {
         barsHidden = false
         scrollAccum = 0
-        // v2.2.4 (요구사항 2): PiP 안에서는 바를 되살리지 않습니다.
-        if (pipChromeHidden || inPip) return
+        // 작은 창(PiP) 안에서는 바를 되살리지 않습니다(v2.3.3).
+        if (pipChromeHidden) return
         if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
         topBar.animate().cancel()
         bottomBar.animate().cancel()
@@ -1714,6 +1664,15 @@ class MainActivity : Activity() {
         //         글자 선택 도구가 미리보기 카드 위에 뜨지 않게 합니다.
         target.setOnLongClickListener {
             val url = target.url ?: ""
+            // v2.3.3: 유튜브 카드는 글자를 꾹 누르면 글자 선택 도구가 먼저 떠 대기열 메뉴를 가렸습니다.
+            // 유튜브 페이지에서는 기본 선택 도구 대신, 손가락 자리의 영상 카드로 대기열 메뉴를 엽니다.
+            if (AdBlocker.isYouTubeHost(AdBlocker.hostOfUrl(url))) {
+                try {
+                    target.evaluateJavascript(Scripts.YT_QUEUE_LONG_PRESS, null)
+                } catch (t: Throwable) {
+                }
+                return@setOnLongClickListener true
+            }
             url.isBlank() || url.startsWith(START_ORIGIN) || url.startsWith("data:") ||
                 (peekHoldActive && System.currentTimeMillis() - peekHoldAt < 6000)
         }
@@ -2320,7 +2279,12 @@ class MainActivity : Activity() {
                 countBlocked("ad")
                 return blockedResponse()
             }
-            if (AdBlocker.isBlocked(url, adBlockOn)) {
+            // v2.3.3: 유튜브 광고 차단 스위치가 꺼져 있으면, 일반 광고 차단이 켜져 있어도
+            // 유튜브가 광고를 불러오는 Google 광고 서버는 막지 않습니다(두 스위치 독립).
+            // 팝업·납치 창 같은 다른 광고는 그대로 막습니다.
+            val youtubeAdsAllowed = !ytAdBlockOn &&
+                (isYouTubePage() || AdBlocker.isYouTubeAdServer(url))
+            if (AdBlocker.isBlocked(url, adBlockOn, keepYouTubeAds = youtubeAdsAllowed)) {
                 countBlocked("ad")
                 return blockedResponse()
             }
@@ -2652,9 +2616,6 @@ class MainActivity : Activity() {
             startFullscreenWatch()
             // v2.1.6 (요청 2): 웹 전체 화면으로 본 영상의 페이지를 🕒 최근 본 영상에 적어 둡니다.
             recordFullscreenWebVideo()
-            // v2.1.4: 삼성 제스처 내비게이션에서 위로 밀어 홈으로 나갈 때도 onUserLeaveHint 를
-            // 놓치지 않도록, 전체 화면에 들어오는 순간 Android 12+ 의 자동 PiP 를 켜 둡니다.
-            enablePipAutoEnter(fullscreenVideoAspect)
             // v2.1.8 (요구사항 4): 가로로 보다가 세로로 돌리면 웹 화면으로 돌아오게 지켜봅니다.
             startRotationWatch()
         }
@@ -2832,8 +2793,11 @@ class MainActivity : Activity() {
      *
      * 페이지에 전체화면을 청하고(`<video>.requestFullscreen`), 사이트가 받아 주면
      * [onShowCustomView] 로 들어와 지금까지의 전체화면 기능(두 번 톡 ±10초·핀치·회전 복귀)을
-     * 그대로 씁니다. 0.8초가 지나도 열리지 않으면(손짓 없는 요청을 브라우저가 거절하는 경우)
-     * [enterCinemaMode] 로 내려가 영상만 화면에 꽉 차게 보여 줍니다.
+     * 그대로 씁니다.
+     *
+     * v2.3.3 (사용자 지시): 사이트가 전체화면을 거절하거나 브라우저가 막으면 **아무것도 하지
+     * 않습니다**. 예전에는 대신 시네아 모드(영상만 화면에 고정)로 띄웠는데, 돌리기만 해도
+     * 앱 화면이 제멋대로 바뀌어 불편하다는 지적에 따라 그 폴백을 걷어 냈습니다.
      */
     private fun enterFullscreenForRotatedVideo() {
         if (fullscreenHolder != null || customView != null || cinemaMode) return
@@ -2842,12 +2806,11 @@ class MainActivity : Activity() {
         try {
             tab.evaluateJavascript(Scripts.AUTO_FULLSCREEN) { raw ->
                 when (decodeJsString(raw)) {
-                    // v2.3.2 (시네아 모드 수정 3): 지금 유튜브 광고가 재생 중이면 광고를 키우지
-                    // 않고, 본 영상이 시작된 뒤 다시 시도합니다(최대 몇 초).
+                    // v2.3.2: 지금 유튜브 광고가 재생 중이면 광고를 키우지 않고,
+                    // 본 영상이 시작된 뒤 다시 시도합니다(최대 몇 초).
                     "A" -> scheduleCinemaAfterAd()
-                    "F" -> handler.postDelayed({
-                        if (fullscreenHolder == null && customView == null) enterCinemaMode()
-                    }, 350L)
+                    // v2.3.3: 사이트 전체화면이 열렸으면(onShowCustomView 가 처리) 더 할 일이 없고,
+                    // 거절·차단이면 아무것도 하지 않습니다(시네아 모드 폴백 제거).
                     else -> {
                     }
                 }
@@ -3139,8 +3102,6 @@ class MainActivity : Activity() {
         stopRotationWatch()
         // v2.1.8: 전체화면 속에서 녹화 중이었다면 포커스 화면도 걷어 냅니다(녹화는 계속).
         if (focusOverlay != null) exitFocusRecording()
-        // v2.1.4: 전체 화면을 나가면 자동 PiP 도 끕니다 (재생 창이 떠 있으면 그쪽 설정을 지킵니다).
-        if (VideoPlayerDialog.active == null) disablePipAutoEnter()
         val view = customView
         try {
             holder.removeAllViews()
@@ -3184,7 +3145,7 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- 오프닝 건너뛰기·PiP (v2.1.3)
+    // ---------------------------------------------------------------- 오프닝 건너뛰기 (v2.1.3)
 
     /** 전체 화면 영상의 `오프닝 건너뛰기` 단추. 처음엔 숨김이고, 재생 초반 3분 안에 나타납니다. */
     private fun fullscreenSkipButton(): TextView {
@@ -3293,7 +3254,7 @@ class MainActivity : Activity() {
      */
     private fun showFullscreenSkipForOpening() {
         val button = fullscreenSkip ?: return
-        if (fullscreenSkipUsed || fullscreenSkipSeen || inPip) return
+        if (fullscreenSkipUsed || fullscreenSkipSeen) return
         fullscreenSkipSeen = true
         fullscreenSkipShownAt = System.currentTimeMillis()
         try {
@@ -3342,7 +3303,7 @@ class MainActivity : Activity() {
      * 기존 [updateFullscreenSkip] 규칙(0~180초에서만)을 그대로 씁니다.
      */
     private fun showSkipForOpaqueFullscreen() {
-        if (fullscreenHolder == null || inPip) return
+        if (fullscreenHolder == null) return
         val elapsed = System.currentTimeMillis() - fullscreenEnteredAt
         if (!FullscreenSkipRule.shouldShowOpaque(elapsed, fullscreenSkipUsed, fullscreenSkipSeen, fullscreenSkipOpaqueTried)) {
             return
@@ -3363,7 +3324,6 @@ class MainActivity : Activity() {
      */
     private fun updateFullscreenSkip(playing: Boolean, positionSeconds: Int) {
         val button = fullscreenSkip ?: return
-        if (inPip) return
         // 한 번 보여 주고 숨긴 뒤에는 다시 띄우지 않습니다(세션당 1회).
         if (fullscreenSkipUsed || (fullscreenSkipSeen && button.visibility != View.VISIBLE)) {
             if (button.visibility == View.VISIBLE) hideFullscreenSkip(true)
@@ -3557,112 +3517,98 @@ class MainActivity : Activity() {
         }
     }
 
-    // ---------------------------------------------------------------- 작은 창(PiP)
+    // ---------------------------------------------------------------- 작은 창(PiP) (v2.3.3)
 
     /**
-     * 재생 중에 홈·다른 앱으로 나가면 자동으로 작은 창(PiP)으로 넘어갑니다 (v2.1.3, 요청 5).
-     * 영상이 멈춰 있거나 전체 화면 영상이 아니면 아무 것도 하지 않습니다.
+     * 설정의 `동영상 작은 창(PiP)` 스위치 (v2.3.3).
+     *
+     * v2.3.2 까지의 PiP 는 조각이 많았습니다(자동 진입 · 페이지 고정 · 지켜보는 고리 · 깃발).
+     * 그 조각들이 서로 어긋나 작은 창이 꺼졌다 켜지고 화면이 가려졌습니다. v2.3.3 에서는 그 코드를
+     * **전부 걷어 내고** 필요한 세 가지만 다시 만들었습니다.
+     *  1. 홈으로 나가려 할 때([onPictureInPictureModeChanged] 로 들어갈 때) 영상이 재생 중이면 진입
+     *  2. 작은 창 안에서는 브라우저 바를 숨기고([applyPipChrome]) WebView 를 깨워 둘
+     *  3. 돌아오면 바를 되돌림
+     * 꺼 두면 [onUserLeaveHint] 에서 아무것도 하지 않습니다.
+     */
+    private var pipOn = true
+
+    /** 지금 작은 창 안에 있는지. */
+    private var inPip = false
+
+    /** 작은 창 진입을 청한 시각. onPause 가 먼저 오는 경우를 메우는 데 씁니다. */
+    private var pipRequestAt = 0L
+
+    /** 작은 창 동안 브라우저 바를 숨겨 둔 상태인지 (숨긴 동안에는 스크롤이 바를 되살리지 않게). */
+    private var pipChromeHidden = false
+
+    /** 시스템이 보는 작은 창 상태 (onPause 안에서도 믿을 수 있는 값). */
+    private fun isInPipNow(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
+        return try {
+            isInPictureInPictureMode
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * 홈·다른 앱으로 나가려 할 때 (v2.3.3).
+     * 스위치가 켜져 있고 **영상이 실제로 보이고 있을 때만** 작은 창으로 넘깁니다.
      */
     override fun onUserLeaveHint() {
         super.onUserLeaveHint()
-        tryEnterPictureInPicture()
+        tryEnterPip()
     }
 
-    private fun tryEnterPictureInPicture() {
+    private fun tryEnterPip() {
+        if (!pipOn) return
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
-        if (inPip) return
-        val player = VideoPlayerDialog.active
-        // v2.1.4: 재생 창은 멈춰 있어도(열려 있으면) 작은 창으로 넘어갑니다.
-        val fromPlayer = player != null && (player.isPlaying() || player.isOpen())
-        // v2.1.4: 웹 전체화면은 영상 상태를 읽지 못하는 사이트(iframe)도 있으므로
-        // 재생 여부와 상관없이「전체 화면이면 무조건」작은 창으로 넘어갑니다.
-        val fromFullscreen = fullscreenHolder != null
-        // v2.2.4 (요구사항 2): 전체화면이 아닌 인라인 `video`(예: m.youtube.com)가 재생 중이면
-        // 그것도 작은 창으로 이어 갑니다. (전에 잃어버린 영상 상태는 위치·크기로도 확인했습니다)
-        val fromInlineVideo = !fromFullscreen && !fromPlayer && inlineVideoPlaying
-        if (!fromPlayer && !fromFullscreen && !fromInlineVideo) return
-        // PiP 에 들어가면 영상은 계속 재생되도록 기억해 둡니다.
-        pipResumeVideo = true
-        val params = when {
-            fromPlayer -> player?.pipParams()
-            fromFullscreen -> pipParams(fullscreenVideoAspect, true)
-            else -> pipParams(fullscreenVideoAspect, false)
+        if (inPip || isInPipNow()) return
+        // 1) 웹 전체화면 영상이면 그대로 작은 창으로.
+        if (customView != null || fullscreenHolder != null) {
+            enterPip()
+            return
         }
-        // v2.3.1: 들어가기 직전에도 깃발을 켜 둡니다(진입 이벤트가 늦게 와도 유튜브가 멈추지 않게).
+        // 2) 앱 안 재생 창이 재생 중이면 그대로 작은 창으로.
+        val player = VideoPlayerDialog.active
+        if (player != null) {
+            if (player.isPlaying()) enterPip()
+            return
+        }
+        // 3) 페이지 안의 <video> 가 실제로 재생 중이면 작은 창으로. (작은 미리보기 영상 제외)
+        val tab = activeTabOrNull() ?: return
+        if (isHomePage()) return
         try {
-            activeTabOrNull()?.evaluateJavascript(Scripts.PIP_ENTER, null)
+            tab.evaluateJavascript(Scripts.PIP_PLAYING) { raw ->
+                if (decodeJsString(raw) == "P" && !isFinishing && !isDestroyed) enterPip()
+            }
         } catch (t: Throwable) {
         }
+    }
+
+    /** 영상 비율로 작은 창을 엽니다. 실패해도 앱 화면은 그대로 둡니다. */
+    private fun enterPip() {
         try {
-            if (params != null) {
-                pipRequestAt = System.currentTimeMillis()
-                enterPictureInPictureMode(params)
+            val ratio = if (fullscreenVideoAspect.isFinite() && fullscreenVideoAspect > 0.2f) {
+                fullscreenVideoAspect
             } else {
-                pipRequestAt = System.currentTimeMillis()
-                enterPictureInPictureMode()
+                16f / 9f
             }
+            // PiP 는 0.42 ~ 2.39 사이 비율만 받습니다.
+            val height = Math.round(16f / ratio).coerceIn(7, 38)
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, height))
+                .build()
+            pipRequestAt = System.currentTimeMillis()
+            enterPictureInPictureMode(params)
         } catch (t: Throwable) {
             // 작은 창을 지원하지 않는 기기·런처에서는 그냥 넘어갑니다.
         }
     }
 
     /**
-     * 영상 비율로 PiP 창 비율을 만듭니다 (0.42 ~ 2.39 사이만 허용).
-     * [autoEnter] 를 켜면 Android 12+ 에서 홈으로 밀어 나갈 때 시스템이 알아서 PiP 로 넘깁니다.
-     */
-    private fun pipParams(aspect: Float, autoEnter: Boolean = false): PictureInPictureParams? {
-        return try {
-            val ratio = if (aspect.isFinite() && aspect > 0.01f) aspect else 16f / 9f
-            var height = Math.round(16f / ratio)
-            if (height < 7) height = 7
-            if (height > 38) height = 38
-            val builder = PictureInPictureParams.Builder()
-                .setAspectRatio(Rational(16, height))
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                builder.setAutoEnterEnabled(autoEnter)
-            }
-            builder.build()
-        } catch (t: Throwable) {
-            null
-        }
-    }
-
-    /**
-     * Android 12+ 자동 PiP 를 미리 켜 둡니다 (v2.1.4).
-     *
-     * 제스처 내비게이션(삼성 갤럭시 등)에서 위로 밀어 홈으로 나가면 `onUserLeaveHint()` 가
-     * 불리지 않는 경우가 있습니다. 그때도 시스템이 곧바로 작은 창으로 넘겨 줍니다.
-     */
-    private fun enablePipAutoEnter(aspect: Float) {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        if (inPip) return
-        val params = pipParams(aspect, true) ?: return
-        try {
-            setPictureInPictureParams(params)
-        } catch (t: Throwable) {
-        }
-    }
-
-    /** 자동 PiP 를 끕니다 (v2.1.4) — 전체 화면·재생 창을 닫았을 때. */
-    private fun disablePipAutoEnter() {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return
-        if (inPip) return
-        val params = pipParams(fullscreenVideoAspect, false) ?: return
-        try {
-            setPictureInPictureParams(params)
-        } catch (t: Throwable) {
-        }
-    }
-
-    /**
-     * 작은 창(PiP)에 들어가면 브라우저 UI 를 모두 숨기고, 돌아오면 다시 보여 줍니다 (v2.2.4).
-     *
-     * 사용자 신고: 홈으로 나가 작은 창으로 들어가면 상단 주소창·하단 툴바가 작은 창 안에 함께
-     * 쪼그라들어 영상을 가렸습니다. 이제 PiP 진입 순간
-     *  - 위·아래 바, 진행 막대, 떠 있던 카드·미리보기, ✕·오프닝 단추를 모두 감추고,
-     *  - 전체화면이 아닌 인라인 영상은 페이지에 고정해 작은 창을 꿹 채우며([Scripts.pipFill]),
-     *  - 나올 때는 그 스타일·바를 정확히 원래대로 돌립니다.
-     * 진입 직후 한 번 더 확인해(350ms) 페이지가 다시 그려지며 바를 되살리는 경우까지 막습니다.
+     * 작은 창에 들어가면 주소창·툴바·진행 막대를 숨기고, 돌아오면 되돌립니다 (v2.3.3).
+     * 페이지는 건드리지 않습니다 — 영상만 남기고 나머지 UI 는 앱이 숨깁니다.
      */
     override fun onPictureInPictureModeChanged(
         isInPictureInPictureMode: Boolean,
@@ -3670,68 +3616,29 @@ class MainActivity : Activity() {
     ) {
         super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
         inPip = isInPictureInPictureMode
-        try {
-            VideoPlayerDialog.active?.onPipMode(isInPictureInPictureMode)
-        } catch (t: Throwable) {
-        }
-        try {
-            fullscreenHolder?.setPipMode(isInPictureInPictureMode)
-        } catch (t: Throwable) {
-        }
         if (isInPictureInPictureMode) {
-            // v2.3.1 (요구사항 3): 페이지에도 "지금 작은 창"이라고 알려 줍니다. 유튜브 스크립트는
-            // 이 깃발이 켜진 동안 document.hidden 을 false 로 고정해 스스로 멈추지 않습니다.
-            try {
-                activeTabOrNull()?.evaluateJavascript(Scripts.PIP_ENTER, null)
-            } catch (t: Throwable) {
-            }
-            // onPause 와 순서가 엇갈려 탭이 잠깐 쉬었더라도, 작은 창에서는 다시 살립니다.
+            // WebView 가 영상을 멈추지 않도록 탭을 깨워 두고 타이머를 살립니다.
             for (tab in tabs) {
                 try {
                     tab.onResume()
+                    tab.resumeTimers()
                 } catch (t: Throwable) {
                 }
             }
             applyPipChrome(true)
-            enterPipVideoFill()
-            startPipVideoWatch()
-            handler.postDelayed({
-                if (inPip) applyPipChrome(true)
-            }, 350L)
         } else {
-            // v2.3.1 (요구사항 1): 어떤 경로로 돌아왔든 "바 숨김" 상태를 먼저 확실히 풉니다.
-            pipChromeHidden = false
-            try {
-                activeTabOrNull()?.evaluateJavascript(Scripts.PIP_EXIT, null)
-            } catch (t: Throwable) {
-            }
-            handler.removeCallbacks(pipVideoWatch)
-            restorePipVideo()
             applyPipChrome(false)
-            // v2.1.4: 작은 창에서 돌아오면 전체 화면 영상은 자동 PiP 를 다시 켜 두어
-            // 한 번 더 홈으로 나가도 또 작은 창으로 넘어가게 합니다.
-            if (fullscreenHolder != null) {
-                enablePipAutoEnter(fullscreenVideoAspect)
-            } else if (VideoPlayerDialog.active == null && inlineVideoPlaying) {
-                enablePipAutoEnter(fullscreenVideoAspect)
-            } else if (VideoPlayerDialog.active == null) {
-                disablePipAutoEnter()
-            }
             if (fullscreenHolder == null && !cinemaMode) resetBars()
         }
     }
 
-    /**
-     * PiP 동안 브라우저 UI 를 감추거나(hidden=true) 되돌립니다 (v2.2.4, 요구사항 2).
-     * 영상만 작은 창을 꿹 차게 남기고, 주소창·툴바·탭 단추는 자리도 차지하지 않게 GONE 입니다.
-     */
+    /** 작은 창 동안 브라우저 UI 를 감추거나(hidden=true) 되돌립니다. */
     private fun applyPipChrome(hidden: Boolean) {
         if (!this::topBar.isInitialized || !this::bottomBar.isInitialized) return
         pipChromeHidden = hidden
         try {
             topBar.animate().cancel()
             bottomBar.animate().cancel()
-            progressBar.animate().cancel()
             if (hidden) {
                 barsHidden = false
                 scrollAccum = 0
@@ -3741,154 +3648,19 @@ class MainActivity : Activity() {
                 fullscreenSkip?.visibility = View.GONE
                 fullscreenRecord?.visibility = View.GONE
                 handler.removeCallbacks(fullscreenSkipHide)
-                cinemaExitButton?.visibility = View.GONE
                 // 떠 있던 즐겨찾기 카드·링크 미리보기는 작은 창에 두지 않습니다.
                 if (quickPanel != null) hideQuickPanel()
                 if (peekPanel != null) hidePeek()
-                root.setBackgroundColor(Color.BLACK)
-                if (this::contentHolder.isInitialized) contentHolder.setBackgroundColor(Color.BLACK)
             } else {
                 topBar.translationY = 0f
                 bottomBar.translationY = 0f
                 if (fullscreenHolder == null) {
                     topBar.visibility = View.VISIBLE
                     bottomBar.visibility = View.VISIBLE
-                }
-                if (cinemaExitButton != null) {
-                    cinemaExitButton?.visibility = if (cinemaMode) View.VISIBLE else View.GONE
-                }
-                if (this::root.isInitialized) root.setBackgroundColor(Skin.bg(this))
-                if (this::contentHolder.isInitialized) {
-                    contentHolder.setBackgroundColor(
-                        if (Skin.dark(this)) 0xFF0F1218.toInt() else Color.WHITE
-                    )
+                    progressBar.visibility = View.VISIBLE
                 }
             }
         } catch (t: Throwable) {
-        }
-    }
-
-    /**
-     * PiP 에서 인라인 영상을 고정해 작은 창을 꿹 차게 만듭니다 (v2.2.4 → v2.3.2).
-     *
-     * v2.3.1 은 전체화면(`fullscreenHolder != null`)일 때 그냥 돌아가, 유튜브 전체화면 영상이
-     * 작은 창에서 꽉 차지 않고 플레이어 여백·UI 가 남았습니다. v2.3.2 는 전체화면일 때도
-     * 배율·이동을 1f/0f 로 맞춰(중앙 맞춤) 작은 창을 가득 채웁니다.
-     */
-    private fun enterPipVideoFill() {
-        val holder = fullscreenHolder
-        if (holder != null) {
-            try {
-                holder.setPipMode(true)
-                holder.fitForPip()
-            } catch (t: Throwable) {
-            }
-            return
-        }
-        val tab = activeTabOrNull() ?: return
-        try {
-            tab.evaluateJavascript(Scripts.pipFill(pipResumeVideo)) { raw ->
-                if (decodeJsString(raw) == "C") pipVideoFillApplied = true
-            }
-        } catch (t: Throwable) {
-        }
-    }
-
-    /** PiP 에서 바꿔 둔 페이지 스타일을 원래대로 돌립니다 (v2.2.4). */
-    private fun restorePipVideo() {
-        if (!pipVideoFillApplied) return
-        pipVideoFillApplied = false
-        try {
-            activeTabOrNull()?.evaluateJavascript(Scripts.PIP_RESTORE) { }
-        } catch (t: Throwable) {
-        }
-    }
-
-    /**
-     * PiP 안에 있는 동안 영상을 살펴, 멈추지 않게 하고 고정 화면도 유지합니다.
-     *
-     * v2.3.2 (PiP 수정 2): 1초마다 스타일을 되돌렸다 다시 걸어 작은 창이 깜빡이고 영상이
-     * 꺼졌다 켜졌습니다. 이제 2초마다 **가벼게** 확인만 하고, 멈춰 있을 때만 `play()` 를 미네며,
-     * 영상이 새로 갈아 붙었을 때(`'N'`)만 다시 꽉 채웁니다. 20초 제한 없이 작은 창에 있는 동안
-     * 계속 지켜봅니다.
-     */
-    private var pipVideoTicks = 0
-    private val pipVideoWatch = object : Runnable {
-        override fun run() {
-            if (!inPip)
-                return
-            pipVideoTicks++
-            try {
-                val tab = activeTabOrNull()
-                val holder = fullscreenHolder
-                if (holder != null) {
-                    // 웹 전체화면 영상: 전체화면 뷰가 그대로 작은 창을 채우므로 배율·이동만 중앙
-                    // 맞춤(1f/0f)으로 두고, 페이지만 다시 재생을 밀어 줍니다.
-                    holder.fitForPip()
-                    tab?.evaluateJavascript(Scripts.RESUME_VIDEO, null)
-                } else {
-                    tab?.evaluateJavascript(Scripts.PIP_KEEP) { raw ->
-                        if (!inPip) return@evaluateJavascript
-                        if (decodeJsString(raw) == "N") enterPipVideoFill()
-                    }
-                }
-            } catch (t: Throwable) {
-            }
-            if (inPip) handler.postDelayed(this, PIP_KEEP_INTERVAL_MS)
-        }
-    }
-
-    private fun startPipVideoWatch() {
-        handler.removeCallbacks(pipVideoWatch)
-        pipVideoTicks = 0
-        handler.postDelayed(pipVideoWatch, 700L)
-    }
-
-    /**
-     * 화면의 `<video>` 가 재생 중인지 2초마다 페이지에 물어봅니다 (v2.2.4, 요구사항 2).
-     * 인라인 영상으로 홈에 나가도 ① 작은 창으로 이어지고 ② WebView 가 얕지 않게 합니다.
-     */
-    private val videoWatch = object : Runnable {
-        override fun run() {
-            try {
-                if (!inPip && fullscreenHolder == null && VideoPlayerDialog.active == null && !isFinishing) {
-                    val tab = activeTabOrNull()
-                    if (tab != null && !isHomePage()) {
-                        tab.evaluateJavascript(Scripts.INLINE_VIDEO_PLAYING) { raw ->
-                            setInlineVideoPlaying(decodeJsString(raw) == "P")
-                        }
-                    } else {
-                        setInlineVideoPlaying(false)
-                    }
-                }
-            } catch (t: Throwable) {
-            } finally {
-                if (!inPip && !isFinishing && !isDestroyed) handler.postDelayed(this, 2000L)
-            }
-        }
-    }
-
-    private fun startVideoWatch() {
-        handler.removeCallbacks(videoWatch)
-        handler.postDelayed(videoWatch, 1200L)
-    }
-
-    private fun stopVideoWatch() {
-        handler.removeCallbacks(videoWatch)
-    }
-
-    /**
-     * 인라인 영상 재생 상태가 바뀌면 Android 12+ 자동 PiP 를 켜고 끕니다.
-     * 제스처 내비게이션에서 위로 밀어 홈으로 나갈 때도 작은 창으로 이어집니다.
-     */
-    private fun setInlineVideoPlaying(playing: Boolean) {
-        if (inlineVideoPlaying == playing) return
-        inlineVideoPlaying = playing
-        if (playing) {
-            pipResumeVideo = true
-            enablePipAutoEnter(fullscreenVideoAspect)
-        } else if (fullscreenHolder == null && VideoPlayerDialog.active == null) {
-            disablePipAutoEnter()
         }
     }
 
@@ -4151,38 +3923,6 @@ class MainActivity : Activity() {
             measureFillScale()
         }
 
-        /** v2.1.3: 작은 창(PiP) 안에서는 배율 단추·안내를 숨깁니다. */
-        private var pipMode = false
-
-        fun setPipMode(value: Boolean) {
-            pipMode = value
-            if (value) {
-                try {
-                    hud?.visibility = View.GONE
-                } catch (t: Throwable) {
-                }
-            }
-        }
-
-        /**
-         * v2.3.2 (PiP 수정 1): 작은 창에서는 배율·이동을 중앙 맞춤(1f/0f)으로 되돌립니다.
-         *
-         * 큰 화면에서 두 손가락으로 확대해 둔 채 홈으로 나가면, 작은 창 안에서는 영상의 일부만
-         * 보여 꽉 차지 않습니다. 작은 창에 들어올 때·있는 동안 이 값을 맞춰 영상 전체가
-         * 작은 창 가운데에 꿹 차게 보이도록 합니다.
-         */
-        fun fitForPip() {
-            if (!pipMode) return
-            try {
-                zoomAnim?.cancel()
-            } catch (t: Throwable) {
-            }
-            zoom = 1f
-            transX = 0f
-            transY = 0f
-            applyTransform()
-        }
-
         override fun onLayout(changed: Boolean, l: Int, t: Int, r: Int, b: Int) {
             super.onLayout(changed, l, t, r, b)
             if (changed && width >= dp(20) && height >= dp(20)) measureFillScale()
@@ -4290,15 +4030,6 @@ class MainActivity : Activity() {
         }
 
         override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-            // v2.3.0 (요구사항 7): 작은 창(PiP)에서는 손짓을 잡지 않고 영상(페이지 컨트롤)에
-            // 그대로 넘깁니다. 그래야 작은 창을 눌러 조작·확대가 됩니다.
-            if (pipMode) {
-                return try {
-                    super.dispatchTouchEvent(ev)
-                } catch (t: Throwable) {
-                    true
-                }
-            }
             scaleDetector.onTouchEvent(ev)
             // v2.2.2 (요구사항 2): 두 번 톡(왼쪽 -10초 / 오른쪽 +10초)을 알아챕니다.
             tapDetector.onTouchEvent(ev)
@@ -4566,7 +4297,12 @@ class MainActivity : Activity() {
                 // v2.2.4 (요구사항 3): 광고 숨김 CSS 는 HTML 과 함께 못 넣었어도 여기서 한 번 더 심어
                 // 두어, 다음 페이지 이동 없이 목록·배너가 새로 그려지는 경우에도 번쩍이지 않게 합니다.
                 if (ytAdBlockOn) target.evaluateJavascript(Scripts.YOUTUBE_EARLY_STYLE, null)
-                target.evaluateJavascript(Scripts.youtube(backgroundPlayOn), null)
+                // v2.3.3: 스위치가 꺼져 있으면 광고 숨김·건너뛰기를 넣지 않습니다.
+                // 배경 재생 잠금만 켜 두어, 광고를 보면서도 화면을 꺼도 소리가 이어집니다.
+                target.evaluateJavascript(
+                    Scripts.youtube(backgroundPlayOn, ads = ytAdBlockOn),
+                    null
+                )
                 // v2.3.0 (요구사항 2): 영상이 끝나면 알려 주는 감시와, 길게 누르기 때 대기열 메뉴를
                 // 여는 통로를 함께 심습니다.
                 target.evaluateJavascript(Scripts.YOUTUBE_QUEUE, null)
@@ -4921,7 +4657,7 @@ class MainActivity : Activity() {
             }
         } catch (t: Throwable) {
         }
-        // 📱 로 고른 영상도 앱 안 재생 창(확대·PiP·오프닝 건너뛰기)에서 그대로 봅니다.
+        // 📱 로 고른 영상도 앱 안 재생 창(확대·오프닝 건너뛰기)에서 그대로 봅니다.
         // v2.1.7 (요구사항 4): 여기서도 한 번 더 닫아, 어떤 경로로 들어와도 목록 창이 남지 않게 합니다.
         // v2.1.8 (요구사항 1): 설정·영상 다운로드 창까지 모두 닫습니다.
         closeAllModals()
@@ -5891,6 +5627,15 @@ class MainActivity : Activity() {
                 toast("백그라운드 재생을 껐어요")
             }
         }
+        addSwitch(
+            "동영상 작은 창(PiP)",
+            pipOn,
+            "영상을 보다가 홈으로 나가면 작은 창으로 계속 봅니다"
+        ) { on ->
+            pipOn = on
+            save("pip", on)
+            toast(if (on) "홈으로 나가면 영상을 작은 창으로 계속 보여 드려요" else "작은 창을 끄면 홈으로 나갈 때 영상이 멈춥니다")
+        }
         addSwitch("HTTPS 보안연결", httpsFirstOn, "http 주소를 https 로 바꿔 엽니다") { on ->
             httpsFirstOn = on
             save("httpsfirst", on)
@@ -6128,8 +5873,7 @@ class MainActivity : Activity() {
                 "가운데 40% 는 손짓을 잡지 않아 유튜브 설정 팝업·목록을 그대로 스크롤할 수 있습니다. " +
                 "유튜브 광고는 재생 정보에서 광고 자리를 미리 지워 0초에 바로 영상이 시작됩니다.\n\n" +
                 "v2.2.4 부터는 새 버전을 앱을 켜 둔 사이 조용히 받아 두고, 다 받으면 [업데이트] 한 번으로 " +
-                "설치 화면이 열립니다(설정·즐겨찾기는 그대로). 작은 창(PiP)에서는 주소창·툴바를 걷어 영상만 " +
-                "보이고, 홈으로 나가도 영상이 멈추지 않습니다. 유튜브는 광고가 잠깐 떴다 지워지는 " +
+                "설치 화면이 열립니다(설정·즐겨찾기는 그대로). 유튜브는 광고가 잠깐 떴다 지워지는 " +
                 "깜발임 없이 처음부터 광고 없이 그려집니다."
             textSize = 12f
             setTextColor(inkSoft)
@@ -6401,7 +6145,7 @@ class MainActivity : Activity() {
         this@MainActivity.handler.post { showShieldSettings() }
     }
 
-    // ---------------------------------------------------------------- 무료 VPN (v2.3.1)
+    // ---------------------------------------------------------------- 무료 VPN (v2.3.1 → v2.3.3)
 
     /** VPN 창이 열려 있는 동안 그 창의 상태 줄. 창을 닫으면 null 로 지웁니다. */
     private var vpnSheetStatus: TextView? = null
@@ -6412,17 +6156,38 @@ class MainActivity : Activity() {
     /** v2.3.2: 실패 사유를 보여 주는 줄. */
     private var vpnSheetProblem: TextView? = null
 
+    /** v2.3.3: 실측 속도·접속자 수·밖에서 보이는 주소를 보여 주는 줄. */
+    private var vpnSheetDetail: TextView? = null
+
+    /** v2.3.3: 기기 VPN 설정으로 가는 보조 단추(터널이 안 닫혔을 때만 보입니다). */
+    private var vpnSheetSettings: TextView? = null
+
+    /** v2.3.3: 마지막으로 잰 실제 속도·지연. 창을 닫았다 열어도 남겨 둡니다. */
+    @Volatile
+    private var vpnProbe: VpnSpeedProbe.Result? = null
+
+    /** 마지막으로 잰 시각(ms). 0 이면 아직 안 쟀습니다. */
+    @Volatile
+    private var vpnProbeAt = 0L
+
+    /** 지금 서버의 접속자 수(-1 이면 모름). 목록에서 찾아 채웁니다. */
+    @Volatile
+    private var vpnSessions = -1
+
     /** 엔진 상태가 바뀌면 창의 글자를 그 자리에서 고칩니다. */
     private val vpnPhaseWatcher: (VpnPhase) -> Unit = { phase ->
         handler.post {
             paintVpnSheet(phase)
-            // v2.3.2 (VPN 수정 3): 실패·끊김이면 목록이 낡았을 수 있으니 새로 받아 고를 수 있게
-            // 안내만 바꿔 둡니다(저절로 다시 받으면 창이 싹 바뀌어 놀랄 수 있어 누를 때 받습니다).
-            if (phase == VpnPhase.ERROR || phase == VpnPhase.DISCONNECTED) {
+            if (phase == VpnPhase.CONNECTED) {
+                refreshVpnFacts()
+            } else if (phase == VpnPhase.ERROR || phase == VpnPhase.DISCONNECTED) {
                 val problem = vpnSheetProblem ?: return@post
-                // 엔진이 알려 준 실패 사유가 있으면 그것을 그대로 둡니다.
                 if (VpnTunnel.lastProblem(this) != null) return@post
-                problem.text = "연결이 끊겼어요. [🔄 서버 목록 다시 받기] 로 다른 서버를 골라 주세요"
+                problem.text = if (phase == VpnPhase.ERROR) {
+                    "연결이 끊겼어요. [▶ 연결] 을 누르면 더 빠른 서버를 다시 골라 붙습니다"
+                } else {
+                    "끊는 중이에요…"
+                }
                 problem.visibility = View.VISIBLE
             }
         }
@@ -6431,15 +6196,15 @@ class MainActivity : Activity() {
     /** 권한 팝업에서 돌아왔을 때 붙을 서버. */
     private var pendingVpnServer: VpnGate.Server? = null
 
-    /** 30초마다 서버 지연을 다시 보고 더 빠른 곳으로 갈아타는 감시 루프. */
+    /** 30초마다 실측 속도·서버 목록을 다시 보고 더 빠른 곳으로 갈아타는 감시 루프. */
     private var vpnWatch: Runnable? = null
 
     /**
-     * 🌐 무료 VPN 창 (v2.3.1, 요구사항 24·3·4).
+     * 🌐 무료 VPN 창 (v2.3.1 → v2.3.3).
      *
-     * VPNGate 목록에서 **가장 빠른 서버**를 골라, 앱을 벗어나지 않고 그 자리에서 터널을 엽니다.
-     * 창에는 엔진이 알려 준 **실제 상태**(연결 중 / 연결됨 + 국가·IP / 다시 연결 중 / 끊김 / 실패)가
-     * 보이고, 연결된 뒤에는 지금 밖에서 보이는 주소까지 확인해 보여 줍니다.
+     * v2.3.3 부터는 **서버 목록을 보여 주지 않습니다**. 앱이 가장 빠른 해외 서버를 스스로 고르고,
+     * 연결된 뒤에는 실제로 받아 본 속도·지연과 접속자 수를 보여 줍니다. 사용자가 할 일은
+     * 켜고 끄기, 그리고 필요하면 [🔄 지금 더 빠른 서버로 교체] 한 번뿐입니다.
      */
     private fun showVpnSheet() {
         if (!NetGate.allowed(this)) {
@@ -6477,6 +6242,7 @@ class MainActivity : Activity() {
             setPadding(dp(2), 0, dp(2), dp(10))
         }
         body.addView(detail)
+        vpnSheetDetail = detail
 
         val action = TextView(this).apply {
             textSize = 14f
@@ -6486,7 +6252,8 @@ class MainActivity : Activity() {
             isClickable = true
             setOnClickListener {
                 val now = VpnTunnel.phase(this@MainActivity)
-                val busy = now == VpnPhase.CONNECTING || now == VpnPhase.RECONNECTING
+                val busy = now == VpnPhase.CONNECTING || now == VpnPhase.RECONNECTING ||
+                    VpnTunnel.isTearingDown()
                 if (now == VpnPhase.CONNECTED || (VpnTunnel.isOn(this@MainActivity) && busy)) {
                     VpnTunnel.disconnect(this@MainActivity)
                     stopVpnWatch()
@@ -6499,30 +6266,47 @@ class MainActivity : Activity() {
         body.addView(action)
         vpnSheetAction = action
 
-        val listTitle = TextView(this).apply {
-            text = "해외 서버 (빠른 순 5곳)"
-            textSize = 12f
-            setTextColor(inkSoft)
-            setPadding(dp(2), dp(14), dp(2), dp(4))
-        }
-        body.addView(listTitle)
-        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(listBox)
-
-        // v2.3.2 (VPN 수정 3): 연결이 끊기거나 실패해도 목록을 다시 받아 고를 수 있게 합니다.
-        val reloadBtn = TextView(this).apply {
-            text = "🔄 서버 목록 다시 받기"
+        // v2.3.3: 목록 대신, 지금 더 빠른 곳으로 한 번에 옮겨 줍니다.
+        val swap = TextView(this).apply {
+            text = "🔄 지금 더 빠른 서버로 교체"
             textSize = 13f
-            setTextColor(accent)
+            gravity = Gravity.CENTER
             setTypeface(Typeface.DEFAULT, Typeface.BOLD)
-            setPadding(dp(2), dp(12), dp(2), dp(4))
+            setTextColor(accent)
+            setPadding(dp(10), dp(11), dp(10), dp(11))
             isClickable = true
+            background = Skin.rounded(
+                if (Skin.dark(this@MainActivity)) 0xFF1B2A33.toInt() else 0xFFEFF7F9.toInt(), 14, this@MainActivity
+            )
+            setOnClickListener { swapToFasterServer() }
         }
-        body.addView(reloadBtn)
+        body.addView(swap)
+
+        // v2.3.3: 터널이 안 닫혀 폰 인터넷이 막힐 때 바로 기기 VPN 설정으로 갈 수 있게 합니다.
+        val settingsBtn = TextView(this).apply {
+            text = "⚙ 기기 VPN 설정 열기"
+            textSize = 13f
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setTextColor(Skin.DANGER)
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            isClickable = true
+            visibility = View.GONE
+            setOnClickListener {
+                try {
+                    startActivity(Intent(android.provider.Settings.ACTION_VPN_SETTINGS))
+                } catch (t: Throwable) {
+                    toast("이 폰에서 VPN 설정을 열지 못했어요")
+                }
+            }
+        }
+        body.addView(settingsBtn)
+        vpnSheetSettings = settingsBtn
 
         val note = TextView(this).apply {
             text = "· 오픈소스 OpenVPN 엔진(libovpn3)이 앱 안에서 직접 터널을 엽니다. 다른 앱으로 넘기지 않아요.\n" +
-                "· VPNGate 는 대학·자원봉사자가 여는 무료 서버라, 느리거나 갑자기 내려갈 수 있어요. 그때는 더 빠른 서버로 스스로 갈아탑니다.\n" +
+                "· 서버는 앱이 스스로 고릅니다(한국 서버는 빼고 가장 빠른 해외 서버). 35초마다 실제 속도를 " +
+                "재 보고 느려지면 더 빠른 곳으로 갈아탑니다.\n" +
                 "· 연결은 폰 전체에 걸립니다. 설정에서 [외부 인터넷 연결] 을 끄면 VPN 도 바로 끊깁니다."
             textSize = 11.5f
             setTextColor(inkSoft)
@@ -6531,64 +6315,9 @@ class MainActivity : Activity() {
         }
         body.addView(note)
 
-        fun refreshDetail() {
-            if (VpnTunnel.phase(this) != VpnPhase.CONNECTED) {
-                detail.text = "가장 빠른 서버를 골라 드려요. 연결은 한 번의 [허용] 만 누르면 됩니다."
-                return
-            }
-            val country = VpnTunnel.serverCountry(this)
-            val ip = VpnTunnel.serverIp(this)
-            detail.text = "VPN 서버: " + (country?.takeIf { it.isNotBlank() } ?: "?") + " · " + (ip ?: "?") +
-                "\n지금 밖에서 보이는 주소를 확인하고 있어요…"
-            VpnGate.fetchEgressIp(this) { egress ->
-                if (isFinishing || isDestroyed) return@fetchEgressIp
-                if (VpnTunnel.phase(this) != VpnPhase.CONNECTED) return@fetchEgressIp
-                detail.text = "VPN 서버: " + (country?.takeIf { it.isNotBlank() } ?: "?") + " · " + (ip ?: "?") +
-                    if (egress != null) "\n밖에서 보이는 주소: " + egress + " (바뀐 것을 확인했어요)"
-                    else "\n밖에서 보이는 주소는 확인하지 못했어요"
-            }
-        }
-
-        // v2.3.2 (VPN 수정 3): 한국 서버는 빼고 **해외 서버 빠른 순 5곳**만 보여 줍니다
-        // (한국 IP 에서 막히는 music.youtube.com 을 우회하려는 사용자 요청).
-        fun loadServers() {
-            listTitle.text = "해외 서버 (빠른 순 5곳)"
-            VpnGate.fetch(this) { servers, problem ->
-                if (isFinishing || isDestroyed) return@fetch
-                listBox.removeAllViews()
-                if (servers.isNullOrEmpty()) {
-                    listTitle.text = problem ?: "지금 쓸 수 있는 서버가 없어요"
-                    return@fetch
-                }
-                val top = VpnGate.foreignFastest(servers, 5)
-                if (top.isEmpty()) {
-                    // 해외 서버가 하나도 없을 때는, 한국 서버밖에 없다는 것을 숨기지 않고 알립니다.
-                    val onlyKr = VpnGate.fastest(servers)
-                    listTitle.text = "해외 서버가 없어 한국 서버만 보여 줘요"
-                    if (onlyKr != null) listBox.addView(serverRow(onlyKr, best = onlyKr))
-                    Skin.skin(listBox)
-                    return@fetch
-                }
-                val best = top.first()
-                for ((index, server) in top.withIndex()) {
-                    listBox.addView(serverRow(server, best))
-                    if (index < top.size - 1) {
-                        listBox.addView(View(this).apply {
-                            setBackgroundColor(Skin.divider(this@MainActivity))
-                            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1)
-                        })
-                    }
-                }
-                Skin.skin(listBox)
-                refreshDetail()
-            }
-        }
-        loadServers()
-        reloadBtn.setOnClickListener { loadServers() }
-
         VpnTunnel.addListener(vpnPhaseWatcher)
         paintVpnSheet(VpnTunnel.phase(this))
-        refreshDetail()
+        refreshVpnFacts()
 
         trackModal(
             "vpn",
@@ -6603,37 +6332,50 @@ class MainActivity : Activity() {
                     vpnSheetStatus = null
                     vpnSheetAction = null
                     vpnSheetProblem = null
+                    vpnSheetDetail = null
+                    vpnSheetSettings = null
                 }
             )
         )
     }
 
-    /** VPN 창의 서버 한 줄 (v2.3.2). */
-    private fun serverRow(server: VpnGate.Server, best: VpnGate.Server?): LinearLayout {
-        val starred = best != null && server.ip == best.ip
-        val row = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            setPadding(dp(6), dp(10), dp(6), dp(10))
-            isClickable = true
-            setOnClickListener { connectVpnAskingPermission(server) }
+    /**
+     * v2.3.3: 실측 속도·접속자 수·밖에서 보이는 주소를 채웁니다.
+     *
+     * 속도는 목록 숫자가 아니라 [VpnSpeedProbe] 로 실제 받아 본 값입니다. 잰 적이 없으면
+     * "아직 재는 중" 이라고 적고, 값을 지어내지 않습니다.
+     */
+    private fun refreshVpnFacts() {
+        val detail = vpnSheetDetail ?: return
+        val connected = VpnTunnel.phase(this) == VpnPhase.CONNECTED
+        if (!connected) {
+            detail.text = "가장 빠른 해외 서버를 골라 드려요. 연결은 한 번의 [허용] 만 누르면 됩니다."
+            paintVpnSheet(VpnTunnel.phase(this))
+            return
         }
-        row.addView(TextView(this).apply {
-            text = (if (starred) "⭐ " else "") + server.label + " · " + server.speedLabel
-            textSize = 14f
-            setTextColor(if (starred) accent else ink)
-            setTypeface(Typeface.DEFAULT, if (starred) Typeface.BOLD else Typeface.NORMAL)
-        })
-        row.addView(TextView(this).apply {
-            text = "점수 " + server.score + " · 지연 " +
-                (if (server.pingMs > 0) server.pingMs.toString() + "ms" else "-") +
-                " · 접속 " + server.sessions + "명"
-            textSize = 11.5f
-            setTextColor(inkSoft)
-        })
-        return row
+        val country = VpnTunnel.serverCountry(this)?.takeIf { it.isNotBlank() } ?: "?"
+        val ip = VpnTunnel.serverIp(this) ?: "?"
+        val probe = vpnProbe
+        val lines = ArrayList<String>()
+        lines.add("VPN 서버: " + country + " · " + ip)
+        lines.add(
+            if (probe == null) "실측 속도: 재는 중… (35초마다 다시 잼)"
+            else "실측 속도: " + probe.summary + (if (VpnSpeedProbe.isSlow(probe)) " (느림)" else " (좋음)")
+        )
+        if (vpnSessions >= 0) lines.add("접속자 수: " + vpnSessions + "명")
+        detail.text = lines.joinToString("\n") + "\n밖에서 보이는 주소를 확인하고 있어요…"
+        paintVpnSheet(VpnTunnel.phase(this))
+        VpnGate.fetchEgressIp(this) { egress ->
+            if (isFinishing || isDestroyed) return@fetchEgressIp
+            if (VpnTunnel.phase(this) != VpnPhase.CONNECTED) return@fetchEgressIp
+            val text = vpnSheetDetail ?: return@fetchEgressIp
+            text.text = lines.joinToString("\n") +
+                if (egress != null) "\n밖에서 보이는 주소: " + egress + " (바뀐 것을 확인했어요)"
+                else "\n밖에서 보이는 주소는 확인하지 못했어요"
+        }
     }
 
-    /** VPN 창의 상태 줄과 [연결/끊기] 줄을 지금 상태에 맞춥니다. */
+    /** VPN 창의 상태 줄·단추를 지금 상태에 맞춥니다. */
     private fun paintVpnSheet(phase: VpnPhase) {
         val status = vpnSheetStatus ?: return
         status.text = VpnStatusText.label(phase, VpnTunnel.serverCountry(this), VpnTunnel.serverIp(this))
@@ -6651,10 +6393,14 @@ class MainActivity : Activity() {
             problem.text = text
             problem.visibility = if (text.isBlank()) View.GONE else View.VISIBLE
         }
+        // v2.3.3: 터널이 기기에 남아 있으면 기기 VPN 설정으로 가는 길을 열어 둡니다.
+        vpnSheetSettings?.visibility =
+            if (phase == VpnPhase.ERROR && VpnTunnel.hostVpnUp(this) == true) View.VISIBLE else View.GONE
         val action = vpnSheetAction ?: return
-        val busy = phase == VpnPhase.CONNECTING || phase == VpnPhase.RECONNECTING
+        val busy = phase == VpnPhase.CONNECTING || phase == VpnPhase.RECONNECTING ||
+            VpnTunnel.isTearingDown()
         if (phase == VpnPhase.CONNECTED || (busy && VpnTunnel.isOn(this))) {
-            action.text = "■ 연결 끊기"
+            action.text = if (phase == VpnPhase.DISCONNECTED) "■ 끊는 중…" else "■ 연결 끊기"
             action.setTextColor(Skin.DANGER)
             action.background = Skin.rounded(
                 if (Skin.dark(this)) 0xFF3A2226.toInt() else 0xFFFFECEC.toInt(), 14, this
@@ -6682,9 +6428,14 @@ class MainActivity : Activity() {
         toast("가장 빠른 해외 서버를 찾고 있어요…")
         VpnGate.fetch(this) { servers, problem ->
             if (isFinishing || isDestroyed) return@fetch
-            // v2.3.2 (VPN 수정 3): 한국 IP 로 막힌 사이트(유튜브 뮤직)를 우회하려는 것이므로
-            // 기본 연결은 **해외 서버 중 가장 빠른 곳**으로 잡습니다(해외가 없으면 어절 수 없이 전체).
-            val best = servers?.let { VpnGate.fastestForeign(it) ?: VpnGate.fastest(it) }
+            // v2.3.3: 한국 IP 로 막힌 사이트를 우회하려는 것이므로 **해외 서버 중 가장 빠른 곳**으로
+            // 잡습니다(해외가 없으면 어쩔 수 없이 전체). 방금 느려서 갈아탄 서버는 피합니다.
+            val blocked = VpnBlacklist.blocked(this)
+            val pool = VpnAutoSwitch.candidates(servers.orEmpty())
+            val best = pool.filter { it.ip !in blocked }.sortedWith(
+                compareByDescending<VpnGate.Server> { VpnGate.rankScore(it) }
+                    .thenBy { if (it.pingMs <= 0) Int.MAX_VALUE else it.pingMs }
+            ).firstOrNull() ?: pool.firstOrNull()
             if (best == null) {
                 toast(problem ?: "지금 쓸 수 있는 서버가 없어요")
                 return@fetch
@@ -6711,18 +6462,53 @@ class MainActivity : Activity() {
 
     /** 실제로 엔진을 깨워 터널을 엽니다. */
     private fun startVpn(server: VpnGate.Server) {
+        val previousIp = VpnTunnel.serverIp(this)
         val problem = VpnTunnel.connect(this, server)
         if (problem != null) {
             toast(problem)
             paintVpnSheet(VpnTunnel.phase(this))
             return
         }
+        if (previousIp != null && previousIp != server.ip) {
+            // v2.3.3: 방금 떠난 서버는 10분 동안 후보에서 뺍니다(같은 느린 서버로 되돌아가지 않게).
+            VpnBlacklist.remember(this, previousIp)
+        }
+        vpnProbe = null
+        vpnProbeAt = 0L
+        vpnSessions = server.sessions
         toast(server.label + " 로 연결을 시작했어요")
         paintVpnSheet(VpnTunnel.phase(this))
         startVpnWatch()
     }
 
-    /** 30초마다 VPNGate 목록을 다시 받아, 자동 전환 규칙대로 실제 재연결까지 이어 줍니다. */
+    /**
+     * v2.3.3: 사용자가 [🔄 지금 더 빠른 서버로 교체] 를 눌렀을 때.
+     * 지금 서버와 (방금 느려서 갈아탄) 서버를 빼고 가장 좋은 해외 서버로 옮깁니다.
+     */
+    private fun swapToFasterServer() {
+        if (!VpnTunnel.isOn(this)) {
+            toast("먼저 VPN 을 연결해 주세요")
+            return
+        }
+        val currentIp = VpnTunnel.serverIp(this)
+        toast("더 빠른 서버를 찾고 있어요…")
+        val blocked = VpnBlacklist.blocked(this) + listOfNotNull(currentIp)
+        VpnGate.fetch(this) { servers, problem ->
+            if (isFinishing || isDestroyed) return@fetch
+            val pool = VpnAutoSwitch.candidates(servers.orEmpty()).filter { it.ip !in blocked }
+            val best = pool.sortedWith(
+                compareByDescending<VpnGate.Server> { VpnGate.rankScore(it) }
+                    .thenBy { if (it.pingMs <= 0) Int.MAX_VALUE else it.pingMs }
+            ).firstOrNull()
+            if (best == null) {
+                toast(problem ?: "지금 바꿀 만한 다른 서버가 없어요")
+                return@fetch
+            }
+            startVpn(best)
+        }
+    }
+
+    /** 30초마다 VPNGate 목록·실측 속도를 다시 보고, 자동 전환 규칙대로 실제 재연결까지 이어 줍니다. */
     private fun startVpnWatch() {
         if (vpnWatch != null) return
         val runnable = object : Runnable {
@@ -6745,23 +6531,60 @@ class MainActivity : Activity() {
             stopVpnWatch()
             return
         }
+        val phase = VpnTunnel.phase(this)
+        // v2.3.3: 연결됐을 때만, 35초에 한 번 실제 속도를 잽니다(목록 숫자를 믿지 않습니다).
+        val probeDue = phase == VpnPhase.CONNECTED &&
+            System.currentTimeMillis() - vpnProbeAt >= VpnSpeedProbe.INTERVAL_MS
+        if (probeDue) {
+            VpnSpeedProbe.measure(this) { result ->
+                if (isFinishing || isDestroyed) return@measure
+                if (result != null) {
+                    vpnProbe = result
+                    vpnProbeAt = System.currentTimeMillis()
+                }
+                if (VpnSpeedProbe.isSlow(result)) {
+                    // 느려진 서버는 10분 동안 후보에서 뺍니다.
+                    VpnTunnel.serverIp(this)?.let { ip -> VpnBlacklist.remember(this, ip) }
+                }
+                if (VpnTunnel.phase(this) == VpnPhase.CONNECTED) refreshVpnFacts()
+                decideVpnSwitch()
+            }
+            return
+        }
+        decideVpnSwitch()
+    }
+
+    /** 서버 목록을 받아 [VpnAutoSwitch] 에 물어보고, 갈아탈 곳이 있으면 실제로 옮깁니다. */
+    private fun decideVpnSwitch() {
         VpnGate.fetch(this) { servers, _ ->
             if (isFinishing || isDestroyed) return@fetch
             val phase = VpnTunnel.phase(this)
             val current = VpnTunnel.serverIp(this)?.let { ip -> servers?.firstOrNull { it.ip == ip } }
+            if (current != null && current.sessions >= 0) vpnSessions = current.sessions
+            val now = System.currentTimeMillis()
             val target = if (servers.isNullOrEmpty()) null else VpnAutoSwitch.decide(
                 VpnAutoSwitch.Input(
                     phase = phase,
                     current = current,
                     servers = servers,
-                    sinceChangeMs = System.currentTimeMillis() - VpnTunnel.lastChangeAt(),
-                    sinceAttemptMs = System.currentTimeMillis() - VpnTunnel.lastAttemptAt()
+                    sinceChangeMs = now - VpnTunnel.lastChangeAt(),
+                    sinceAttemptMs = now - VpnTunnel.lastAttemptAt(),
+                    measured = vpnProbe,
+                    blocked = VpnBlacklist.blocked(this, now)
                 )
             )
             if (target != null) {
                 val problem = VpnTunnel.connect(this, target)
-                if (problem != null) toast(problem)
-                else toast("더 빠른 서버로 바꿨어요 · " + target.label)
+                if (problem != null) {
+                    toast(problem)
+                } else {
+                    // v2.3.3: 방금까지 쓰던 서버는 10분 동안 다시 고르지 않습니다.
+                    current?.ip?.let { ip -> VpnBlacklist.remember(this, ip, now) }
+                    vpnProbe = null
+                    vpnProbeAt = 0L
+                    vpnSessions = target.sessions
+                    toast("더 빠른 서버로 바꿨어요 · " + target.label)
+                }
             }
             startVpnWatch()
         }
@@ -8632,9 +8455,6 @@ class MainActivity : Activity() {
 
         /** v2.3.2: 광고 뒤 다시 시도하는 간격(본 영상이 시작되면 바로 잡힐 만큼 짧게). */
         private const val CINEMA_AD_RETRY_MS = 1_000L
-
-        /** v2.3.2: 작은 창(PiP) 동안 영상을 지켜보는 간격. */
-        private const val PIP_KEEP_INTERVAL_MS = 2_000L
 
         /** v2.1.7: 화면 녹화를 할 때 앱 소리까지 담으려고 묻는 마이크 권한 번호. */
         private const val REQ_RECORD_AUDIO = 1060

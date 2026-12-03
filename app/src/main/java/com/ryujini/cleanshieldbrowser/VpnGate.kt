@@ -32,6 +32,12 @@ object VpnGate {
     /** 이보다 느리면 다른 서버로 바꿉니다. */
     const val SLOW_PING_MS = 220
 
+    /** v2.3.3: 자동 전환은 새 서버가 이만큼(점) 앞설 때만 합니다. */
+    const val SWITCH_GAIN = 60
+
+    /** v2.3.3: 점수가 거의 같아도 지연이 이만큼(ms) 짧으면 옮깁니다. */
+    const val PING_GAIN_MS = 40
+
     /** VPNGate 가 알려 주는 설정이 base64 로 들어 있는 열 이름. */
     private const val CONFIG_COLUMN = "OpenVPN_ConfigData_Base64"
 
@@ -112,14 +118,51 @@ object VpnGate {
     }
 
     /**
-     * 가장 빠른 서버: 점수가 높고 지연이 낮은 순.
+     * v2.3.3: 접속자 수(`NumVpnSessions`)를 점수에 반영합니다.
+     *
+     * VPNGate 목록의 `Score` 는 오래된 신고값이라 접속자가 몰려 느려진 서버도 높게 나옵니다.
+     * 사용자 요구대로 **접속자가 많은 혼잡 서버는 감점**하고, 접속자가 적고 속도·지연이 좋은
+     * 서버를 앞세웁니다. 접속자 수를 모르면(0) 중간값으로 둡니다.
+     */
+    fun sessionPoints(sessions: Int): Int = when {
+        sessions <= 0 -> 60
+        sessions < 10 -> 100
+        sessions < 30 -> 80
+        sessions < 60 -> 55
+        sessions < 120 -> 25
+        else -> 0
+    }
+
+    /**
+     * 서버 한 대의 **실사용 점수** (v2.3.3, 0~550).
+     *
+     * - 속도(신고값): 최대 300 — 50Mbps 이상은 더 주지 않습니다(그 위는 차이가 안 납니다).
+     * - 지연: 최대 150 — [SLOW_PING_MS] 의 두 배를 넘으면 0.
+     * - 접속자 수: 최대 100 — [sessionPoints].
+     *
+     * 목록의 `Score` 는 쓰지 않습니다. 접속자가 몰린 서버가 `Score` 만 높아 뽑히던 문제를
+     * 없애기 위해서입니다.
+     */
+    fun rankScore(server: Server): Int {
+        val speedMbps = (server.speedBps / 1_000_000.0).coerceIn(0.0, 50.0)
+        val speedPoints = (speedMbps * 6).toInt()
+        val pingPoints = if (server.pingMs <= 0) 0 else {
+            val span = SLOW_PING_MS * 2
+            ((span - server.pingMs).coerceIn(0, span) * 150) / span
+        }
+        return speedPoints + pingPoints + sessionPoints(server.sessions)
+    }
+
+    /** 점수 높은 순, 같으면 지연이 짧은 순. */
+    private val bestFirst: Comparator<Server> = compareByDescending<Server> { rankScore(it) }
+        .thenBy { if (it.pingMs <= 0) Int.MAX_VALUE else it.pingMs }
+
+    /**
+     * 가장 빠른 서버: 속도·지연·접속자 수를 합친 [rankScore] 가 높은 순 (v2.3.3).
      */
     fun fastest(servers: List<Server>): Server? =
         servers.filter { it.configBase64.isNotBlank() }
-            .sortedWith(
-                compareByDescending<Server> { it.score }
-                    .thenBy { if (it.pingMs <= 0) Int.MAX_VALUE else it.pingMs }
-            )
+            .sortedWith(bestFirst)
             .firstOrNull()
 
     /**
@@ -141,10 +184,7 @@ object VpnGate {
         if (limit <= 0) return emptyList()
         return servers
             .filter { it.configBase64.isNotBlank() && !isKorea(it.country) }
-            .sortedWith(
-                compareByDescending<Server> { it.score }
-                    .thenBy { if (it.pingMs <= 0) Int.MAX_VALUE else it.pingMs }
-            )
+            .sortedWith(bestFirst)
             .take(limit)
     }
 
@@ -152,36 +192,52 @@ object VpnGate {
     fun fastestForeign(servers: List<Server>): Server? = foreignFastest(servers, 1).firstOrNull()
 
     /**
-     * 지금 서버를 바꿔야 하는지 (자동 전환).
-     * - 지금 서버가 목록에 없거나 설정이 비었으면 바꿉니다.
-     * - 지연이 [SLOW_PING_MS] 를 넘거나 응답이 없으면 바꿉니다.
-     * - 다른 서버가 점수가 30% 이상 높고 지연도 더 짧으면 바꿉니다.
+     * 지금 서버를 바꿔야 하는지 (자동 전환, v2.3.3).
+     *
+     * - 지금 서버가 목록에 없거나 설정이 비었으면 가장 좋은 서버로 바꿉니다.
+     * - 방금 느려서 갈아탄 서버([blocked])로는 되돌아가지 않습니다.
+     * - 지연이 [SLOW_PING_MS] 를 넘거나 응답이 없으면 더 나은 서버가 있을 때 바꿉니다.
+     * - [measured] 로 실제 속도를 쟀는데 느리다면([VpnSpeedProbe.isSlow]) 더 나은 서버로 바꿉니다.
+     * - 그 밖에는 다른 서버가 [SWITCH_GAIN] 점 이상 앞설 때만(또는 지연이 [PING_GAIN_MS] 이상
+     *   짧을 때만) 바꿉니다 — 잦은 끊김 방지.
      */
-    fun shouldSwitchTo(current: Server?, servers: List<Server>): Server? {
+    fun shouldSwitchTo(
+        current: Server?,
+        servers: List<Server>,
+        measured: VpnSpeedProbe.Result? = null,
+        blocked: Set<String> = emptySet()
+    ): Server? {
         val usable = servers.filter { it.configBase64.isNotBlank() }
         if (usable.isEmpty()) return null
-        // 지연이 너무 큰 서버는 후보에서 빼고 고릅니다. 전부 느리면 어쩔 수 없이 전체에서 고릅니다.
-        val alive = usable.filter { it.pingMs in 1..SLOW_PING_MS }
-        val pool = if (alive.isNotEmpty()) alive else usable
-        val best = pool.sortedWith(
-            compareByDescending<Server> { it.score }
-                .thenBy { if (it.pingMs <= 0) Int.MAX_VALUE else it.pingMs }
-        ).firstOrNull() ?: return null
-        if (current == null) return best
-        // 지금 서버가 목록에서 사라졌으면(서버 내려감) 새 서버로.
-        if (usable.none { it.ip == current.ip }) return best
-        // 지금 서버가 느리거나 응답이 없으면, 더 나은 서버가 있을 때만 바꿉니다.
-        if (current.pingMs <= 0 || current.pingMs > SLOW_PING_MS) {
-            return if (best.ip != current.ip) best else null
+        val candidates = usable.filter { it.ip !in blocked && it.ip != current?.ip }
+        if (candidates.isEmpty()) return null
+        val best = candidates.sortedWith(bestFirst).first()
+        val now = current?.let { one -> usable.firstOrNull { it.ip == one.ip } } ?: return best
+        // 방금 느려서 갈아탄 서버는 곧바로 되돌아가지 않습니다.
+        if (now.ip in blocked) return best
+        // 지금 서버가 느리면(실측 포함) 조금만 나아도 옮깁니다. 그렇지 않으면 확실히 나을 때만.
+        val currentSlow = now.pingMs <= 0 || now.pingMs > SLOW_PING_MS ||
+            VpnSpeedProbe.isSlow(measured)
+        if (currentSlow) {
+            return if (betterThan(best, now) || rankScore(best) > rankScore(now)) best else null
         }
-        // 다른 서버가 점수가 30% 이상 높고 지연도 더 짧으면 자동 전환합니다.
-        if (best.ip != current.ip &&
-            best.score >= (current.score * 1.3).toInt() &&
-            best.pingMs in 1 until current.pingMs
-        ) {
-            return best
-        }
-        return null
+        return if (betterThan(best, now)) best else null
+    }
+
+    /**
+     * 새 서버가 지금 서버보다 **확실히** 나은지.
+     *
+     * 점수가 [SWITCH_GAIN] 이상 앞서거나, 점수도 앞서면서 지연이 [PING_GAIN_MS] 이상 짧아야 합니다.
+     * 조금 나은 정도로 자주 갈아타면 영상이 계속 끊기므로, 확실할 때만 옮깁니다.
+     */
+    fun betterThan(candidate: Server, current: Server): Boolean {
+        if (candidate.ip == current.ip) return false
+        val gain = rankScore(candidate) - rankScore(current)
+        if (gain >= SWITCH_GAIN) return true
+        if (gain <= 0) return false
+        val nowPing = if (current.pingMs > 0) current.pingMs else 0
+        val newPing = if (candidate.pingMs > 0) candidate.pingMs else Int.MAX_VALUE
+        return nowPing - newPing >= PING_GAIN_MS
     }
 
     /** 목록을 받아 옵니다. 실패하면 null. (인터넷이 꺼져 있으면 아예 부르지 않습니다.) */
@@ -196,7 +252,7 @@ object VpnGate {
             try {
                 val request = Request.Builder()
                     .url(API)
-                    .header("User-Agent", "JiniBrowser/2.3.1")
+                    .header("User-Agent", "JiniBrowser/2.3.3")
                     .build()
                 client.newCall(request).execute().use { response ->
                     val raw = response.body?.string() ?: ""
@@ -231,7 +287,7 @@ object VpnGate {
             val ip = try {
                 val request = Request.Builder()
                     .url("https://api.ipify.org?format=json")
-                    .header("User-Agent", "JiniBrowser/2.3.1")
+                    .header("User-Agent", "JiniBrowser/2.3.3")
                     .build()
                 client.newCall(request).execute().use { response ->
                     val body = response.body?.string().orEmpty()

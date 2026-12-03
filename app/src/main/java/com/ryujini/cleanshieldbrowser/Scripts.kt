@@ -607,8 +607,9 @@ object Scripts {
      * 막고, (2) 그래도 플레이어가 스스로 멈추면 진짜로 숨겨진 동안에만 다시 재생합니다.
      * 사용자가 직접 멈춘 것은 8초 동안 건드리지 않습니다.
      */
-    fun youtube(backgroundPlay: Boolean = true): String = YOUTUBE
+    fun youtube(backgroundPlay: Boolean = true, ads: Boolean = true): String = YOUTUBE
         .replace("__CS_BG_DEFAULT__", if (backgroundPlay) "true" else "false")
+        .replace("__CS_YT_AD_ON__", if (ads) "true" else "false")
         .replace(
             "__CS_YT_HIDE__",
             jsArray(YOUTUBE_AD_HIDE_SELECTORS + YOUTUBE_AD_HIDE_EXTRA)
@@ -648,9 +649,13 @@ object Scripts {
     window.__csYtBooted = true;
 
     var HIDE = __CS_YT_HIDE__;
+    // v2.3.3: 유튜브 광고 차단 스위치가 꺼져 있으면 광고 숨김 CSS·건너뛰기를 하지 않습니다.
+    // (배경 재생 잠금은 그대로 두어, 광고를 보면서도 화면을 꺼도 소리가 이어집니다.)
+    var ADON = __CS_YT_AD_ON__;
 
     function addCss(){
       try{
+        if(!ADON) return;
         if(document.getElementById('__cs_yt_css')) return;
         var css = '';
         for(var i = 0; i < HIDE.length; i++){ css += HIDE[i] + '{display:none !important;}\n'; }
@@ -698,6 +703,7 @@ object Scripts {
 
     function tick(){
       try{
+        if(!ADON) return;
         if(!adShowing()){ unmute(); return; }
         var v = q('video');
         if(v){
@@ -756,8 +762,7 @@ object Scripts {
     function lock(name){
       var get = function(){
         var isFlag = (name === 'hidden' || name === 'webkitHidden');
-        // v2.3.1 (요구사항 3): 작은 창(PiP)에서도 "보이는 중"으로 고정합니다.
-        if(bg.on || window.__csInPip === true) return isFlag ? false : 'visible';
+        if(bg.on) return isFlag ? false : 'visible';
         var real = realHidden();
         return isFlag ? real : (real ? 'hidden' : 'visible');
       };
@@ -778,8 +783,7 @@ object Scripts {
 
     function muteEvent(type){
       var handler = function(e){
-        // v2.3.1 (요구사항 3): PiP 중에도 유튜브가 스스로 멈추지 않게 합니다.
-        if(!(bg.on || window.__csInPip === true)) return;
+        if(!bg.on) return;
         try{ e.stopImmediatePropagation(); }catch(t){}
       };
       try{ document.addEventListener(type, handler, true); }catch(e){}
@@ -807,9 +811,7 @@ object Scripts {
     // 화면이 꺼져 유튜브가 스스로 멈췄을 때만 조용히 다시 재생합니다.
     function keepPlaying(){
       try{
-        // v2.3.1 (요구사항 3): PiP 에서는 화면이 "숨겨진" 것이 아니므로 bg.since 가 0 이어도 살립니다.
-        if(!(bg.on || window.__csInPip === true)) return;
-        if(!bg.since && window.__csInPip !== true) return;
+        if(!bg.on) return;
         if(Date.now() - bg.userPause < 8000) return;
         if(adShowing()) return;
         var v = q('video');
@@ -876,6 +878,60 @@ object Scripts {
       }catch(e){ return false; }
     }
 
+    // v2.3.3: 유튜브 카드(추천·검색 목록)에서 영상 링크를 찾습니다.
+    // 모바일 유튜브(m.youtube.com)는 제목 글자가 <a href="/watch?..."> **바깥**(형제 요소)에
+    // 있는 경우가 많아, 예전처럼 누른 요소의 조상만 훑으면 링크를 못 찾았습니다.
+    // 그래서 카드 상자까지 올라가 그 안의 영상 링크를 함께 찾습니다.
+    var CARD_SELECTOR = 'ytm-video-with-context-renderer, ytm-compact-video-renderer,' +
+      'ytm-rich-item-renderer, ytm-video-card-renderer, yt-lockup-view-model,' +
+      'ytd-rich-item-renderer, ytd-video-renderer, ytd-compact-video-renderer,' +
+      'ytd-grid-video-renderer';
+
+    function isWatchHref(h){
+      return /(?:youtube\.com\/(?:watch\?|shorts\/|live\/|embed\/)|youtu\.be\/)/i.test(h || '');
+    }
+
+    /**
+     * 누른 요소에서 영상 링크(<a>)를 찾습니다. 자기 자신·조상 → 카드 상자 순서.
+     * v2.3.3: PEEK(꾹 누르기 미리보기)도 이 함수를 씁니다.
+     */
+    function anchorOf(el){
+      try{
+        var a = el;
+        while(a && a.tagName){
+          if(a.tagName === 'A' && isWatchHref(a.getAttribute('href') || '')) return a;
+          a = a.parentElement;
+        }
+        var card = (el && el.closest) ? el.closest(CARD_SELECTOR) : null;
+        if(card){
+          var links = card.querySelectorAll('a[href*="/watch"], a[href*="/shorts/"]');
+          for(var i = 0; i < links.length; i++){ if(isWatchHref(links[i].getAttribute('href'))) return links[i]; }
+        }
+      }catch(e){}
+      return null;
+    }
+
+    // 마지막으로 손가락이 닿은 곳 (앱의 길게 누르기에서 이 자리를 씁니다).
+    try{
+      document.addEventListener('touchstart', function(e){
+        var t = e.touches && e.touches[0];
+        if(t) window.__csLastTouch = {x: t.clientX, y: t.clientY};
+      }, {passive: true, capture: true});
+    }catch(e){}
+
+    // 카드에서 글자 선택 도구가 먼저 뜨면 대기열 메뉴가 가려집니다. 카드 안 글자는 선택하지 않습니다.
+    try{
+      var qCss = document.getElementById('__cs_ytq_css');
+      if(!qCss){
+        qCss = document.createElement('style');
+        qCss.id = '__cs_ytq_css';
+        qCss.appendChild(document.createTextNode(
+          CARD_SELECTOR + '{-webkit-user-select:none !important;user-select:none !important;' +
+          '-webkit-touch-callout:none !important;}'));
+        (document.head || document.documentElement).appendChild(qCss);
+      }
+    }catch(e){}
+
     var bound = null;      // ended 를 건 <video> 요소
     var reported = '';     // 이미 알린 영상 ID (한 영상에 한 번만)
 
@@ -915,14 +971,59 @@ object Scripts {
           call3('ytQueueMenu', u, t, location.href || '');
           return true;
         }catch(e){ return false; }
+      },
+      anchorOf: anchorOf,
+      /** v2.3.3: 누른 요소(카드)에서 영상 링크를 찾아 대기열 메뉴를 엽니다. */
+      menuAt: function(el){
+        try{
+          var a = anchorOf(el);
+          if(!a) return false;
+          var u = a.href || a.getAttribute('href') || '';
+          if(!u) return false;
+          var card = (el && el.closest) ? el.closest(CARD_SELECTOR) : null;
+          var label = (a.getAttribute('aria-label') || a.getAttribute('data-title') ||
+            (card ? card.textContent : '') || a.textContent || '')
+            .replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '').slice(0, 120);
+          return window.__csYtQueue.menu(u, label);
+        }catch(e){ return false; }
+      },
+      /** v2.3.3: 앱의 길게 누르기에서 부릅니다 — 마지막 손가락 자리의 영상 카드로 메뉴를 엽니다. */
+      longPress: function(){
+        try{
+          var t = window.__csLastTouch;
+          var el = t ? document.elementFromPoint(t.x, t.y) : null;
+          if(!el) return false;
+          var card = (el.closest) ? el.closest(CARD_SELECTOR) : null;
+          return window.__csYtQueue.menuAt(card || el);
+        }catch(e){ return false; }
       }
     };
+
+    // v2.3.3: 카드를 마우스로 길게 누르면(데스크톱 UA) 브라우저 기본 메뉴 대신 대기열 메뉴를 엽니다.
+    try{
+      document.addEventListener('contextmenu', function(e){
+        try{
+          var el = e.target;
+          var card = (el && el.closest) ? el.closest(CARD_SELECTOR) : null;
+          if(!card) return;
+          if(e.preventDefault) e.preventDefault();
+          window.__csYtQueue.menuAt(card);
+        }catch(t){}
+      }, true);
+    }catch(e){}
 
     bind();
     setInterval(function(){ try{ bind(); }catch(e){} }, 1000);
   }catch(e){}
 })();
 """.trimIndent()
+
+    /**
+     * v2.3.3: 앱(WebView)의 길게 누르기에서 부릅니다.
+     * 마지막으로 손가락이 닿은 자리의 유튜브 영상 카드를 찾아 대기열 메뉴를 엽니다.
+     * 열었으면 `'Y'`, 아니면 `'N'`.
+     */
+    val YT_QUEUE_LONG_PRESS = "(function(){try{return (window.__csYtQueue&&window.__csYtQueue.longPress&&window.__csYtQueue.longPress())?'Y':'N';}catch(e){return 'N';}})();"
 
     /**
      * 대기열이 넘긴 새 영상을 이어서 재생하고, **음소거를 풉니다** (v2.3.0 → v2.3.1).
@@ -1456,6 +1557,18 @@ window.__csTtsExtract = function(){
         "if(sr&&roots.indexOf(sr)<0){roots.push(sr);scan(sr,d+1);}}}" +
         "scan(document,0);return out;}"
 
+    /**
+     * v2.3.3: 페이지 안에서 `<video>` 가 **실제로 재생 중인지** (작은 창 PiP 진입 판단).
+     * 재생 중이면 `'P'`, 아니면 빈 문자열. 작은 미리보기·배너 영상으로 홈을 누를 때마다
+     * 작은 창이 뜨지 않도록 화면에 충분히 크게 보이는 영상만 봅니다.
+     */
+    val PIP_PLAYING = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();for(var i=0;i<l.length;i++){try{var v=l[i];" +
+        "if(v.paused||v.ended||v.currentTime<=0.2)continue;" +
+        "if((v.clientWidth||0)<200||(v.clientHeight||0)<110)continue;" +
+        "return 'P';}catch(e){}}" +
+        "return '';}catch(e){return '';}})();"
+
     /** 전체 화면 영상의 실제 비율(가로x세로). 꽉 찬 화면·PiP 비율을 계산할 때 씁니다. */
     val VIDEO_ASPECT = "(function(){try{" + CS_VIDEOS_JS +
         "var l=csVideos();if(!l.length)return '';var v=l[0];" +
@@ -1646,199 +1759,6 @@ window.__csTtsExtract = function(){
         "window.__jiniCinemaVideo=null;window.__jiniCinemaStyle='';" +
         "return 'R';}catch(e){return '';}})();"
 
-    // ---------------------------------------------------------------- v2.2.4 PiP 인라인 영상
-
-    /**
-     * 화면의 `<video>` 가 지금 재생 중인지 (v2.2.4, 요구사항 2).
-     * 재생 중이면 `'P'`, 아니면 빈 문자열을 돌려줍니다. 전체화면이 아닌 인라인 영상으로
-     * 홈에 나가도 작은 창(PiP)과 계속 재생으로 이어 주기 위해 앱이 2초마다 묻습니다.
-     *
-     * 화면에 충분히 크게 보이는 영상만 따집니다. 홈페이지의 작은 미리보기·배너 영상이
-     * 재생 중이라는 이유로 홈을 누를 때마다 작은 창이 튀어나오면 오히려 방해가 됩니다.
-     */
-    val INLINE_VIDEO_PLAYING = "(function(){try{" + CS_VIDEOS_JS +
-        "var l=csVideos();for(var i=0;i<l.length;i++){try{var v=l[i];" +
-        "if(v.paused||v.ended||v.currentTime<=0.2)continue;" +
-        "if((v.clientWidth||0)<200||(v.clientHeight||0)<110)continue;" +
-        "if(v.muted&&v.currentTime<3)continue;" +
-        "return 'P';}catch(e){}}" +
-        "return '';}catch(e){return '';}})();"
-
-    /**
-     * PiP 안에서 재생 중인 영상을 작은 창에 꿹 차게 고정합니다 (v2.2.4, 요구사항 2).
-     *
-     * 사용자 신고: 인라인 영상을 틀어 두고 홈으로 나가면 작은 창 안에서 페이지 전체(광고·목록·
-     * 주소창)가 쪼그라들어 영상이 보이지 않았습니다. 이 스크립트는 재생 중인 `<video>`
-     * 하나를 `position:fixed` 로 작은 창 가득 채우고, 바퀴로 멈춰 있었으면 다시 재생합니다.
-     * 원래 모습은 [PIP_RESTORE] 가 되돌립니다.
-     */
-    /**
-     * PiP 동안 영상의 조상 요소에 걸린 `transform`/`overflow`/`contain` 을 풀어 줍니다 (v2.3.1, 요구사항 3).
-     *
-     * 사용자 신고: 작은 창(PiP)에서 영상이 작은 창을 꽉 채우지 못했습니다. `<video>` 에만
-     * `position:fixed` 를 걸어도, 유튜브 모바일(m.youtube.com)이 조상 컨테이너
-     * (`.html5-video-container`, `#player-container-id`, `ytm-player` …)에 건 `transform` 이
-     * 있으면 fixed 는 뷰포트가 아니라 **그 조상**을 기준으로 잡혀 플레이어 상자 안에 갇힙니다.
-     * `overflow:hidden`·`contain` 도 같은 식으로 잘라 냅니다.
-     *
-     * 그래서 영상의 부모를 `body`/`html` 직전까지 훑어 그 속성들을 `!important` 로 풀고,
-     * 원래 인라인 스타일은 요소마다 적어 두었다가 [PIP_RESTORE] 에서 그대로 되돌립니다.
-     * (되돌릴 때 다시 훑어 이전 것이 남지 않게 스스로 정리합니다.)
-     */
-    private const val CS_PIP_FREE_JS = "function csPipFree(v,on){try{" +
-        "if(on){var old=window.__jiniPipParents||[];" +
-        "for(var k=0;k<old.length;k++){try{old[k][0].setAttribute('style',old[k][1]);}catch(e){}}" +
-        "var rt=window.__jiniPipRoot||[];" +
-        "for(var t=0;t<rt.length;t++){try{if(rt[t][0])rt[t][0].setAttribute('style',rt[t][1]);}catch(e){}}" +
-        "var arr=[];" +
-        "var p=v?v.parentElement:null;var g=0;" +
-        "while(p&&p!==document.body&&p!==document.documentElement&&g<80){g++;" +
-        "try{arr.push([p,p.getAttribute('style')||'']);}catch(e){}" +
-        "try{var ps=p.style;if(ps){" +
-        "ps.setProperty('transform','none','important');" +
-        "ps.setProperty('-webkit-transform','none','important');" +
-        "ps.setProperty('translate','none','important');" +
-        "ps.setProperty('overflow','visible','important');" +
-        "ps.setProperty('overflow-x','visible','important');" +
-        "ps.setProperty('overflow-y','visible','important');" +
-        "ps.setProperty('contain','none','important');" +
-        "ps.setProperty('clip-path','none','important');" +
-        "ps.setProperty('filter','none','important');" +
-        "ps.setProperty('perspective','none','important');" +
-        "ps.setProperty('will-change','auto','important');" +
-        // v2.3.2 (PiP 수정 1): 조상에 `position:relative; z-index:1` 같은 **스태킹 컨텍스트**가
-        // 있으면 영상의 z-index 2147483647 이 그 조상 밖으로 나가지 못해 유튜브 헤더·배너에
-        // 가려집니다. z-index/isolation/opacity 를 함께 풀어야 영상이 맨 위에 옵니다.
-        "ps.setProperty('z-index','auto','important');" +
-        "ps.setProperty('isolation','auto','important');" +
-        "ps.setProperty('opacity','1','important');}}catch(e){}" +
-        "p=p.parentElement;}" +
-        "window.__jiniPipParents=arr;" +
-        // body·html 도 임시로 스크롤을 막고 검게 칠합니다(작은 창 가장자리로 페이지가 비치지 않게).
-        "var b=document.body,h=document.documentElement;" +
-        "window.__jiniPipRoot=[[b,b?b.getAttribute('style')||'':''],[h,h?h.getAttribute('style')||'':'' ]];" +
-        "try{if(b){b.style.setProperty('overflow','hidden','important');b.style.setProperty('background','#000','important');}}catch(e){}" +
-        "try{if(h){h.style.setProperty('overflow','hidden','important');h.style.setProperty('background','#000','important');}}catch(e){}" +
-        "}else{var a=window.__jiniPipParents||[];" +
-        "for(var i=0;i<a.length;i++){try{a[i][0].setAttribute('style',a[i][1]);}catch(e){}}" +
-        "window.__jiniPipParents=[];" +
-        "var rr=window.__jiniPipRoot||[];" +
-        "for(var m=0;m<rr.length;m++){try{if(rr[m][0])rr[m][0].setAttribute('style',rr[m][1]);}catch(e){}}" +
-        "window.__jiniPipRoot=[];}}catch(e){}}"
-
-    /**
-     * v2.3.2 (PiP 수정 2): 작은 창에 있는 동안 2초마다 가볍게 확인만 합니다.
-     *
-     * v2.3.1 은 1초마다 [PIP_KEEP_PLAYING] 으로 조상 스타일을 되돌렸다 다시 걸어, 작은 창이
-     * 깜빡이고 영상이 꺼졌다 켜졌다 했습니다. 이제는
-     *  - 멈춰 있을 때만 `play()` 를 밀어 주고,
-     *  - 지금 꽉 채운 영상이 그대로면(`'K'`) 스타일을 건드리지 않습니다,
-     *  - 유튜브가 영상을 새로 갈아 붙여 다른 영상이면(`'N'`) 그때만 다시 꽉 채웁니다.
-     */
-    val PIP_KEEP = "(function(){try{" + CS_VIDEOS_JS +
-        "var l=csVideos();if(!l.length)return '';var v=null;" +
-        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2){v=l[i];break;}}catch(e){}}" +
-        "if(!v){v=window.__jiniPipVideo||null;if(!v||!v.isConnected)v=null;}" +
-        "if(!v)return '';" +
-        "try{if(v.paused&&!v.ended){var p=v.play();if(p&&p.catch)p.catch(function(){});}}catch(e){}" +
-        "return (v.__jiniPipFilled===true)?'K':'N';}catch(e){return '';}})();"
-
-    /**
-     * 작은 창(PiP)에 들어갔다고 페이지에도 알려 줍니다 (v2.3.1, 요구사항 3).
-     * 유튜브 스크립트는 이 깃발이 켜져 있는 동안 `document.hidden` 을 false 로 고정하고
-     * visibilitychange/blur 를 막아, 영상이 스스로 멈췄다 재생됐다 하지 않게 합니다.
-     */
-    val PIP_ENTER = "(function(){try{window.__csInPip=true;return 'P';}catch(e){return '';}})();"
-
-    /** 작은 창에서 나왔다고 알려 줍니다. (배경 재생 설정은 그대로 따릅니다.) */
-    val PIP_EXIT = "(function(){try{window.__csInPip=false;return 'X';}catch(e){return '';}})();"
-
-    /**
-     * PiP 안에서 재생 중인 영상을 작은 창에 꿹 차게 고정합니다 (v2.2.4 → v2.3.1).
-     *
-     * 사용자 신고: 인라인 영상을 틀어 두고 홈으로 나가면 작은 창 안에서 페이지 전체(광고·목록·
-     * 주소창)가 쪼그라들어 영상이 보이지 않았습니다. 재생 중인 `<video>` 하나를 `position:fixed`
-     * 로 작은 창 가득 채우고, 조상의 `transform`·`overflow`·`contain` 도 풀어([CS_PIP_FREE_JS])
-     * 플레이어 상자에 갇히지 않게 합니다. 바퀴로 멈춰 있었으면 다시 재생합니다.
-     * 원래 모습은 [PIP_RESTORE] 가 되돌립니다.
-     */
-    fun pipFill(resume: Boolean): String = "(function(){try{" + CS_VIDEOS_JS + CS_PIP_FREE_JS +
-        "var l=csVideos();if(!l.length)return '';var v=null;" +
-        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2){v=l[i];break;}}catch(e){}}" +
-        "if(!v){for(var j=0;j<l.length;j++){try{if(l[j].currentTime>0.2){v=l[j];break;}}catch(e){}}}" +
-        "if(!v){v=window.__jiniPipVideo||null;}" +
-        "if(!v||!v.style)return '';" +
-        "window.__jiniPipVideo=v;" +
-        "try{window.__jiniPipStyle=v.getAttribute('style')||'';}catch(e){window.__jiniPipStyle='';}" +
-        "try{window.__jiniPipControls=(v.controls===true);}catch(e){window.__jiniPipControls=false;}" +
-        "csPipFree(v,true);" +
-        "var s=v.style;" +
-        "s.setProperty('position','fixed','important');" +
-        "s.setProperty('left','0','important');" +
-        "s.setProperty('top','0','important');" +
-        "s.setProperty('right','0','important');" +
-        "s.setProperty('bottom','0','important');" +
-        "s.setProperty('width','100vw','important');" +
-        "s.setProperty('height','100vh','important');" +
-        "s.setProperty('max-width','none','important');" +
-        "s.setProperty('max-height','none','important');" +
-        "s.setProperty('margin','0','important');" +
-        "s.setProperty('transform','none','important');" +
-        "s.setProperty('object-fit','contain','important');" +
-        "s.setProperty('background','#000','important');" +
-        "s.setProperty('z-index','2147483647','important');" +
-        "try{v.controls=true;}catch(e){}" +
-        "try{v.__jiniPipFilled=true;}catch(e){}" +
-        "if(" + (if (resume) "true" else "false") + "){try{if(v.paused)v.play();}catch(e){}}" +
-        "return 'C';}catch(e){return '';}})();"
-
-    /**
-     * v2.3.0 (요구사항 7): 웹 전체화면 영상이 작은 창(PiP)으로 넘어갔을 때, 페이지가 스스로
-     * 멈춘 영상을 다시 재생시킵니다(모양은 건드리지 않습니다 — 전체화면 뷰가 그대로 보임).
-     */
-    val RESUME_VIDEO = "(function(){try{" + CS_VIDEOS_JS +
-        "var l=csVideos();if(!l.length)return '';" +
-        "for(var i=0;i<l.length;i++){try{var v=l[i];" +
-        "if(v.paused&&!v.ended&&(v.currentTime>0||v.autoplay)){" +
-        "var p=v.play();if(p&&p.catch)p.catch(function(){});}}catch(e){}}" +
-        "return 'R';}catch(e){return '';}})();"
-
-    /**
-     * PiP 안에서 영상이 멈추지 않고 고정 화면도 유지되게 1초마다 확인합니다 (v2.2.4 → v2.3.1).
-     * 유튜브처럼 영상 요소를 새로 갈아 붙이는 사이트에서도 같은 작은 창을 계속 영상만 보여 주고,
-     * 조상 요소를 새로 찾아 다시 풀어 줍니다([CS_PIP_FREE_JS] 는 스스로 정리하고 다시 겁니다).
-     */
-    val PIP_KEEP_PLAYING = "(function(){try{" + CS_VIDEOS_JS + CS_PIP_FREE_JS +
-        "var v=window.__jiniPipVideo||null;" +
-        "if(!v||!v.isConnected){var l=csVideos();v=null;" +
-        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2){v=l[i];break;}}catch(e){}}" +
-        "if(!v)return '';window.__jiniPipVideo=v;" +
-        "try{window.__jiniPipStyle=v.getAttribute('style')||'';}catch(e){window.__jiniPipStyle='';}" +
-        "try{window.__jiniPipControls=(v.controls===true);}catch(e){window.__jiniPipControls=false;}}" +
-        "csPipFree(v,true);" +
-        "try{if(v.paused)v.play();}catch(e){}" +
-        "var s=v.style;" +
-        "s.setProperty('position','fixed','important');" +
-        "s.setProperty('left','0','important');s.setProperty('top','0','important');" +
-        "s.setProperty('right','0','important');s.setProperty('bottom','0','important');" +
-        "s.setProperty('width','100vw','important');s.setProperty('height','100vh','important');" +
-        "s.setProperty('max-width','none','important');s.setProperty('max-height','none','important');" +
-        "s.setProperty('margin','0','important');s.setProperty('transform','none','important');" +
-        "s.setProperty('object-fit','contain','important');s.setProperty('background','#000','important');" +
-        "s.setProperty('z-index','2147483647','important');" +
-        "return 'C';}catch(e){return '';}})();"
-
-    /** [pipFill] 로 바꾼 영상·조상 스타일을 원래대로 돌려놓습니다 (v2.2.4 → v2.3.1). */
-    val PIP_RESTORE = "(function(){try{" + CS_PIP_FREE_JS +
-        "csPipFree(null,false);" +
-        "var v=window.__jiniPipVideo;if(!v)return 'R';" +
-        "var s=window.__jiniPipStyle||'';" +
-        "try{v.setAttribute('style',s);}catch(e){}" +
-        "try{v.__jiniPipFilled=false;}catch(e){}" +
-        "try{v.controls=(window.__jiniPipControls===true);}catch(e){}" +
-        "window.__jiniPipVideo=null;window.__jiniPipStyle='';" +
-        "return 'R';}catch(e){return '';}})();"
-
     // ------------------------------------------------------------------ v2.0.0
 
     /**
@@ -1859,8 +1779,18 @@ window.__csTtsExtract = function(){
   try{
     if(window.__csPeekReady) return;
     window.__csPeekReady = true;
-    var START = 500, COMMIT = 3000, MOVE = 20;
+    // v2.3.3: 400ms — 안드로이드 WebView 의 글자 선택(touchcancel)이 먼저 오기 전에 뜨도록 당겼습니다.
+    var START = 400, COMMIT = 3000, MOVE = 20;
     var t1 = null, t2 = null, el = null, x0 = 0, y0 = 0, shown = false, fired = false;
+    var pendUrl = '', pendTitle = '';
+
+    /** v2.3.3: 지금 꾹 누른 링크가 유튜브 영상이면 대기열 메뉴를 엽니다(열었으면 true). */
+    function openQueue(){
+      try{
+        if(window.__csYtQueue && window.__csYtQueue.menu && window.__csYtQueue.menu(pendUrl, pendTitle)) return true;
+      }catch(e){}
+      return false;
+    }
 
     function clearTimers(){
       if(t1){ clearTimeout(t1); t1 = null; }
@@ -1868,7 +1798,12 @@ window.__csTtsExtract = function(){
     }
     function anchorOf(t){
       while(t && t.tagName && t.tagName !== 'A'){ t = t.parentElement; }
-      return (t && t.tagName === 'A') ? t : null;
+      if(t && t.tagName === 'A') return t;
+      // v2.3.3: 유튜브 카드처럼 제목이 링크 바깥에 있어도 카드 안의 영상 링크를 찾습니다.
+      try{
+        if(window.__csYtQueue && window.__csYtQueue.anchorOf) return window.__csYtQueue.anchorOf(t);
+      }catch(e){}
+      return null;
     }
     function isWeb(u){ return /^https?:/i.test(u || ''); }
     // @JavascriptInterface 는 인수 개수가 정확히 맞아야 부를 수 있습니다.
@@ -1905,22 +1840,24 @@ window.__csTtsExtract = function(){
       x0 = touch ? touch.clientX : 0;
       y0 = touch ? touch.clientY : 0;
       call0('peekArmed');
-      var title = (a.getAttribute('data-title') || a.textContent || '')
+      var title = (a.getAttribute('data-title') || a.getAttribute('aria-label') || a.textContent || '')
         .replace(/\s+/g, ' ').replace(/^\s+|\s+$/g, '').slice(0, 120);
-      t1 = setTimeout(function(){
-        t1 = null;
-        if(!el) return;
-        // v2.3.0: 유튜브 영상 링크는 미리보기 대신 대기열 메뉴("다음 순서로 재생 / 마지막으로 재생")를
-        // 엽니다. 앱이 열었다면(true) 미리보기·3초 자동 열기를 하지 않습니다.
-        try{
-          if(window.__csYtQueue && window.__csYtQueue.menu && window.__csYtQueue.menu(u, title)){
-            shown = false; fired = true; el = null;
-            return;
-          }
-        }catch(e){}
-        shown = true; fired = true;
+      pendUrl = u; pendTitle = title;
+      /**
+       * v2.3.3: 꾹 누르기가 확정되었을 때 한 번만 합니다.
+       * 유튜브 영상 링크면 미리보기 대신 대기열 메뉴("다음 순서로 재생 / 마지막으로 재생")를 엽니다.
+       */
+      function fire(){
+        if(fired || !el) return;
+        fired = true;
+        if(openQueue()){
+          shown = false; el = null;
+          return;
+        }
+        shown = true;
         call2('peekStart', u, title);
-      }, START);
+      }
+      t1 = setTimeout(function(){ t1 = null; fire(); }, START);
       t2 = setTimeout(function(){
         t2 = null;
         if(!el) return;
@@ -1938,13 +1875,24 @@ window.__csTtsExtract = function(){
       if(dx * dx + dy * dy > MOVE * MOVE) cancel();
     }, {passive:true});
 
-    ['touchend','touchcancel'].forEach(function(type){
-      document.addEventListener(type, function(){
-        // 손을 떼면 미리보기를 곧바로 닫습니다 (카드를 남겨 두지 않습니다).
-        if(shown) call0('peekCancel');
-        reset();
-      }, {passive:true});
-    });
+    document.addEventListener('touchend', function(){
+      // 손을 떼면 미리보기를 곧바로 닫습니다 (카드를 남겨 두지 않습니다).
+      if(shown) call0('peekCancel');
+      reset();
+    }, {passive:true});
+
+    document.addEventListener('touchcancel', function(){
+      // v2.3.3: 안드로이드가 글자 선택을 시작하며 touchcancel 을 보내면, 예전에는 타이머를
+      // 지워 버려 메뉴가 아예 안 떴습니다. 이제는 그 순간 **대기열 메뉴**를 확정해 띄웁니다.
+      // (유튜브가 아니면 예전처럼 아무 일도 하지 않고 조용히 정리합니다.)
+      if(!fired && !shown && el){
+        fired = true;
+        openQueue();
+      } else if(shown){
+        call0('peekCancel');
+      }
+      reset();
+    }, {passive:true});
 
     document.addEventListener('click', function(e){
       if(!fired) return;

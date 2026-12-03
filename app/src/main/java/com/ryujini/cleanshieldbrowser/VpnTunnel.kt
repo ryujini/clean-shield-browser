@@ -1,5 +1,6 @@
 package com.ryujini.cleanshieldbrowser
 
+import android.app.ActivityManager
 import android.content.Context
 import android.content.Intent
 import android.net.ConnectivityManager
@@ -105,7 +106,34 @@ object VpnTunnel {
      */
     const val CONNECT_TIMEOUT_MS = 20_000L
 
+    /**
+     * v2.3.3 (VPN 끊김 수정): `conn.stop()` 을 보낸 뒤 기기의 VPN 인터페이스가 실제로 내려갈 때까지
+     * 기다리는 시간. 이 시간 안에 내려가지 않으면 "꺼짐"이라고 적지 않고 실패로 알립니다.
+     */
+    const val DISCONNECT_WAIT_MS = 3_000L
+
+    /** 위 대기 중 다시 확인하는 간격. */
+    private const val DISCONNECT_POLL_MS = 150L
+
     private var connection: OpenVPNConnection? = null
+
+    /**
+     * v2.3.3: 끊는 중인지. 이 동안에는 엔진의 늦은 콜백이 상태를 `꺼짐`/`연결 중` 으로 바꾸지 못합니다.
+     */
+    @Volatile
+    private var tearingDown = false
+
+    /**
+     * v2.3.3: 끊기·연결 세대 번호. 끊는 도중에 사용자가 다시 켜면 세대가 바뀌어,
+     * 뒤늦게 돌던 정리 작업이 새 터널을 닫아 버리지 않습니다.
+     */
+    @Volatile
+    private var generation = 0
+
+    /** v2.3.3: 끊기는 무거운 확인(최대 3초)을 UI 스레드에서 하지 않도록 도는 실 하나. */
+    private val teardown = java.util.concurrent.Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "jini-vpn-teardown").apply { isDaemon = true }
+    }
 
     /** 지금 프로세스가 아는 상태. 앱을 새로 켜면 저장값에서 되살립니다. */
     private var phase: VpnPhase? = null
@@ -149,6 +177,9 @@ object VpnTunnel {
         if (raw.isBlank()) return "서버 설정(.ovpn)을 읽지 못했어요"
         val profile = VpnProfile.normalize(raw, server.ip)
 
+        // v2.3.3: 끊던 중이었다면 그 정리 작업이 이 새 연결을 건드리지 않게 세대를 올립니다.
+        generation++
+        tearingDown = false
         remember(app, server)
         setOn(app, true)
         markAttempt()
@@ -194,11 +225,14 @@ object VpnTunnel {
         timeoutWatch = null
         val now = phase ?: readPhase(context)
         if (now != VpnPhase.CONNECTING && now != VpnPhase.RECONNECTING) return
+        val app = context.applicationContext
         // 먼저 터널을 닫아야 폰 인터넷이 살아납니다(연결된 척 남겨 두지 않습니다).
-        disconnect(context)
-        // disconnect() 가 사유를 지우므로, 끊은 **뒤에** 사유를 남깁니다.
-        problemText = "20초 안에 서버와 연결되지 않아 스스로 끊었어요. 다른 서버를 골라 주세요"
-        setPhase(context, VpnPhase.ERROR)
+        // v2.3.3: 끊기가 비동기가 되었으므로, **다 내려간 뒤에** 사유를 남깁니다.
+        disconnect(app) {
+            if (isOn(app)) return@disconnect
+            problemText = "20초 안에 서버와 연결되지 않아 스스로 끊었어요. [▶ 연결] 로 다시 시도해 주세요"
+            setPhase(app, VpnPhase.ERROR)
+        }
     }
 
     /** 엔진에 붙어 상태 알림을 받습니다. 이미 붙어 있으면 다시 붙지 않습니다. */
@@ -211,6 +245,8 @@ object VpnTunnel {
     }
 
     private fun onEngineState(context: Context, state: ConnectionState) {
+        // v2.3.3: 끊는 중에는 엔진의 늦은 콜백으로 상태를 바꾸지 않습니다(끊김/꺼짐 표시 유지).
+        if (tearingDown) return
         // v2.3.2 (VPN 수정 2): 사용자가 끊었으면(켜 둔 값이 false) 엔진이 뒤늦게 보내는
         // IDLE·READYFORCONNECT·CONNECTING 같은 콜백이 와도 **꺼짐** 그대로 둡니다.
         // v2.3.1 은 DISCONNECTED 만 걸러, 끊긴 뒤 `연결 중…` 으로 되돌아가는 일이 있었습니다.
@@ -233,23 +269,104 @@ object VpnTunnel {
 
     /**
      * 터널을 닫습니다. 사용자가 끌 때도, `외부 인터넷 연결` 을 끌 때도 부릅니다(요구사항 6).
-     * 엔진 프로세스(`:openvpn`)까지 정리해, 다음 연결이 깨끗한 상태에서 시작하게 합니다.
+     *
+     * ## v2.3.3 — 끊었는데 열쇠 아이콘이 남고 폰 인터넷이 먹통 되던 문제
+     *
+     * 원인은 세 가지였습니다.
+     *  1. 앱이 백그라운드에서 죽었다 다시 켜지면 [connection] 이 null 입니다. 그 상태에서 끄면
+     *     `conn.stop()` 을 아예 못 불러, `:openvpn` 프로세스의 `tunFd` 가 닫히지 않았습니다.
+     *     → 지금은 `connection` 이 없어도 기기에 VPN 이 올라와 있으면 **새로 바인드한 뒤**
+     *       `stop()` 을 보냅니다.
+     *  2. `stop()` → `stopServiceIfNeed()` → `clear()` → `stopService()` 를 0ms 간격으로 연달아
+     *     불러, AIDL `stop()` 이 끝나기 전에 바인딩이 끊겼습니다.
+     *     → 지금은 `stop()` 을 보낸 뒤 기기의 VPN 인터페이스가 내려갈 때까지(최대
+     *       [DISCONNECT_WAIT_MS]) 기다린 다음에 정리합니다. 이 대기는 UI 스레드가 아닌
+     *       [teardown] 실에서 합니다.
+     *  3. 실제 상태를 보지 않고 `꺼짐` 으로 적어, 터널이 남았는데 화면만 꺼짐이었습니다.
+     *     → 끝까지 내려가지 않으면 `꺼짐` 이 아니라 [VpnPhase.ERROR] 와 사유를 남기고,
+     *       VPN 창이 기기 VPN 설정으로 가는 단추를 보여 줍니다.
      */
-    fun disconnect(context: Context?) {
+    fun disconnect(context: Context?) = disconnect(context, null)
+
+    /** [disconnect] 의 결과(정말 내려갔는지)를 받고 싶을 때. */
+    fun disconnect(context: Context?, onDone: ((Boolean) -> Unit)?) {
         if (context == null) return
         val app = context.applicationContext
         cancelTimeout()
         setOn(app, false)
         problemText = null
-        val conn = connection
+        val known = connection
         connection = null
-        if (conn != null) {
-            runCatching { conn.stop() }
-            runCatching { conn.stopServiceIfNeed() }
-            runCatching { conn.clear() }
+        val gen = ++generation
+        tearingDown = true
+        // 끊는 동안에는 "끊김" 으로 보여 줍니다(곧 꺼짐/실패로 확정됩니다).
+        setPhase(app, VpnPhase.DISCONNECTED)
+        try {
+            teardown.execute { runTeardown(app, known, gen, onDone) }
+        } catch (t: Throwable) {
+            // 실을 만들 수 없으면 최소한 하던 방식대로 정리합니다(인터넷을 잠그지 않습니다).
+            runCatching { known?.stop() }
+            runCatching { known?.clear() }
+            runCatching { app.stopService(Intent(app, OpenVPNService::class.java)) }
+            tearingDown = false
+            setPhase(app, if (hostVpnUp(app) == true) VpnPhase.ERROR else VpnPhase.OFF)
         }
-        runCatching { app.stopService(Intent(app, OpenVPNService::class.java)) }
-        setPhase(app, VpnPhase.OFF)
+    }
+
+    /** 실제 정리 순서. ([teardown] 실에서 돕니다.) */
+    private fun runTeardown(
+        app: Context,
+        known: OpenVPNConnection?,
+        gen: Int,
+        onDone: ((Boolean) -> Unit)?
+    ) {
+        var conn = known
+        var down = hostVpnUp(app) != true
+        try {
+            // 1) 붙어 있던 연결이 없으면(앱을 다시 켠 경우 등) 기기에 VPN 이 남아 있을 때만 새로 붙습니다.
+            if (conn == null && (!down || serviceAlive(app))) {
+                conn = try {
+                    OpenVPNConnection(app) { }
+                } catch (t: Throwable) {
+                    null
+                }
+                runCatching { conn?.bindService(false) }
+            }
+            // 2) stop() 을 보내고, 기기의 VPN 인터페이스가 내려갈 때까지 기다립니다.
+            val deadline = System.currentTimeMillis() + DISCONNECT_WAIT_MS
+            while (!down && System.currentTimeMillis() < deadline && gen == generation) {
+                runCatching { conn?.stop() }
+                Thread.sleep(DISCONNECT_POLL_MS)
+                down = hostVpnUp(app) != true
+            }
+            // 3) 사용자가 다시 켰으면 여기서 멈춥니다(새 터널을 닫지 않습니다).
+            if (gen != generation) return
+            // 4) 이제서야 바인딩·서비스를 정리합니다. (순서를 지켜야 tunFd 가 닫힙니다)
+            runCatching { conn?.stopServiceIfNeed() }
+            runCatching { conn?.clear() }
+            runCatching { app.stopService(Intent(app, OpenVPNService::class.java)) }
+            if (!down && gen == generation) {
+                // stopService 까지 갔는데도 남아 있으면 마지막으로 한 번 더 확인합니다.
+                Thread.sleep(DISCONNECT_POLL_MS * 2)
+                down = hostVpnUp(app) != true
+            }
+        } catch (t: Throwable) {
+            // 무언가 터져도 기기 상태를 다시 읽어 거짓 표시를 하지 않습니다.
+            down = hostVpnUp(app) != true
+        }
+        val stuck = !down
+        main.post {
+            if (gen != generation) return@post
+            tearingDown = false
+            if (stuck) {
+                // 터널이 아직 기기에 남아 있습니다 — "꺼짐" 이라고 적지 않습니다.
+                problemText = "VPN 이 아직 기기에 남아 있어요. 폰 설정의 VPN 에서 직접 끊어 주세요"
+                setPhase(app, VpnPhase.ERROR)
+            } else {
+                setPhase(app, VpnPhase.OFF)
+            }
+            runCatching { onDone?.invoke(!stuck) }
+        }
     }
 
     // ------------------------------------------------------------------ 상태
@@ -271,6 +388,8 @@ object VpnTunnel {
         if (context == null) return VpnPhase.OFF
         if (!NetGate.allowed(context)) return VpnPhase.OFF
         val known = phase ?: readPhase(context)
+        // v2.3.3: 끊는 중에는 사용자가 끈 값(false)과 상관없이 실제로 무엇을 하는 중인지 보여 줍니다.
+        if (tearingDown) return known
         // v2.3.2 (VPN 수정 2): 사용자가 끊었으면(켜 둔 값이 false) 저장값이 무엇이든 꺼짐입니다.
         // v2.3.1 은 앱을 껐다 켜면 저장된 `연결 중…` 을 그대로 되살렸습니다.
         if (!isOn(context) && known != VpnPhase.ERROR) {
@@ -318,6 +437,9 @@ object VpnTunnel {
 
     fun lastChangeAt(): Long = changedAt
 
+    /** v2.3.3: 지금 터널을 닫는 중인지 (화면에 "끊는 중…" 을 보여 줄 때). */
+    fun isTearingDown(): Boolean = tearingDown
+
     /** VPN 창이 열려 있는 동안 상태가 바뀌면 바로 알려 줍니다. */
     fun addListener(listener: (VpnPhase) -> Unit) {
         if (!listeners.contains(listener)) listeners.add(listener)
@@ -331,17 +453,43 @@ object VpnTunnel {
      * 기기에 VPN 연결이 실제로 있는지. (우리 터널이든 다른 VPN 앱이든, VPN 인터페이스가
      * 잡혀 있으면 true.) "연결됨"이라는 기억값을 그대로 믿지 않기 위한 확인입니다.
      */
-    fun vpnTransportUp(context: Context): Boolean {
+    fun vpnTransportUp(context: Context): Boolean = hostVpnUp(context) ?: true
+
+    /**
+     * v2.3.3: 기기의 VPN 인터페이스 유무. 확인하지 **못하면 null** 입니다.
+     *
+     * 끊김 확인에서는 "모름(null)" 과 "올라와 있음(true)" 을 구분해야 합니다. 모르는 것을
+     * 올라와 있다고 적으면 매번 실패로 보이고, 내려갔다고 적으면 거짓 꺼짐이 됩니다.
+     * 부르는 쪽이 null 을 자기 뜻대로 다룹니다(정리는 그대로 하고, 실패로 몰지 않음).
+     */
+    fun hostVpnUp(context: Context): Boolean? {
         return try {
             val manager = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-                ?: return false
+                ?: return null
             manager.allNetworks.any { network ->
                 manager.getNetworkCapabilities(network)
                     ?.hasTransport(NetworkCapabilities.TRANSPORT_VPN) == true
             }
         } catch (t: Throwable) {
-            // 확인할 수 없으면 상태를 함부로 바꾸지 않습니다(연결됨 유지).
-            true
+            null
+        }
+    }
+
+    /**
+     * v2.3.3: `:openvpn` 서비스가 아직 살아 있는지(같은 앱의 서비스라 조회할 수 있습니다).
+     * VPN 인터페이스가 이미 내려갔는데 엔진 프로세스만 남은 경우를 놓치지 않기 위한 보조 확인입니다.
+     */
+    fun serviceAlive(context: Context?): Boolean {
+        if (context == null) return false
+        return try {
+            val manager = context.getSystemService(Context.ACTIVITY_SERVICE) as? ActivityManager
+                ?: return false
+            @Suppress("DEPRECATION")
+            manager.getRunningServices(Int.MAX_VALUE).any { info ->
+                info.service?.className == OpenVPNService::class.java.name
+            }
+        } catch (t: Throwable) {
+            false
         }
     }
 
