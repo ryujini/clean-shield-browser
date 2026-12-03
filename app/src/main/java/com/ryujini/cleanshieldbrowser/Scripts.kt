@@ -641,8 +641,11 @@ object Scripts {
     val YOUTUBE = """
 (function(){
   try{
-    if(window.__csYtReady) return;
+    if(window.__csYtReady || window.__csYtBooted) return;
     window.__csYtReady = true;
+    // v2.3.1 (요구사항 2): 첫 진입 때 onPageStarted 에서 먼저 켠 감시(onPageFinished 와 겹침)를
+    // 한 번만 돌리기 위한 두 번째 잠금장치입니다.
+    window.__csYtBooted = true;
 
     var HIDE = __CS_YT_HIDE__;
 
@@ -753,7 +756,8 @@ object Scripts {
     function lock(name){
       var get = function(){
         var isFlag = (name === 'hidden' || name === 'webkitHidden');
-        if(bg.on) return isFlag ? false : 'visible';
+        // v2.3.1 (요구사항 3): 작은 창(PiP)에서도 "보이는 중"으로 고정합니다.
+        if(bg.on || window.__csInPip === true) return isFlag ? false : 'visible';
         var real = realHidden();
         return isFlag ? real : (real ? 'hidden' : 'visible');
       };
@@ -774,7 +778,8 @@ object Scripts {
 
     function muteEvent(type){
       var handler = function(e){
-        if(!bg.on) return;
+        // v2.3.1 (요구사항 3): PiP 중에도 유튜브가 스스로 멈추지 않게 합니다.
+        if(!(bg.on || window.__csInPip === true)) return;
         try{ e.stopImmediatePropagation(); }catch(t){}
       };
       try{ document.addEventListener(type, handler, true); }catch(e){}
@@ -802,7 +807,9 @@ object Scripts {
     // 화면이 꺼져 유튜브가 스스로 멈췄을 때만 조용히 다시 재생합니다.
     function keepPlaying(){
       try{
-        if(!bg.on || !bg.since) return;
+        // v2.3.1 (요구사항 3): PiP 에서는 화면이 "숨겨진" 것이 아니므로 bg.since 가 0 이어도 살립니다.
+        if(!(bg.on || window.__csInPip === true)) return;
+        if(!bg.since && window.__csInPip !== true) return;
         if(Date.now() - bg.userPause < 8000) return;
         if(adShowing()) return;
         var v = q('video');
@@ -918,16 +925,33 @@ object Scripts {
 """.trimIndent()
 
     /**
-     * 대기열이 넘긴 새 영상을 이어서 재생합니다 (v2.3.0).
+     * 대기열이 넘긴 새 영상을 이어서 재생하고, **음소거를 풉니다** (v2.3.0 → v2.3.1).
      *
      * WebView 는 `mediaPlaybackRequiresUserGesture = false` 라 손가락 없이도 재생할 수 있지만,
      * 유튜브는 자기 플레이어를 따로 세워 두므로 한 번 더 밀어 줍니다. 광고가 나오는 동안은
      * 건드리지 않고(광고 스킵 스크립트가 맡습니다), 16초까지만 시도합니다.
+     *
+     * ## v2.3.1: 대기열로 넘어간 영상이 음소거된 채 시작되던 문제
+     *
+     * 유튜브는 자동재생 정책 때문에 새 영상을 `video.muted = true` 로 틀고 "음소거 해제" 배너를
+     * 띄웁니다. v2.3.0 스크립트는 `!v.paused && !v.ended` 이면 바로 끝나, 음소거된 채로 재생만
+     * 시작되면 손을 놓았습니다. 이제는
+     *  1) 재생 중이어도 `v.muted === false` 가 확인될 때까지 계속 확인하고,
+     *  2) `v.muted = false`(+ `volume` 이 0 이면 1.0)로 직접 풀며,
+     *  3) 유튜브가 띄운 "음소거 해제" 버튼/배너(`.ytp-unmute` 등)를 눌러 배너도 없앨니다.
+     * 이미 소리가 나는 상태의 "음소거" 버튼은 누르지 않고, 사용자가 화면을 건드린 뒤에는
+     * 손을 떼어(사용자가 일부러 음소거한 것을 되돌리지 않도록) 합니다.
      */
     val YT_AUTOPLAY = """
 (function(){
   try{
     var tries = 0;
+    var userTouched = false;
+    function touched(){ userTouched = true; }
+    try{
+      document.addEventListener('pointerdown', touched, true);
+      document.addEventListener('keydown', touched, true);
+    }catch(e){}
     function adShowing(){
       try{
         var p = document.querySelector('.html5-video-player');
@@ -935,22 +959,56 @@ object Scripts {
         return p.classList.contains('ad-showing') || p.classList.contains('ad-interrupting');
       }catch(e){ return false; }
     }
+    /** 유튜브가 띄운 '음소거 해제' 버튼·배너만 찾습니다(이미 소리가 나면 건드리지 않음). */
+    function unmuteControl(v){
+      try{
+        var muted = !!(v && v.muted);
+        var selector = '.ytp-unmute, .ytp-unmute-box .ytp-unmute, .ytp-large-play-button.ytp-unmute,' +
+          'button[aria-label*="Tap to unmute"], button[aria-label*="Unmute"],' +
+          'button[aria-label*="음소거 해제"], button[aria-label*="음소거를 해제"],' +
+          '.ytm-mute-button[aria-pressed="true"]';
+        var list = document.querySelectorAll(selector);
+        for(var i = 0; i < list.length; i++){
+          var b = list[i];
+          var explicit = !!(b.classList && b.classList.contains('ytp-unmute'));
+          if(!explicit && !muted) continue;   // 소리가 나는데 '음소거' 버튼이면 누르지 않습니다.
+          if(b.offsetParent === null) continue;
+          try{ b.click(); return true; }catch(e){}
+        }
+      }catch(e){}
+      return false;
+    }
+    /** 소리를 풉니다. 소리가 나고 있으면 true. */
+    function unmute(v){
+      if(!v) return true;
+      if(!v.muted) return true;
+      if(userTouched) return false;
+      try{ v.muted = false; }catch(e){}
+      try{ if(v.volume === 0) v.volume = 1.0; }catch(e){}
+      unmuteControl(v);
+      return v.muted === false;
+    }
     function tick(){
       tries++;
+      var done = false;
       try{
         var v = document.querySelector('video');
         if(v){
-          if(!v.paused && !v.ended) return;
           if(!adShowing()){
-            var pr = v.play();
-            if(pr && pr.catch) pr.catch(function(){});
+            var playing = !v.paused && !v.ended;
+            var soundOn = unmute(v);
+            if(playing && soundOn) done = true;
+            if(!playing){
+              var pr = v.play();
+              if(pr && pr.catch) pr.catch(function(){});
+            }
           }
         }else if(!adShowing()){
           var b = document.querySelector('.ytp-large-play-button, .ytp-play-button');
           if(b){ try{ b.click(); }catch(e){} }
         }
       }catch(e){}
-      if(tries < 40) setTimeout(tick, 400);
+      if(!done && tries < 40) setTimeout(tick, 400);
     }
     tick();
   }catch(e){}
@@ -1550,7 +1608,64 @@ window.__csTtsExtract = function(){
      * 하나를 `position:fixed` 로 작은 창 가득 채우고, 바퀴로 멈춰 있었으면 다시 재생합니다.
      * 원래 모습은 [PIP_RESTORE] 가 되돌립니다.
      */
-    fun pipFill(resume: Boolean): String = "(function(){try{" + CS_VIDEOS_JS +
+    /**
+     * PiP 동안 영상의 조상 요소에 걸린 `transform`/`overflow`/`contain` 을 풀어 줍니다 (v2.3.1, 요구사항 3).
+     *
+     * 사용자 신고: 작은 창(PiP)에서 영상이 작은 창을 꽉 채우지 못했습니다. `<video>` 에만
+     * `position:fixed` 를 걸어도, 유튜브 모바일(m.youtube.com)이 조상 컨테이너
+     * (`.html5-video-container`, `#player-container-id`, `ytm-player` …)에 건 `transform` 이
+     * 있으면 fixed 는 뷰포트가 아니라 **그 조상**을 기준으로 잡혀 플레이어 상자 안에 갇힙니다.
+     * `overflow:hidden`·`contain` 도 같은 식으로 잘라 냅니다.
+     *
+     * 그래서 영상의 부모를 `body`/`html` 직전까지 훑어 그 속성들을 `!important` 로 풀고,
+     * 원래 인라인 스타일은 요소마다 적어 두었다가 [PIP_RESTORE] 에서 그대로 되돌립니다.
+     * (되돌릴 때 다시 훑어 이전 것이 남지 않게 스스로 정리합니다.)
+     */
+    private const val CS_PIP_FREE_JS = "function csPipFree(v,on){try{" +
+        "if(on){var old=window.__jiniPipParents||[];" +
+        "for(var k=0;k<old.length;k++){try{old[k][0].setAttribute('style',old[k][1]);}catch(e){}}" +
+        "var arr=[];" +
+        "var p=v?v.parentElement:null;var g=0;" +
+        "while(p&&p!==document.body&&p!==document.documentElement&&g<80){g++;" +
+        "try{arr.push([p,p.getAttribute('style')||'']);}catch(e){}" +
+        "try{var ps=p.style;if(ps){" +
+        "ps.setProperty('transform','none','important');" +
+        "ps.setProperty('-webkit-transform','none','important');" +
+        "ps.setProperty('translate','none','important');" +
+        "ps.setProperty('overflow','visible','important');" +
+        "ps.setProperty('overflow-x','visible','important');" +
+        "ps.setProperty('overflow-y','visible','important');" +
+        "ps.setProperty('contain','none','important');" +
+        "ps.setProperty('clip-path','none','important');" +
+        "ps.setProperty('filter','none','important');" +
+        "ps.setProperty('perspective','none','important');" +
+        "ps.setProperty('will-change','auto','important');}}catch(e){}" +
+        "p=p.parentElement;}" +
+        "window.__jiniPipParents=arr;" +
+        "}else{var a=window.__jiniPipParents||[];" +
+        "for(var i=0;i<a.length;i++){try{a[i][0].setAttribute('style',a[i][1]);}catch(e){}}" +
+        "window.__jiniPipParents=[];}}catch(e){}}"
+
+    /**
+     * 작은 창(PiP)에 들어갔다고 페이지에도 알려 줍니다 (v2.3.1, 요구사항 3).
+     * 유튜브 스크립트는 이 깃발이 켜져 있는 동안 `document.hidden` 을 false 로 고정하고
+     * visibilitychange/blur 를 막아, 영상이 스스로 멈췄다 재생됐다 하지 않게 합니다.
+     */
+    val PIP_ENTER = "(function(){try{window.__csInPip=true;return 'P';}catch(e){return '';}})();"
+
+    /** 작은 창에서 나왔다고 알려 줍니다. (배경 재생 설정은 그대로 따릅니다.) */
+    val PIP_EXIT = "(function(){try{window.__csInPip=false;return 'X';}catch(e){return '';}})();"
+
+    /**
+     * PiP 안에서 재생 중인 영상을 작은 창에 꿹 차게 고정합니다 (v2.2.4 → v2.3.1).
+     *
+     * 사용자 신고: 인라인 영상을 틀어 두고 홈으로 나가면 작은 창 안에서 페이지 전체(광고·목록·
+     * 주소창)가 쪼그라들어 영상이 보이지 않았습니다. 재생 중인 `<video>` 하나를 `position:fixed`
+     * 로 작은 창 가득 채우고, 조상의 `transform`·`overflow`·`contain` 도 풀어([CS_PIP_FREE_JS])
+     * 플레이어 상자에 갇히지 않게 합니다. 바퀴로 멈춰 있었으면 다시 재생합니다.
+     * 원래 모습은 [PIP_RESTORE] 가 되돌립니다.
+     */
+    fun pipFill(resume: Boolean): String = "(function(){try{" + CS_VIDEOS_JS + CS_PIP_FREE_JS +
         "var l=csVideos();if(!l.length)return '';var v=null;" +
         "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2){v=l[i];break;}}catch(e){}}" +
         "if(!v){for(var j=0;j<l.length;j++){try{if(l[j].currentTime>0.2){v=l[j];break;}}catch(e){}}}" +
@@ -1559,6 +1674,7 @@ window.__csTtsExtract = function(){
         "window.__jiniPipVideo=v;" +
         "try{window.__jiniPipStyle=v.getAttribute('style')||'';}catch(e){window.__jiniPipStyle='';}" +
         "try{window.__jiniPipControls=(v.controls===true);}catch(e){window.__jiniPipControls=false;}" +
+        "csPipFree(v,true);" +
         "var s=v.style;" +
         "s.setProperty('position','fixed','important');" +
         "s.setProperty('left','0','important');" +
@@ -1590,27 +1706,34 @@ window.__csTtsExtract = function(){
         "return 'R';}catch(e){return '';}})();"
 
     /**
-     * PiP 안에서 영상이 멈추지 않고 고정 화면도 유지되게 1초마다 확인합니다 (v2.2.4).
-     * 유튜브처럼 영상 요소를 새로 갈아 붙이는 사이트에서도 같은 작은 창을 계속 영상만 보여 줍니다.
+     * PiP 안에서 영상이 멈추지 않고 고정 화면도 유지되게 1초마다 확인합니다 (v2.2.4 → v2.3.1).
+     * 유튜브처럼 영상 요소를 새로 갈아 붙이는 사이트에서도 같은 작은 창을 계속 영상만 보여 주고,
+     * 조상 요소를 새로 찾아 다시 풀어 줍니다([CS_PIP_FREE_JS] 는 스스로 정리하고 다시 겁니다).
      */
-    val PIP_KEEP_PLAYING = "(function(){try{" + CS_VIDEOS_JS +
+    val PIP_KEEP_PLAYING = "(function(){try{" + CS_VIDEOS_JS + CS_PIP_FREE_JS +
         "var v=window.__jiniPipVideo||null;" +
         "if(!v||!v.isConnected){var l=csVideos();v=null;" +
         "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2){v=l[i];break;}}catch(e){}}" +
         "if(!v)return '';window.__jiniPipVideo=v;" +
         "try{window.__jiniPipStyle=v.getAttribute('style')||'';}catch(e){window.__jiniPipStyle='';}" +
         "try{window.__jiniPipControls=(v.controls===true);}catch(e){window.__jiniPipControls=false;}}" +
+        "csPipFree(v,true);" +
         "try{if(v.paused)v.play();}catch(e){}" +
         "var s=v.style;" +
-        "if(s.getPropertyValue('position')!=='fixed'){s.setProperty('position','fixed','important');}" +
-        "if(s.getPropertyValue('width')!=='100vw'){s.setProperty('left','0','important');" +
-        "s.setProperty('top','0','important');s.setProperty('width','100vw','important');" +
-        "s.setProperty('height','100vh','important');s.setProperty('object-fit','contain','important');" +
-        "s.setProperty('background','#000','important');s.setProperty('z-index','2147483647','important');}" +
+        "s.setProperty('position','fixed','important');" +
+        "s.setProperty('left','0','important');s.setProperty('top','0','important');" +
+        "s.setProperty('right','0','important');s.setProperty('bottom','0','important');" +
+        "s.setProperty('width','100vw','important');s.setProperty('height','100vh','important');" +
+        "s.setProperty('max-width','none','important');s.setProperty('max-height','none','important');" +
+        "s.setProperty('margin','0','important');s.setProperty('transform','none','important');" +
+        "s.setProperty('object-fit','contain','important');s.setProperty('background','#000','important');" +
+        "s.setProperty('z-index','2147483647','important');" +
         "return 'C';}catch(e){return '';}})();"
 
-    /** [pipFill] 로 바꾼 영상 스타일을 원래대로 돌려놓습니다 (v2.2.4). */
-    val PIP_RESTORE = "(function(){try{var v=window.__jiniPipVideo;if(!v)return '';" +
+    /** [pipFill] 로 바꾼 영상·조상 스타일을 원래대로 돌려놓습니다 (v2.2.4 → v2.3.1). */
+    val PIP_RESTORE = "(function(){try{" + CS_PIP_FREE_JS +
+        "csPipFree(null,false);" +
+        "var v=window.__jiniPipVideo;if(!v)return 'R';" +
         "var s=window.__jiniPipStyle||'';" +
         "try{v.setAttribute('style',s);}catch(e){}" +
         "try{v.controls=(window.__jiniPipControls===true);}catch(e){}" +

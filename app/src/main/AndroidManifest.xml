@@ -26,6 +26,12 @@
          사용자 몫이고, 안드로이드 8.0+ 에서는 '이 출처의 앱 설치 허용'도 따로 켜야 합니다. -->
     <uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES" />
 
+    <!-- v2.3.1 (요구사항 2): 앱 안 VPN. OpenVPN 엔진이 VpnService(전경 서비스)로 돌아가며,
+         안드로이드 14 부터는 specialUse 형식에 이 권한이 필요합니다.
+         실제 터널을 여는 서비스는 엔진 라이브러리(com.tim.openvpn)의 매니페스트가
+         BIND_VPN_SERVICE 권한과 함께 선언하며, 여기서 합쳐집니다. -->
+    <uses-permission android:name="android.permission.FOREGROUND_SERVICE_SPECIAL_USE" />
+
     <!-- 읽어 주기(TTS) 엔진을 찾을 수 있도록 패키지 가시성을 열어 둡니다 (Android 11+). -->
     <queries>
         <intent>

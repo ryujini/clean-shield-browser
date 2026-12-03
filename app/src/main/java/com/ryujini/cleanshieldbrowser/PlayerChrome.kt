@@ -150,7 +150,13 @@ class EdgeGauge(context: Context) : FrameLayout(context) {
     init {
         visibility = View.GONE
         addView(label, LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT, Gravity.TOP or Gravity.CENTER_HORIZONTAL))
-        addView(bar, LayoutParams(dp(5), LayoutParams.MATCH_PARENT))
+        // v2.3.1: 막대를 게이지 가운데에 세우고, 위쪽 라벨(밝기/볼륨 %)과 겹치지 않게 조금 내립니다.
+        addView(
+            bar,
+            LayoutParams(dp(5), LayoutParams.MATCH_PARENT, Gravity.CENTER_HORIZONTAL).apply {
+                topMargin = dp(22)
+            }
+        )
     }
 
     /** [side] 쪽(1=밝기, 2=볼륨) 막대를 [value](0~1) 로 보여 줍니다. */
@@ -183,4 +189,31 @@ class EdgeGauge(context: Context) : FrameLayout(context) {
     }
 
     private fun dp(value: Int): Int = Skin.dp(context, value)
+}
+
+/**
+ * 전체화면·재생 창의 밝기(왼쪽)·볼륨(오른쪽) 게이지를 만듭니다 (v2.3.1).
+ *
+ * **gravity 는 LayoutParams 생성자에 넣어야 합니다.** 예전 코드는 `place(gravity)` 로 먼저
+ * 정한 뒤 곧바로 새 `LayoutParams` 를 대입해, 정렬값이 사라지고 기본값(왼쪽)으로 붙었습니다.
+ * 그 탓에 오른쪽 볼륨 게이지가 화면 왼쪽에 나타났습니다. 두 화면(웹 전체화면·앱 안 재생 창)이
+ * 같은 방식으로 만들도록 여기 한 곳에 모았습니다.
+ */
+fun edgeGauge(
+    context: Context,
+    gravity: Int,
+    topDp: Int,
+    bottomDp: Int,
+    sideMarginDp: Int
+): EdgeGauge = EdgeGauge(context).apply {
+    layoutParams = FrameLayout.LayoutParams(
+        Skin.dp(context, 58),
+        ViewGroup.LayoutParams.MATCH_PARENT,
+        gravity
+    ).apply {
+        topMargin = Skin.dp(context, topDp)
+        bottomMargin = Skin.dp(context, bottomDp)
+        if ((gravity and Gravity.END) != 0) rightMargin = Skin.dp(context, sideMarginDp)
+        if ((gravity and Gravity.START) != 0) leftMargin = Skin.dp(context, sideMarginDp)
+    }
 }

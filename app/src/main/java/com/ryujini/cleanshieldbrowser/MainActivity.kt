@@ -254,6 +254,19 @@ class MainActivity : Activity() {
     private var barsHidden = false
     private var scrollAccum = 0
 
+    /**
+     * v2.3.1: 스크롤할 때 주소창·하단 툴바를 숨길지 (기본 꺼짐).
+     *
+     * 사용자 신고: 유튜브처럼 페이지 **안쪽 상자**가 스크롤되는 화면(쇼츠 등)에서는 위로 쓸어
+     * 올려도 바가 돌아오지 않아 주소창·툴바가 영영 사라졌습니다. 그래서 기본값을 "숨기지 않음"으로
+     * 두고, 숨기기를 원하는 사람만 설정에서 켜게 했습니다. 켠 경우에도 화면 맨 위·아래 가장자리를
+     * 한 번 터치하면 [showBars] 로 바로 돌아옵니다.
+     */
+    private var barsAutoHideOn = false
+
+    /** v2.3.1: 숨겨진 바를 가장자리 터치로 되살릴 때 쓰는 두께. */
+    private val barsEdgeDp = 28
+
     /** v2.0.0: 읽어 주기가 본문을 요약해서 읽을지 (기본 켜짐). */
     private var ttsSummaryOn = true
 
@@ -385,6 +398,8 @@ class MainActivity : Activity() {
         redirectGuardOn = prefs.getBoolean("guard", true)
         ytAdBlockOn = prefs.getBoolean("ytadblock", true)
         backgroundPlayOn = prefs.getBoolean("bgplay", true)
+        // v2.3.1: 기본은 "바를 숨기지 않음". (숨겼다가 안 돌아오던 문제를 기본값에서 없앱니다)
+        barsAutoHideOn = prefs.getBoolean("hide_bars_on_scroll", false)
         httpsFirstOn = prefs.getBoolean("httpsfirst", true)
         sniBypassOn = prefs.getBoolean("snibypass", true)
         swipeBackOn = prefs.getBoolean("swipeback", true)
@@ -579,6 +594,8 @@ class MainActivity : Activity() {
             }
         }
         if (sleepRemainingMs() <= 0) stopBackgroundPlayService()
+        // v2.3.1 (요구사항 5): VPN 이 켜져 있으면 화면에 있는 동안 서버를 다시 따져 봅니다.
+        if (VpnTunnel.isOn(this) && NetGate.allowed(this)) startVpnWatch()
     }
 
     override fun onDestroy() {
@@ -587,6 +604,9 @@ class MainActivity : Activity() {
         handler.removeCallbacks(fullscreenSkipHide)
         // v2.2.4: 업데이트 완료를 앱 화면으로 넘기던 통로와 영상 상태 확인을 정리합니다.
         Updater.listener = null
+        // v2.3.1: VPN 서버 감시와 창 상태 알림을 정리합니다. (터널 자체는 엔진이 계속 돌립니다.)
+        stopVpnWatch()
+        VpnTunnel.removeListener(vpnPhaseWatcher)
         stopVideoWatch()
         handler.removeCallbacks(pipVideoWatch)
         // v2.2.2: 방향 감지와 돌려서 전체화면 예약도 함께 정리합니다.
@@ -1217,6 +1237,11 @@ class MainActivity : Activity() {
      */
     private fun onContentScroll(delta: Int) {
         if (fullscreenHolder != null) return
+        // v2.3.1: 설정에서 켜 두었을 때만 숨깁니다(기본은 늘 보이는 상태).
+        if (!barsAutoHideOn) {
+            if (barsHidden) showBars()
+            return
+        }
         if (isHomePage() || urlBar.hasFocus() || quickPanel != null || peekPanel != null) {
             showBars()
             return
@@ -1613,6 +1638,21 @@ class MainActivity : Activity() {
             visibility = if (visible) View.VISIBLE else View.GONE
             // v2.0.0 (요청 11): 이 탭을 위아래로 스크롤하면 주소창·하단 바를 숨기거나 보여 줍니다.
             onScrollDelta = { delta -> if (this@MainActivity.tabs.getOrNull(activeIndex) === this) onContentScroll(delta) }
+            // v2.3.1 (요구사항 1): 바가 숨겨진 뒤에는 화면 맨 위·아래 가장자리를 터치하면
+            // 곧바로 돌아옵니다. (유튜브처럼 안쪽 상자만 스크롤되는 화면에서 바가 잠기지 않게)
+            // false 를 돌려주어 손가락은 그대로 페이지에 전달합니다.
+            setOnTouchListener { _, event ->
+                try {
+                    if (barsHidden && event.actionMasked == MotionEvent.ACTION_DOWN) {
+                        val edge = dp(barsEdgeDp)
+                        val h = height
+                        val y = event.y
+                        if (y <= edge || (h > 0 && y >= h - edge)) showBars()
+                    }
+                } catch (t: Throwable) {
+                }
+                false
+            }
         }
         contentHolder.addView(view)
         tabs.add(view)
@@ -2338,6 +2378,21 @@ class MainActivity : Activity() {
                     // v2.2.4 (요구사항 3): 광고 숨김 CSS 를 첫 페인트 전에 심습니다.
                     // (HTML 응답을 못 고쳤을 때도 광고가 번쩍이지 않게 하는 두 번째 방어)
                     view.evaluateJavascript(Scripts.YOUTUBE_EARLY_STYLE, null)
+                    // v2.3.1 (요구사항 2): 첫 영상에서 광고가 "잠깐 멈춰 있다 넘어가던" 문제.
+                    // 예전에는 광고를 끝으로 밀어 넘기는 감시(tick)가 onPageFinished 뒤에야 시작돼,
+                    // 로딩 중 먼저 물려 들어온 광고가 멈칫했습니다. 이제 문서가 만들어진 직후
+                    // (120ms)부터 감시를 켭니다. 스크립트 안의 __csYtBooted 잠금장치 덕에
+                    // onPageFinished 에서 다시 넣어도 두 번 돌지 않습니다.
+                    val bootView = view
+                    val bootGen = (view as? ShieldWebView)?.pageGen ?: 0L
+                    view.postDelayed({
+                        try {
+                            if (!isStillCurrent(bootView, bootGen)) return@postDelayed
+                            if (!ytAdBlockOn || !NetGate.allowed(this@MainActivity)) return@postDelayed
+                            bootView.evaluateJavascript(Scripts.youtube(backgroundPlayOn), null)
+                        } catch (t: Throwable) {
+                        }
+                    }, 120L)
                 } catch (t: Throwable) {
                 }
             }
@@ -2547,23 +2602,14 @@ class MainActivity : Activity() {
                 tag = "lightning"
             })
             // v2.3.0 (요구사항 14): 왼쪽 끝 = 밝기, 오른쪽 끝 = 볼륨 세로 막대.
-            holder.addView(EdgeGauge(this@MainActivity).apply {
+            // v2.3.1: layoutParams 를 새로 만들 때 gravity 를 **그 안에** 넣습니다.
+            // (예전에는 place() 로 gravity 를 준 뒤 바로 새 LayoutParams 로 덮어써, 오른쪽 볼륨
+            //  게이지가 기본값(왼쪽)으로 붙어 왼쪽에 나타났습니다.)
+            holder.addView(edgeGauge(this@MainActivity, Gravity.START or Gravity.CENTER_VERTICAL, 92, 92, 2).apply {
                 tag = "gauge_left"
-                place(Gravity.START or Gravity.CENTER_VERTICAL)
-                layoutParams = FrameLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.MATCH_PARENT).apply {
-                    leftMargin = dp(2)
-                    topMargin = dp(92)
-                    bottomMargin = dp(92)
-                }
             })
-            holder.addView(EdgeGauge(this@MainActivity).apply {
+            holder.addView(edgeGauge(this@MainActivity, Gravity.END or Gravity.CENTER_VERTICAL, 92, 92, 2).apply {
                 tag = "gauge_right"
-                place(Gravity.END or Gravity.CENTER_VERTICAL)
-                layoutParams = FrameLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.MATCH_PARENT).apply {
-                    rightMargin = dp(2)
-                    topMargin = dp(92)
-                    bottomMargin = dp(92)
-                }
             })
             holder.bindVideo(view)
             fullscreenHolder = holder
@@ -3084,18 +3130,32 @@ class MainActivity : Activity() {
             if (fullscreenHolder == null) return
             try {
                 webView.evaluateJavascript(Scripts.FULLSCREEN_VIDEO_STATE) { raw ->
-                    onFullscreenVideoState(decodeJsString(raw))
+                    val state = decodeJsString(raw)
+                    if (state.isNotBlank()) {
+                        onFullscreenVideoState(state)
+                    } else {
+                        // v2.3.1 (요구사항 2): cross-origin iframe(티비몬 등)은 <video> 를 읽지
+                        // 못해 상태가 빈 문자열입니다. 그때도 오프닝 건너뛰기 단추를 띄웁니다.
+                        showSkipForOpaqueFullscreen()
+                    }
                 }
             } catch (t: Throwable) {
+                showSkipForOpaqueFullscreen()
             }
             handler.postDelayed(this, 1000)
         }
     }
 
+    /** 전체화면에 들어온 시각 · cross-origin 추정으로 단추를 한 번 띄웠는지 (v2.3.1). */
+    private var fullscreenEnteredAt = 0L
+    private var fullscreenSkipOpaqueTried = false
+
     private fun startFullscreenWatch() {
         fullscreenSkipUsed = false
         fullscreenSkipSeen = false
         fullscreenSkipShownAt = 0L
+        fullscreenSkipOpaqueTried = false
+        fullscreenEnteredAt = System.currentTimeMillis()
         fullscreenVideoPlaying = false
         fullscreenVideoAspect = 16f / 9f
         handler.removeCallbacks(fullscreenWatch)
@@ -3126,7 +3186,7 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
         }
         handler.removeCallbacks(fullscreenSkipHide)
-        handler.postDelayed(fullscreenSkipHide, 15000L)
+        handler.postDelayed(fullscreenSkipHide, FullscreenSkipRule.SHOW_MS)
     }
 
     private fun stopFullscreenWatch() {
@@ -3151,11 +3211,34 @@ class MainActivity : Activity() {
     }
 
     /**
+     * `<video>` 를 읽을 수 없는 cross-origin iframe 전체화면에서도 오프닝 건너뛰기를 띄웁니다
+     * (v2.3.1, 요구사항 2).
+     *
+     * 사용자 신고: 티비몬처럼 외부 도메인 iframe 안에서 영상이 도는 사이트에서는 오프닝 건너뛰기
+     * 단추가 아예 뜨지 않았습니다. 바깥 페이지에서는 iframe 안의 `<video>` 에 접근할 수 없어
+     * 재생 여부·위치를 읽지 못했기 때문입니다. (누르면 쓰이던 키 입력 폴백
+     * [skipOpeningByKeys] 는 이미 있었지만, 단추가 없어 쓸 수가 없었습니다.)
+     *
+     * 이제 전체화면에 들어온 지 1.2초가 지나도 상태를 못 읽으면, 이번 전체화면 세션에서
+     * 아직 보여 주지 않았을 때 **한 번만** 띄웁니다(15초 뒤 사라짐). 읽을 수 있는 사이트는
+     * 기존 [updateFullscreenSkip] 규칙(0~180초에서만)을 그대로 씁니다.
+     */
+    private fun showSkipForOpaqueFullscreen() {
+        if (fullscreenHolder == null || inPip) return
+        val elapsed = System.currentTimeMillis() - fullscreenEnteredAt
+        if (!FullscreenSkipRule.shouldShowOpaque(elapsed, fullscreenSkipUsed, fullscreenSkipSeen, fullscreenSkipOpaqueTried)) {
+            return
+        }
+        fullscreenSkipOpaqueTried = true
+        showFullscreenSkipForOpening()
+    }
+
+    /**
      * 재생 초반(0~3분)에 `오프닝 건너뛰기` 를 띄웁니다 (v2.1.3 → v2.1.5).
      *
      * v2.1.5 (요청 1 + 추가 피드백):
      *  - 이 함수는 **페이지에서 <video> 상태를 실제로 읽었을 때만** 불립니다. cross-origin
-     *    iframe 처럼 읽을 수 없으면 상태가 빈 문자열이라 여기까지 오지 않고, 단추도 뜨지 않습니다.
+     *    iframe 처럼 읽을 수 없으면 [showSkipForOpaqueFullscreen] 이 따로 한 번 띄웁니다(v2.3.1).
      *  - 재생 위치가 0~180초일 때만 띄웁니다(3분을 넘긴 이어보기에서는 아예 뜨지 않음).
      *  - 한 영상 세션에 최초 1회만: 띄우는 순간 used 를 세워, 15초 뒤 사라지거나 눌러서
      *    사라진 뒤에는 일시정지·재개와 상관없이 다시 뜨지 않습니다.
@@ -3168,14 +3251,14 @@ class MainActivity : Activity() {
             if (button.visibility == View.VISIBLE) hideFullscreenSkip(true)
             return
         }
-        // 오프닝이 이미 지났으면(이어보기) 띄우지 않습니다.
-        if (positionSeconds > 180 || positionSeconds < 0) {
+        // 오프닝이 이미 지났으면(이어보기) 띄우지 않습니다. (0~180초만)
+        if (!FullscreenSkipRule.inOpeningWindow(positionSeconds)) {
             if (button.visibility == View.VISIBLE) hideFullscreenSkip(true)
             return
         }
         if (button.visibility == View.VISIBLE) {
             if (fullscreenSkipShownAt > 0 &&
-                System.currentTimeMillis() - fullscreenSkipShownAt > 15000L
+                System.currentTimeMillis() - fullscreenSkipShownAt > FullscreenSkipRule.SHOW_MS
             ) {
                 hideFullscreenSkip(true)
             }
@@ -3359,6 +3442,11 @@ class MainActivity : Activity() {
             fromFullscreen -> pipParams(fullscreenVideoAspect, true)
             else -> pipParams(fullscreenVideoAspect, false)
         }
+        // v2.3.1: 들어가기 직전에도 깃발을 켜 둡니다(진입 이벤트가 늦게 와도 유튜브가 멈추지 않게).
+        try {
+            activeTabOrNull()?.evaluateJavascript(Scripts.PIP_ENTER, null)
+        } catch (t: Throwable) {
+        }
         try {
             if (params != null) {
                 pipRequestAt = System.currentTimeMillis()
@@ -3445,6 +3533,19 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
         }
         if (isInPictureInPictureMode) {
+            // v2.3.1 (요구사항 3): 페이지에도 "지금 작은 창"이라고 알려 줍니다. 유튜브 스크립트는
+            // 이 깃발이 켜진 동안 document.hidden 을 false 로 고정해 스스로 멈추지 않습니다.
+            try {
+                activeTabOrNull()?.evaluateJavascript(Scripts.PIP_ENTER, null)
+            } catch (t: Throwable) {
+            }
+            // onPause 와 순서가 엇갈려 탭이 잠깐 쉬었더라도, 작은 창에서는 다시 살립니다.
+            for (tab in tabs) {
+                try {
+                    tab.onResume()
+                } catch (t: Throwable) {
+                }
+            }
             applyPipChrome(true)
             enterPipVideoFill()
             startPipVideoWatch()
@@ -3452,6 +3553,12 @@ class MainActivity : Activity() {
                 if (inPip) applyPipChrome(true)
             }, 350L)
         } else {
+            // v2.3.1 (요구사항 1): 어떤 경로로 돌아왔든 "바 숨김" 상태를 먼저 확실히 풉니다.
+            pipChromeHidden = false
+            try {
+                activeTabOrNull()?.evaluateJavascript(Scripts.PIP_EXIT, null)
+            } catch (t: Throwable) {
+            }
             handler.removeCallbacks(pipVideoWatch)
             restorePipVideo()
             applyPipChrome(false)
@@ -4970,6 +5077,19 @@ class MainActivity : Activity() {
             startRecordingAfterCountdown(resultCode, data)
             return
         }
+        if (requestCode == REQ_VPN_PERMISSION) {
+            // v2.3.1 (요구사항 3): 안드로이드 VPN 권한 팝업의 답.
+            val server = pendingVpnServer
+            pendingVpnServer = null
+            if (resultCode == RESULT_OK && server != null) {
+                startVpn(server)
+            } else if (resultCode == RESULT_OK) {
+                toast("서버를 다시 골라 주세요")
+            } else {
+                toast("VPN 권한을 허용하지 않아 연결하지 않았어요")
+            }
+            return
+        }
         if (requestCode == REQ_VOICE) {
             val chat = voiceChat
             voiceChat = null
@@ -5534,6 +5654,7 @@ class MainActivity : Activity() {
                     VpnTunnel.disconnect(this)
                 } catch (t: Throwable) {
                 }
+                stopVpnWatch()
                 // 보고 있던 웹페이지는 앱 안의 안내 화면으로 바꿔, 왜 안 열리는지 분명히 보여 줍니다.
                 if (!isHomePage()) showInternetOffPage()
                 toast("외부 인터넷 연결을 껐어요. 받아 둔 파일은 그대로 볼 수 있어요")
@@ -5553,6 +5674,20 @@ class MainActivity : Activity() {
             redirectGuardOn = on
             save("guard", on)
         }
+        // v2.3.1 (요구사항 1): 스크롤할 때 바를 숨길지 스스로 고릅니다(기본 꺼짐).
+        addSwitch(
+            "스크롤할 때 툴바 숨기기",
+            barsAutoHideOn,
+            "켜면 아래로 스크롤할 때 주소창·하단 툴바가 숨습니다. 숨은 뒤 화면 맨 위·아래 가장자리를 " +
+                "터치하면 바로 돌아옵니다. 기본은 꺼짐(늘 보임)이라, 유튜브처럼 안쪽만 스크롤되는 화면에서도 " +
+                "바가 사라진 채 잠기지 않아요."
+        ) { on ->
+            barsAutoHideOn = on
+            save("hide_bars_on_scroll", on)
+            if (!on) resetBars()
+            toast(if (on) "스크롤할 때 툴바를 숨겨요" else "툴바를 늘 보이게 했어요")
+        }
+
         addSwitch("유튜브 광고 차단 · 자동 건너뛰기", ytAdBlockOn, null) { on ->
             ytAdBlockOn = on
             save("ytadblock", on)
@@ -5733,13 +5868,13 @@ class MainActivity : Activity() {
             setOnClickListener { showAiModelSheet() }
         })
 
-        // --- v2.3.0 (요구사항 24): 🌐 무료 VPN(VPNGate) — 가장 빠른 서버를 골라 넘겨 줍니다.
+        // --- v2.3.1 (요구사항 24): 🌐 무료 VPN(VPNGate) — 앱 안 엔진이 직접 터널을 엽니다.
         val vpnRow = settingRow("🌐 무료 VPN (IP 변경)", VpnTunnel.statusLabel(this)) { showVpnSheet() }
         box.addView(vpnRow)
         box.addView(TextView(this).apply {
-            text = "VPNGate 의 공개 서버 중 가장 빠른 곳을 골라 설정을 만들어 드려요. " +
-                "안드로이드 VpnService 는 OpenVPN·L2TP·SSTP 를 직접 말하지 못해, 앱 안에서 터널을 " +
-                "여는 대신 폰의 OpenVPN 앱·VPN 설정으로 한 번에 넘깁니다. 외부 인터넷 연결을 끄면 함께 꺼져요."
+            text = "VPNGate 의 공개 서버 중 가장 빠른 곳에, 앱을 벗어나지 않고 바로 연결해요. " +
+                "오픈소스 OpenVPN 엔진이 폰의 VPN 기능을 써서 터널을 열고, 실제 연결 상태와 바뀐 주소를 보여 줍니다. " +
+                "외부 인터넷 연결을 끄면 VPN 도 바로 끊겨요."
             textSize = 11.5f
             setTextColor(inkSoft)
             setPadding(dp(2), 0, dp(2), dp(10))
@@ -6061,14 +6196,31 @@ class MainActivity : Activity() {
         this@MainActivity.handler.post { showShieldSettings() }
     }
 
-    // ---------------------------------------------------------------- 무료 VPN (v2.3.0)
+    // ---------------------------------------------------------------- 무료 VPN (v2.3.1)
+
+    /** VPN 창이 열려 있는 동안 그 창의 상태 줄. 창을 닫으면 null 로 지웁니다. */
+    private var vpnSheetStatus: TextView? = null
+
+    /** 같은 창의 [연결/끊기] 줄. 상태에 따라 글자와 색이 바뀝니다. */
+    private var vpnSheetAction: TextView? = null
+
+    /** 엔진 상태가 바뀌면 창의 글자를 그 자리에서 고칩니다. */
+    private val vpnPhaseWatcher: (VpnPhase) -> Unit = { phase ->
+        handler.post { paintVpnSheet(phase) }
+    }
+
+    /** 권한 팝업에서 돌아왔을 때 붙을 서버. */
+    private var pendingVpnServer: VpnGate.Server? = null
+
+    /** 30초마다 서버 지연을 다시 보고 더 빠른 곳으로 갈아타는 감시 루프. */
+    private var vpnWatch: Runnable? = null
 
     /**
-     * 🌐 무료 VPN 창 (요구사항 24).
+     * 🌐 무료 VPN 창 (v2.3.1, 요구사항 24·3·4).
      *
-     * VPNGate 목록을 받아 **가장 빠른 서버**를 맨 위에 보여 주고, 고르면 `.ovpn` 설정을 만들어
-     * 폰의 OpenVPN 앱으로 넘깁니다. 앱 안에서 터널을 직접 열지 않는 이유는 [VpnTunnel] 주석에
-     * 적었습니다(OpenVPN 프로토콜·GPL 문제).
+     * VPNGate 목록에서 **가장 빠른 서버**를 골라, 앱을 벗어나지 않고 그 자리에서 터널을 엽니다.
+     * 창에는 엔진이 알려 준 **실제 상태**(연결 중 / 연결됨 + 국가·IP / 다시 연결 중 / 끊김 / 실패)가
+     * 보이고, 연결된 뒤에는 지금 밖에서 보이는 주소까지 확인해 보여 줍니다.
      */
     private fun showVpnSheet() {
         if (!NetGate.allowed(this)) {
@@ -6076,66 +6228,93 @@ class MainActivity : Activity() {
             return
         }
         val body = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+
         val status = TextView(this).apply {
-            text = "VPNGate 에서 가장 빠른 서버를 찾고 있어요…"
-            textSize = 13f
+            text = VpnTunnel.statusLabel(this@MainActivity)
+            textSize = 15f
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
             setTextColor(ink)
-            setPadding(dp(2), dp(2), dp(2), dp(8))
+            setPadding(dp(2), dp(2), dp(2), dp(6))
         }
         body.addView(status)
-        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        body.addView(listBox)
-        val note = TextView(this).apply {
-            text = "· 안드로이드의 VpnService 는 OpenVPN·L2TP·SSTP 같은 VPN 방식을 직접 다루지 못합니다.\n" +
-                "· 그래서 고른 서버의 설정(.ovpn)을 만들어 폰의 OpenVPN 앱으로 넘기고, 그 앱에서 한 번 더 누르면 연결됩니다.\n" +
-                "· L2TP 방식을 쓰려면 폰 설정의 VPN 에 서버 주소를 직접 넣어야 합니다."
+        vpnSheetStatus = status
+
+        val detail = TextView(this).apply {
+            text = ""
             textSize = 11.5f
             setTextColor(inkSoft)
             setLineSpacing(dp(2).toFloat(), 1f)
-            setPadding(dp(2), dp(10), dp(2), dp(2))
+            setPadding(dp(2), 0, dp(2), dp(10))
+        }
+        body.addView(detail)
+
+        val action = TextView(this).apply {
+            textSize = 14f
+            gravity = Gravity.CENTER
+            setTypeface(Typeface.DEFAULT, Typeface.BOLD)
+            setPadding(dp(10), dp(11), dp(10), dp(11))
+            isClickable = true
+            setOnClickListener {
+                val now = VpnTunnel.phase(this@MainActivity)
+                if (now == VpnPhase.CONNECTED || VpnTunnel.isOn(this@MainActivity)) {
+                    VpnTunnel.disconnect(this@MainActivity)
+                    stopVpnWatch()
+                    toast("VPN 을 끊었어요")
+                } else {
+                    connectVpnAskingPermission(null)
+                }
+            }
+        }
+        body.addView(action)
+        vpnSheetAction = action
+
+        val listTitle = TextView(this).apply {
+            text = "VPNGate 서버 (빠른 순)"
+            textSize = 12f
+            setTextColor(inkSoft)
+            setPadding(dp(2), dp(14), dp(2), dp(4))
+        }
+        body.addView(listTitle)
+        val listBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        body.addView(listBox)
+
+        val note = TextView(this).apply {
+            text = "· 오픈소스 OpenVPN 엔진(libovpn3)이 앱 안에서 직접 터널을 엽니다. 다른 앱으로 넘기지 않아요.\n" +
+                "· VPNGate 는 대학·자원봉사자가 여는 무료 서버라, 느리거나 갑자기 내려갈 수 있어요. 그때는 더 빠른 서버로 스스로 갈아탑니다.\n" +
+                "· 연결은 폰 전체에 걸립니다. 설정에서 [외부 인터넷 연결] 을 끄면 VPN 도 바로 끊깁니다."
+            textSize = 11.5f
+            setTextColor(inkSoft)
+            setLineSpacing(dp(2).toFloat(), 1f)
+            setPadding(dp(2), dp(12), dp(2), dp(2))
         }
         body.addView(note)
 
-        var dialog: AlertDialog? = null
-        fun close() {
-            try {
-                dialog?.dismiss()
-            } catch (t: Throwable) {
-            }
-        }
-
-        fun useServer(server: VpnGate.Server) {
-            val uri = VpnGate.saveConfig(this, server)
-            if (uri == null) {
-                toast("설정 파일을 만들지 못했어요")
+        fun refreshDetail() {
+            if (VpnTunnel.phase(this) != VpnPhase.CONNECTED) {
+                detail.text = "가장 빠른 서버를 골라 드려요. 연결은 한 번의 [허용] 만 누르면 됩니다."
                 return
             }
-            VpnTunnel.rememberServer(this, server.ip)
-            VpnTunnel.setOn(this, true)
-            val opened = VpnGate.openWithVpnApp(this, uri)
-            close()
-            if (opened) {
-                toast(server.label + " 설정을 OpenVPN 앱으로 넘겼어요. 연결을 눌러 주세요")
-            } else {
-                Dialogs.note(
-                    this,
-                    "OpenVPN 앱이 없어요",
-                    "설정 파일은 만들어 두었어요. 폰에 OpenVPN 앱(OpenVPN for Android 등)을 설치한 뒤 " +
-                        "다시 눌러 주세요.\n\n서버: " + server.ip + " (" + server.label + ")"
-                )
+            val country = VpnTunnel.serverCountry(this)
+            val ip = VpnTunnel.serverIp(this)
+            detail.text = "VPN 서버: " + (country?.takeIf { it.isNotBlank() } ?: "?") + " · " + (ip ?: "?") +
+                "\n지금 밖에서 보이는 주소를 확인하고 있어요…"
+            VpnGate.fetchEgressIp(this) { egress ->
+                if (isFinishing || isDestroyed) return@fetchEgressIp
+                if (VpnTunnel.phase(this) != VpnPhase.CONNECTED) return@fetchEgressIp
+                detail.text = "VPN 서버: " + (country?.takeIf { it.isNotBlank() } ?: "?") + " · " + (ip ?: "?") +
+                    if (egress != null) "\n밖에서 보이는 주소: " + egress + " (바뀐 것을 확인했어요)"
+                    else "\n밖에서 보이는 주소는 확인하지 못했어요"
             }
         }
 
         VpnGate.fetch(this) { servers, problem ->
             if (isFinishing || isDestroyed) return@fetch
             listBox.removeAllViews()
-            if (servers == null || servers.isEmpty()) {
-                status.text = problem ?: "지금 쓸 수 있는 서버가 없어요"
-                status.setTextColor(inkSoft)
+            if (servers.isNullOrEmpty()) {
+                listTitle.text = problem ?: "지금 쓸 수 있는 서버가 없어요"
                 return@fetch
             }
             val best = VpnGate.fastest(servers)
-            status.text = "서버 " + servers.size + "대를 찾았어요. 가장 빠른 곳부터 보여 드려요."
             val top = servers.filter { it.configBase64.isNotBlank() }
                 .sortedWith(
                     compareByDescending<VpnGate.Server> { it.score }
@@ -6147,11 +6326,10 @@ class MainActivity : Activity() {
                     orientation = LinearLayout.VERTICAL
                     setPadding(dp(6), dp(10), dp(6), dp(10))
                     isClickable = true
-                    setOnClickListener { useServer(server) }
+                    setOnClickListener { connectVpnAskingPermission(server) }
                 }
                 row.addView(TextView(this).apply {
-                    text = (if (server.ip == best?.ip) "⭐ " else "") + server.label +
-                        " · " + server.speedLabel
+                    text = (if (server.ip == best?.ip) "⭐ " else "") + server.label + " · " + server.speedLabel
                     textSize = 14f
                     setTextColor(if (server.ip == best?.ip) accent else ink)
                     setTypeface(Typeface.DEFAULT, if (server.ip == best?.ip) Typeface.BOLD else Typeface.NORMAL)
@@ -6172,23 +6350,153 @@ class MainActivity : Activity() {
                 }
             }
             Skin.skin(listBox)
+            refreshDetail()
         }
 
-        dialog = trackModal(
+        VpnTunnel.addListener(vpnPhaseWatcher)
+        paintVpnSheet(VpnTunnel.phase(this))
+        refreshDetail()
+
+        trackModal(
             "vpn",
             Dialogs.show(
                 this,
                 "🌐 무료 VPN (VPNGate)",
                 body,
-                listOf(
-                    DlgButton("폰 VPN 설정") {
-                        if (!VpnGate.openSystemVpnSettings(this)) toast("VPN 설정을 열지 못했어요")
-                    },
-                    DlgButton("닫기", DlgButton.Role.PRIMARY)
-                ),
-                maxHeightFraction = 0.72f
+                listOf(DlgButton("닫기", DlgButton.Role.PRIMARY)),
+                maxHeightFraction = 0.78f,
+                onDismiss = {
+                    VpnTunnel.removeListener(vpnPhaseWatcher)
+                    vpnSheetStatus = null
+                    vpnSheetAction = null
+                }
             )
         )
+    }
+
+    /** VPN 창의 상태 줄과 [연결/끊기] 줄을 지금 상태에 맞춥니다. */
+    private fun paintVpnSheet(phase: VpnPhase) {
+        val status = vpnSheetStatus ?: return
+        status.text = VpnStatusText.label(phase, VpnTunnel.serverCountry(this), VpnTunnel.serverIp(this))
+        status.setTextColor(
+            when (phase) {
+                VpnPhase.CONNECTED -> accent
+                VpnPhase.ERROR -> Skin.DANGER
+                VpnPhase.OFF, VpnPhase.DISCONNECTED -> inkSoft
+                else -> ink
+            }
+        )
+        val action = vpnSheetAction ?: return
+        if (phase == VpnPhase.CONNECTED || VpnTunnel.isOn(this)) {
+            action.text = "■ 연결 끊기"
+            action.setTextColor(Skin.DANGER)
+            action.background = Skin.rounded(
+                if (Skin.dark(this)) 0xFF3A2226.toInt() else 0xFFFFECEC.toInt(), 14, this
+            )
+        } else {
+            action.text = "▶ 가장 빠른 서버로 연결"
+            action.setTextColor(Color.WHITE)
+            action.background = Skin.rounded(Skin.ACCENT, 14, this)
+        }
+    }
+
+    /**
+     * VPN 을 켭니다. 서버를 고르지 않았으면 VPNGate 목록에서 가장 빠른 곳을 먼저 찾습니다.
+     * 그 뒤 안드로이드 VPN 권한([android.net.VpnService.prepare])을 묻고, 허용되면 앱 안에서 붙습니다.
+     */
+    private fun connectVpnAskingPermission(server: VpnGate.Server?) {
+        if (!NetGate.allowed(this)) {
+            toast(NetGate.offMessage())
+            return
+        }
+        if (server != null) {
+            askVpnPermission(server)
+            return
+        }
+        toast("가장 빠른 서버를 찾고 있어요…")
+        VpnGate.fetch(this) { servers, problem ->
+            if (isFinishing || isDestroyed) return@fetch
+            val best = servers?.let { VpnGate.fastest(it) }
+            if (best == null) {
+                toast(problem ?: "지금 쓸 수 있는 서버가 없어요")
+                return@fetch
+            }
+            askVpnPermission(best)
+        }
+    }
+
+    /** 안드로이드 VPN 권한이 없으면 시스템 팝업을 띄우고, 이미 있으면 바로 붙습니다. */
+    private fun askVpnPermission(server: VpnGate.Server) {
+        pendingVpnServer = server
+        val intent = VpnTunnel.prepare(this)
+        if (intent != null) {
+            try {
+                startActivityForResult(intent, REQ_VPN_PERMISSION)
+            } catch (t: Throwable) {
+                pendingVpnServer = null
+                toast("VPN 권한 창을 열지 못했어요")
+            }
+            return
+        }
+        startVpn(server)
+    }
+
+    /** 실제로 엔진을 깨워 터널을 엽니다. */
+    private fun startVpn(server: VpnGate.Server) {
+        val problem = VpnTunnel.connect(this, server)
+        if (problem != null) {
+            toast(problem)
+            paintVpnSheet(VpnTunnel.phase(this))
+            return
+        }
+        toast(server.label + " 로 연결을 시작했어요")
+        paintVpnSheet(VpnTunnel.phase(this))
+        startVpnWatch()
+    }
+
+    /** 30초마다 VPNGate 목록을 다시 받아, 자동 전환 규칙대로 실제 재연결까지 이어 줍니다. */
+    private fun startVpnWatch() {
+        if (vpnWatch != null) return
+        val runnable = object : Runnable {
+            override fun run() {
+                vpnWatch = null
+                watchVpnOnce()
+            }
+        }
+        vpnWatch = runnable
+        handler.postDelayed(runnable, VPN_WATCH_MS)
+    }
+
+    private fun stopVpnWatch() {
+        vpnWatch?.let { handler.removeCallbacks(it) }
+        vpnWatch = null
+    }
+
+    private fun watchVpnOnce() {
+        if (!VpnTunnel.isOn(this) || !NetGate.allowed(this)) {
+            stopVpnWatch()
+            return
+        }
+        VpnGate.fetch(this) { servers, _ ->
+            if (isFinishing || isDestroyed) return@fetch
+            val phase = VpnTunnel.phase(this)
+            val current = VpnTunnel.serverIp(this)?.let { ip -> servers?.firstOrNull { it.ip == ip } }
+            val target = if (servers.isNullOrEmpty()) null else VpnAutoSwitch.decide(
+                VpnAutoSwitch.Input(
+                    phase = phase,
+                    current = current,
+                    servers = servers,
+                    sinceChangeMs = System.currentTimeMillis() - VpnTunnel.lastChangeAt(),
+                    sinceAttemptMs = System.currentTimeMillis() - VpnTunnel.lastAttemptAt()
+                )
+            )
+            if (target != null) {
+                val problem = VpnTunnel.connect(this, target)
+                if (problem != null) toast(problem)
+                else toast("더 빠른 서버로 바꿨어요 · " + target.label)
+            }
+            startVpnWatch()
+        }
     }
 
     /**
@@ -8044,6 +8352,12 @@ class MainActivity : Activity() {
 
         /** v2.1.7 (요구사항 2): 화면 녹화 권한(MediaProjection) 요청 번호. */
         private const val REQ_SCREEN_RECORD = 1050
+
+        /** v2.3.1 (요구사항 3): 안드로이드 VPN 권한(VpnService.prepare) 요청 번호. */
+        private const val REQ_VPN_PERMISSION = 1070
+
+        /** v2.3.1 (요구사항 5): VPN 서버 자동 전환을 다시 판단하는 간격. */
+        private const val VPN_WATCH_MS = 30_000L
 
         /** v2.1.7: 화면 녹화를 할 때 앱 소리까지 담으려고 묻는 마이크 권한 번호. */
         private const val REQ_RECORD_AUDIO = 1060

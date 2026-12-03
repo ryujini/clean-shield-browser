@@ -236,22 +236,10 @@ class VideoPlayerDialog(
         root.addView(lightning)
 
         // v2.3.0 (요구사항 14): 왼쪽 끝 = 밝기, 오른쪽 끝 = 볼륨 세로 막대.
-        gaugeLeft = EdgeGauge(activity).apply {
-            place(Gravity.START or Gravity.CENTER_VERTICAL)
-            layoutParams = FrameLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.MATCH_PARENT).apply {
-                leftMargin = dp(2)
-                topMargin = dp(96)
-                bottomMargin = dp(96)
-            }
-        }
-        gaugeRight = EdgeGauge(activity).apply {
-            place(Gravity.END or Gravity.CENTER_VERTICAL)
-            layoutParams = FrameLayout.LayoutParams(dp(58), ViewGroup.LayoutParams.MATCH_PARENT).apply {
-                rightMargin = dp(2)
-                topMargin = dp(96)
-                bottomMargin = dp(96)
-            }
-        }
+        // v2.3.1: gravity 를 layoutParams 안에 넣어야 합니다. 예전처럼 place() 뒤에 새
+        // LayoutParams 를 넣으면 gravity 가 날아가 오른쪽 볼륨 게이지가 왼쪽에 붙었습니다.
+        gaugeLeft = edgeGauge(activity, Gravity.START or Gravity.CENTER_VERTICAL, 96, 96, 2)
+        gaugeRight = edgeGauge(activity, Gravity.END or Gravity.CENTER_VERTICAL, 96, 96, 2)
         root.addView(gaugeLeft)
         root.addView(gaugeRight)
 
@@ -438,8 +426,8 @@ class VideoPlayerDialog(
         root.panAllowed = { zoom > fillScale + 0.05f }
         root.adjustAllowed = { zoom <= fillScale + 0.05f }
         root.onOverlay = { x, y -> onOverlay(x, y) }
-        // v2.2.3 (요구사항 1): 밝기·볼륨은 양쪽 30% 가장자리에서만 바뀝니다. 어느 쪽인지는
-        // [PlayerBox] 가 [GestureZones] 로 정해 side(1=밝기, 2=볼륨)로 넘겨 줍니다. 가운데 40%
+        // v2.3.1: 밝기·볼륨은 양쪽 20% 가장자리에서만 바뀝니다. 어느 쪽인지는
+        // [PlayerBox] 가 [GestureZones] 로 정해 side(1=밝기, 2=볼륨)로 넘겨 줍니다. 가운데 60%
         // 에서는 side 가 오지 않아 값이 바뀌지 않습니다.
         root.onAdjust = { side, ratioFromStart ->
             val value = (if (side == GestureZones.BRIGHTNESS) startBrightness else startVolume) + ratioFromStart

@@ -7,11 +7,12 @@ package com.ryujini.cleanshieldbrowser
  * 위아래로 끌면 무조건 밝기·볼륨이 바뀌었습니다. 그래서 유튜브 설정 팝업이나 페이지 가운데를
  * 스크롤하려 해도 소리·밝기가 따라 움직였습니다.
  *
- * 이제는 양쪽 가장자리만 손짓을 받습니다.
- *  - 왼쪽 30%  (`x < width * 0.30`)  → 밝기
- *  - 오른쪽 30% (`x > width * 0.70`) → 볼륨
- *  - 가운데 40% (`0.30 ~ 0.70`)      → 아무 손짓도 잡지 않고, 터치·스크롤을 페이지(웹뷰)에
+ * 이제는 양쪽 가장자리만 손짓을 받습니다. (v2.3.1: 30% → 20% 로 더 좁혔습니다)
+ *  - 왼쪽 20%  (`x < width * 0.20`)  → 밝기
+ *  - 오른쪽 20% (`x > width * 0.80`) → 볼륨
+ *  - 가운데 60% (`0.20 ~ 0.80`)      → 아무 손짓도 잡지 않고, 터치·스크롤을 페이지(웹뷰)에
  *    그대로 넘깁니다. 유튜브 설정 팝업·목록 스크롤이 여기서 됩니다.
+ *    (v2.3.1 사용자 요청: 30% 는 너무 넓어 페이지 조작이 자주 밝기·볼륨으로 먹혔습니다.)
  *
  * 웹 전체화면([MainActivity.FullscreenHolder])과 앱 안 재생 창([PlayerBox])이 같은 규칙을
  * 쓰도록 이 한 곳에 모았습니다. 순수 Kotlin 이라 단위 테스트로 확인합니다.
@@ -19,10 +20,10 @@ package com.ryujini.cleanshieldbrowser
 object GestureZones {
 
     /** 왼쪽 밝기 구역의 끝 (화면 너비 비율). */
-    const val LEFT_END = 0.30f
+    const val LEFT_END = 0.20f
 
     /** 오른쪽 볼륨 구역의 시작 (화면 너비 비율). */
-    const val RIGHT_START = 0.70f
+    const val RIGHT_START = 0.80f
 
     /** 가운데 구역 — 손짓 없음. */
     const val NONE = 0
@@ -48,9 +49,9 @@ object GestureZones {
         }
     }
 
-    /** 이 구역이 밝기·볼륨 손짓인지 (가운데 40% 는 false). */
+    /** 이 구역이 밝기·볼륨 손짓인지 (가운데 60% 는 false). */
     fun isAdjust(zone: Int): Boolean = zone == BRIGHTNESS || zone == VOLUME
 
     /** 설정 안내에 쓰는 한 줄. */
-    fun summary(): String = "왼쪽 30% = 밝기 · 오른쪽 30% = 볼륨 · 가운데 40% = 페이지 스크롤"
+    fun summary(): String = "왼쪽 20% = 밝기 · 오른쪽 20% = 볼륨 · 가운데 60% = 페이지 스크롤"
 }

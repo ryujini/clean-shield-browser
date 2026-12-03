@@ -1,40 +1,29 @@
 package com.ryujini.cleanshieldbrowser
 
 import android.content.Context
-import android.content.Intent
-import android.net.Uri
-import androidx.core.content.FileProvider
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.File
 import java.util.concurrent.TimeUnit
 
 /**
- * 무료 VPN (VPNGate) — 서버 고르기 (v2.3.0, 지니브라우저 요구사항 24).
+ * 무료 VPN (VPNGate) — 서버 고르기 (v2.3.1, 지니브라우저 요구사항 24).
  *
- * ## 무엇을 하고, 무엇을 못 하는지 (정직하게)
+ * ## 무엇을 하는가
  *
  * VPNGate(https://www.vpngate.net)는 대학·자원봉사자가 운영하는 공개 VPN 서버 목록을
- * `https://www.vpngate.net/api/iphone/` 에 CSV 로 내놓습니다. 서버마다 **OpenVPN 설정 파일
- * (.ovpn)** 이 base64 로 들어 있습니다.
+ * `https://www.vpngate.net/api/iphone/` 에 CSV 로 내놓습니다. 서버마다 **OpenVPN 설정 파일**
+ * (`.ovpn`, 인증서까지 안에 들어 있음)이 base64 로 들어 있습니다.
  *
- * 안드로이드의 [android.net.VpnService] 는 **앱이 직접 IP 패킷을 다루는 터널**만 만들 수 있습니다.
- * VPNGate 가 내주는 방식은 OpenVPN(TCP/UDP), L2TP/IPsec, SSTP, SoftEther 인데, 이 가운데
- * L2TP/SSTP 는 안드로이드 **시스템 VPN** 기능이고(VpnService 로 만들 수 없음), OpenVPN 은
- * TLS 핸드셰이크·암호화·패킷 재조립을 하는 별도 엔진이 필요합니다.
- *
- * 그래서 이 앱은 **거짓으로 "연결됨"이라고 말하지 않습니다.** 대신
- *  1. VPNGate 목록을 실제로 받아,
- *  2. 점수·지연으로 **가장 빠른 서버**를 골라,
- *  3. 그 서버의 `.ovpn` 설정을 폰의 Download 폴더에 저장하고,
- *  4. 폰에 OpenVPN 앱이 있으면 그 앱으로 바로 넘겨(한 번 더 누르면 연결) IP 를 바꿉니다.
- * 앱 안에서 터널을 직접 여는 기능은 넣지 않았습니다(아래 [VpnTunnel] 설명 참고).
+ * v2.3.0 은 그 설정을 파일로 만들어 **폰의 다른 OpenVPN 앱**으로 넘겼습니다. v2.3.1 부터는
+ * 앱 안 OpenVPN 엔진([VpnTunnel])이 이 설정을 그대로 받아 **앱을 벗어나지 않고** 터널을 엽니다.
+ * 그래서 이 객체는 ① 목록을 받고 ② 가장 빠른 서버를 고르고 ③ 설정 글을 풀어 주고
+ * ④ 자동 전환 규칙([shouldSwitchTo])을 정하는 일만 합니다.
  *
  * ## 자동 전환 규칙
  *
  * [shouldSwitchTo] 는 지금 서버의 지연이 [SLOW_PING_MS] 를 넘거나 응답이 없으면, 목록에서
- * 더 빠른 서버를 골라 바꾸라고 알려 줍니다. 화면이 열려 있는 동안 30초마다 다시 목록을 받아
- * 이 규칙으로 판단합니다(사용자가 직접 고른 서버는 건드리지 않습니다).
+ * 더 빠른 서버를 골라 바꾸라고 알려 줍니다. 실제 재연결은 [VpnAutoSwitch] 의 판단을 받아
+ * 화면의 감시 루프가 합니다(사용자가 직접 고른 서버도 규칙에 따라 바뀔 수 있습니다).
  */
 object VpnGate {
 
@@ -123,7 +112,7 @@ object VpnGate {
     }
 
     /**
-     * 가장 빠른 서버: 점수가 높고 지연이 낮은 순. 사용자가 고른 서버가 있으면 그것을 먼저 씁니다.
+     * 가장 빠른 서버: 점수가 높고 지연이 낮은 순.
      */
     fun fastest(servers: List<Server>): Server? =
         servers.filter { it.configBase64.isNotBlank() }
@@ -178,7 +167,7 @@ object VpnGate {
             try {
                 val request = Request.Builder()
                     .url(API)
-                    .header("User-Agent", "JiniBrowser/2.3")
+                    .header("User-Agent", "JiniBrowser/2.3.1")
                     .build()
                 client.newCall(request).execute().use { response ->
                     val raw = response.body?.string() ?: ""
@@ -198,17 +187,40 @@ object VpnGate {
         }.start()
     }
 
-    /** .ovpn 설정을 폰의 Download 폴더에 저장하고 그 파일을 돌려줍니다. */
-    fun saveConfig(context: Context, server: Server): Uri? {
-        return try {
-            val name = "jini-vpn-" + server.ip.replace('.', '-') + ".ovpn"
-            val dir = File(context.cacheDir, "vpn").apply { mkdirs() }
-            val file = File(dir, name)
-            file.writeText(decodeConfig(server.configBase64))
-            FileProvider.getUriForFile(context, context.packageName + ".files", file)
-        } catch (t: Throwable) {
-            null
+    /**
+     * 지금 이 기기가 **밖에서 보이는 IP** 를 확인합니다 (v2.3.1).
+     *
+     * 터널이 제대로 서 있으면 이 값이 VPN 서버 쪽 IP 로 바뀌어 보입니다. 확인에 실패하면
+     * null 을 돌려주고, 화면은 그 줄을 아예 숨깁니다(모르는 값을 지어내지 않습니다).
+     */
+    fun fetchEgressIp(context: Context, onDone: (String?) -> Unit) {
+        if (!NetGate.allowed(context)) {
+            onDone(null)
+            return
         }
+        Thread {
+            val ip = try {
+                val request = Request.Builder()
+                    .url("https://api.ipify.org?format=json")
+                    .header("User-Agent", "JiniBrowser/2.3.1")
+                    .build()
+                client.newCall(request).execute().use { response ->
+                    val body = response.body?.string().orEmpty()
+                    val found = Regex("\"ip\"\\s*:\\s*\"([^\"]+)\"").find(body)
+                        ?.groupValues?.getOrNull(1)
+                        ?.trim()
+                    // 주소 모양이 아니면(광고 차단 페이지 등) 확인 실패로 봅니다.
+                    if (found != null && android.util.Patterns.IP_ADDRESS.matcher(found).matches()) {
+                        found
+                    } else {
+                        null
+                    }
+                }
+            } catch (t: Throwable) {
+                null
+            }
+            android.os.Handler(android.os.Looper.getMainLooper()).post { onDone(ip) }
+        }.start()
     }
 
     /** base64 설정을 글자로. 깨졌으면 빈 문자열. */
@@ -220,92 +232,4 @@ object VpnGate {
             ""
         }
     }
-
-    /** 폰에 설치된 OpenVPN 앱으로 설정 파일을 넘깁니다(없으면 false). */
-    fun openWithVpnApp(context: Context, uri: Uri): Boolean {
-        return try {
-            val intent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(uri, "application/x-openvpn-profile")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            true
-        } catch (t: Throwable) {
-            false
-        }
-    }
-
-    /** 폰 설정의 VPN 화면을 엽니다 (L2TP/IPsec 방식으로 직접 넣을 때). */
-    fun openSystemVpnSettings(context: Context): Boolean {
-        return try {
-            val intent = Intent("android.settings.VPN_SETTINGS").apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(intent)
-            true
-        } catch (t: Throwable) {
-            false
-        }
-    }
-}
-
-/**
- * VPN 연결 상태를 담아 두는 곳 (v2.3.0, 요구사항 24).
- *
- * **앱 안에서 터널을 직접 열지는 않습니다.**
- * 안드로이드 [android.net.VpnService] 로 VPNGate 서버에 붙으려면 OpenVPN 프로토콜
- * (TLS 핸드셰이크·데이터 채널·암호화)을 앱 안에서 구현해야 합니다. 그 일을 하는 대표적인
- * 오픈소스는 ics-openvpn 인데 **GPL** 이라, 이 앱(공개 저장소)에 넣으면 앱 전체의 라이선스가
- * GPL 로 바뀝니다. 그건 사용자가 정할 일이라 임의로 하지 않았습니다.
- *
- * 대신 [VpnGate] 가 고른 서버의 설정 파일로 **폰에 설치된 OpenVPN 앱**을 깨워 연결합니다.
- * 연결 여부는 이 객체가 기억해 두고,`외부 인터넷 연결`을 끄면 즉시 끊습니다(요구사항 24).
- */
-object VpnTunnel {
-
-    const val PREF_ON = "vpn_on"
-    const val PREF_SERVER = "vpn_server_ip"
-
-    fun isOn(context: Context?): Boolean {
-        if (context == null) return false
-        // 외부 인터넷이 꺼져 있으면 VPN 도 꺼진 것으로 봅니다.
-        if (!NetGate.allowed(context)) return false
-        return try {
-            context.getSharedPreferences(NetGate.PREFS, Context.MODE_PRIVATE)
-                .getBoolean(PREF_ON, false)
-        } catch (t: Throwable) {
-            false
-        }
-    }
-
-    fun setOn(context: Context?, on: Boolean) {
-        if (context == null) return
-        try {
-            context.getSharedPreferences(NetGate.PREFS, Context.MODE_PRIVATE).edit()
-                .putBoolean(PREF_ON, on)
-                .apply()
-        } catch (t: Throwable) {
-        }
-    }
-
-    fun rememberServer(context: Context?, ip: String) {
-        if (context == null) return
-        try {
-            context.getSharedPreferences(NetGate.PREFS, Context.MODE_PRIVATE).edit()
-                .putString(PREF_SERVER, ip)
-                .apply()
-        } catch (t: Throwable) {
-        }
-    }
-
-    /**
-     * VPN 을 끕니다. 인터넷 연결을 끌 때 함께 부릅니다.
-     * (앱이 직접 튼 터널은 없지만, 넘긴 OpenVPN 앱 연결을 사용자가 끌 수 있게 상태를 지웁니다.)
-     */
-    fun disconnect(context: Context?) {
-        setOn(context, false)
-    }
-
-    /** 설정 줄에 보여 줄 상태. */
-    fun statusLabel(context: Context?): String = if (isOn(context)) "켜짐 · 서버 넘김" else "꺼짐"
 }
