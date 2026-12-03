@@ -123,6 +123,35 @@ object VpnGate {
             .firstOrNull()
 
     /**
+     * v2.3.2 (VPN 수정 3): 한국(KR) 서버인지.
+     * 대소문자·앞뒤 공백을 가리지 않고 보고, 빈 값은 한국이 아닌 것으로 봅니다.
+     */
+    fun isKorea(country: String?): Boolean =
+        country?.trim()?.equals("KR", ignoreCase = true) == true
+
+    /**
+     * **해외 서버를 빠른 순으로** [limit] 개 (v2.3.2, VPN 수정 3).
+     *
+     * 사용자 신고: 한국 IP 에서 `music.youtube.com` 이 막혀 해외 IP 가 필요했습니다.
+     * v2.3.1 의 서버 목록은 한국 서버가 섞여 있어 고르기 어려웠고, 연결이 끊긴 뒤에는
+     * 목록을 다시 받을 방법도 없었습니다. 이제 이 함수가 한국 서버를 빼고 빠른 순으로 골라 주고,
+     * VPN 창은 이 목록을 그대로 보여 줍니다(한국 서버는 목록에 넣지 않습니다).
+     */
+    fun foreignFastest(servers: List<Server>, limit: Int = 5): List<Server> {
+        if (limit <= 0) return emptyList()
+        return servers
+            .filter { it.configBase64.isNotBlank() && !isKorea(it.country) }
+            .sortedWith(
+                compareByDescending<Server> { it.score }
+                    .thenBy { if (it.pingMs <= 0) Int.MAX_VALUE else it.pingMs }
+            )
+            .take(limit)
+    }
+
+    /** 해외 서버 중 가장 빠른 한 대. 해외 서버가 없으면 null. */
+    fun fastestForeign(servers: List<Server>): Server? = foreignFastest(servers, 1).firstOrNull()
+
+    /**
      * 지금 서버를 바꿔야 하는지 (자동 전환).
      * - 지금 서버가 목록에 없거나 설정이 비었으면 바꿉니다.
      * - 지연이 [SLOW_PING_MS] 를 넘거나 응답이 없으면 바꿉니다.

@@ -96,10 +96,27 @@ object VpnTunnel {
     /** 마지막으로 엔진이 알려 준 상태. */
     const val PREF_PHASE = "vpn_phase"
 
+    /**
+     * v2.3.2 (VPN 수정 1): 연결을 시작한 뒤 이만큼 안에 `연결됨`이 안 오면 스스로 끊습니다.
+     *
+     * 사용자 신고: v2.3.1 에서 `연결 중…` 에서 멈춘 채 폰 인터넷이 막혔습니다. VpnService 는
+     * 터널을 잡았는데 엔진이 붙지 못하면 트래픽이 갈 곳이 없어 먹통이 됩니다. 기다리기만 하지
+     * 않고, 시간이 지나면 **끊고 실패 사유를 보여 줍니다**.
+     */
+    const val CONNECT_TIMEOUT_MS = 20_000L
+
     private var connection: OpenVPNConnection? = null
 
     /** 지금 프로세스가 아는 상태. 앱을 새로 켜면 저장값에서 되살립니다. */
     private var phase: VpnPhase? = null
+
+    /** 마지막 실패 사유(사람이 읽을 수 있는 한 줄). 성공하거나 끄면 지웁니다. */
+    private var problemText: String? = null
+
+    private val main = android.os.Handler(android.os.Looper.getMainLooper())
+
+    /** [CONNECT_TIMEOUT_MS] 안에 붙지 못하면 끊는 시계. */
+    private var timeoutWatch: Runnable? = null
 
     /** 마지막으로 상태가 바뀐 시각 · 연결을 시도한 시각 (자동 전환 판단에 씁니다). */
     private var changedAt: Long = 0L
@@ -135,7 +152,9 @@ object VpnTunnel {
         remember(app, server)
         setOn(app, true)
         markAttempt()
+        problemText = null
         setPhase(app, VpnPhase.CONNECTING)
+        armTimeout(app)
         return try {
             bind(app)
             OpenVPNService.startService(
@@ -149,9 +168,37 @@ object VpnTunnel {
             )
             null
         } catch (t: Throwable) {
+            problemText = "VPN 엔진을 시작하지 못했어요 (" + (t.javaClass.simpleName) + ")"
             setPhase(app, VpnPhase.ERROR)
-            "VPN 엔진을 시작하지 못했어요 (" + (t.javaClass.simpleName) + ")"
+            problemText
         }
+    }
+
+    /**
+     * v2.3.2: 연결 감시 시계를 켭니다. [CONNECT_TIMEOUT_MS] 안에 `연결됨`이 오지 않으면
+     * 터널을 닫아 폰 인터넷을 돌려주고, 실패 사유를 남깁니다(가짜 연결 금지).
+     */
+    private fun armTimeout(context: Context) {
+        cancelTimeout()
+        val watch = Runnable { onConnectTimeout(context) }
+        timeoutWatch = watch
+        main.postDelayed(watch, CONNECT_TIMEOUT_MS)
+    }
+
+    private fun cancelTimeout() {
+        timeoutWatch?.let { main.removeCallbacks(it) }
+        timeoutWatch = null
+    }
+
+    private fun onConnectTimeout(context: Context) {
+        timeoutWatch = null
+        val now = phase ?: readPhase(context)
+        if (now != VpnPhase.CONNECTING && now != VpnPhase.RECONNECTING) return
+        // 먼저 터널을 닫아야 폰 인터넷이 살아납니다(연결된 척 남겨 두지 않습니다).
+        disconnect(context)
+        // disconnect() 가 사유를 지우므로, 끊은 **뒤에** 사유를 남깁니다.
+        problemText = "20초 안에 서버와 연결되지 않아 스스로 끊었어요. 다른 서버를 골라 주세요"
+        setPhase(context, VpnPhase.ERROR)
     }
 
     /** 엔진에 붙어 상태 알림을 받습니다. 이미 붙어 있으면 다시 붙지 않습니다. */
@@ -164,11 +211,22 @@ object VpnTunnel {
     }
 
     private fun onEngineState(context: Context, state: ConnectionState) {
-        val next = VpnStatusText.phaseOf(state)
-        // 연결됨은 엔진이 알려 줄 때만. 그 밖의 값은 "켜 두겠다"는 뜻이 살아 있을 때만 반영합니다.
-        if (next == VpnPhase.DISCONNECTED && !isOn(context)) {
+        // v2.3.2 (VPN 수정 2): 사용자가 끊었으면(켜 둔 값이 false) 엔진이 뒤늦게 보내는
+        // IDLE·READYFORCONNECT·CONNECTING 같은 콜백이 와도 **꺼짐** 그대로 둡니다.
+        // v2.3.1 은 DISCONNECTED 만 걸러, 끊긴 뒤 `연결 중…` 으로 되돌아가는 일이 있었습니다.
+        if (!isOn(context)) {
+            // 실패 사유(ERROR)는 엔진이 늦게 보내는 콜백으로 지우지 않습니다.
+            if (phase == VpnPhase.ERROR) return
+            cancelTimeout()
             setPhase(context, VpnPhase.OFF)
             return
+        }
+        val next = VpnStatusText.phaseOf(state)
+        if (next == VpnPhase.CONNECTED) {
+            // 연결됨을 받으면 실패 사유와 감시 시계를 지웁니다(기기에 VPN 이 실제로 있는지는
+            // [phase] 가 읽을 때마다 따로 확인합니다).
+            problemText = null
+            cancelTimeout()
         }
         setPhase(context, next)
     }
@@ -180,7 +238,9 @@ object VpnTunnel {
     fun disconnect(context: Context?) {
         if (context == null) return
         val app = context.applicationContext
+        cancelTimeout()
         setOn(app, false)
+        problemText = null
         val conn = connection
         connection = null
         if (conn != null) {
@@ -211,6 +271,12 @@ object VpnTunnel {
         if (context == null) return VpnPhase.OFF
         if (!NetGate.allowed(context)) return VpnPhase.OFF
         val known = phase ?: readPhase(context)
+        // v2.3.2 (VPN 수정 2): 사용자가 끊었으면(켜 둔 값이 false) 저장값이 무엇이든 꺼짐입니다.
+        // v2.3.1 은 앱을 껐다 켜면 저장된 `연결 중…` 을 그대로 되살렸습니다.
+        if (!isOn(context) && known != VpnPhase.ERROR) {
+            if (known != VpnPhase.OFF) setPhase(context, VpnPhase.OFF)
+            return VpnPhase.OFF
+        }
         // "연결됨"이라고 기억하고 있어도, 기기에 VPN 연결이 없으면 연결됨이 아닙니다.
         if (known == VpnPhase.CONNECTED && !vpnTransportUp(context)) {
             setPhase(context, VpnPhase.DISCONNECTED)
@@ -233,6 +299,16 @@ object VpnTunnel {
 
     /** 마지막으로 고른 서버의 국가 코드(모르면 null). */
     fun serverCountry(context: Context?): String? = prefString(context, PREF_COUNTRY)
+
+    /**
+     * 마지막 실패 사유 (v2.3.2). 연결이 실패했거나 스스로 끊었을 때 이유를 한 줄로 돌려줍니다.
+     * 실패한 적이 없거나 연결되어 있으면 null 입니다(지어내지 않습니다).
+     */
+    fun lastProblem(context: Context?): String? {
+        if (context == null) return null
+        if (phase(context) != VpnPhase.ERROR) return null
+        return problemText
+    }
 
     fun markAttempt() {
         attemptedAt = System.currentTimeMillis()
@@ -285,9 +361,11 @@ object VpnTunnel {
 
     private fun readPhase(context: Context): VpnPhase {
         val name = prefString(context, PREF_PHASE)
-        val restored = name?.let { value ->
+        var restored = name?.let { value ->
             VpnPhase.values().firstOrNull { it.name == value }
         } ?: if (isOn(context)) VpnPhase.CONNECTING else VpnPhase.OFF
+        // v2.3.2: 앱을 새로 켜면 실패 사유가 없으므로, 저장된 `연결 실패` 는 꺼짐으로 되살립니다.
+        if (restored == VpnPhase.ERROR && problemText == null) restored = VpnPhase.OFF
         phase = restored
         return restored
     }

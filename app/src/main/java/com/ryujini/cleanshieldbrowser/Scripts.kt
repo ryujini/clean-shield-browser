@@ -1521,6 +1521,61 @@ window.__csTtsExtract = function(){
         "return String(Math.floor(t));}catch(e){return '';}})();"
 
     /**
+     * 유튜브 광고가 재생 중인지 (v2.3.2, 시네마 모드 수정 3).
+     * `.html5-video-player` 에 `ad-showing`/`ad-interrupting` 이 붙어 있으면 광고입니다.
+     */
+    const val CS_AD_JS = "function csAdShowing(){try{" +
+        "var p=document.querySelector('.html5-video-player');" +
+        "if(p&&p.classList&&(p.classList.contains('ad-showing')||p.classList.contains('ad-interrupting')))return true;" +
+        "if(document.querySelector('.ad-showing,.ad-interrupting'))return true;" +
+        "}catch(e){}return false;}"
+
+    /**
+     * 시네마 모드(FULL)에서 영상 조상의 스태킹 컨텍스트·클리핑을 풀고 되돌립니다
+     * (v2.3.2, 시네마 모드 수정 2).
+     *
+     * 조상에 `transform`/`overflow:hidden`/`contain` 이 있으면 `position:fixed` 영상이 화면이 아니라
+     * 그 조상 상자에 갈힙니다. PiP 때와 같은 방식으로 body/html 직전까지 훑어 풀고, 원래 인라인
+     * 스타일은 요소마다 적어 두었다가 [CINEMA_RESTORE] 에서 그대로 되돌립니다.
+     * body·html 은 임시로 스크롤을 막고 검게 칠해, 노치·펀치홀 쪽으로 페이지가 비치지 않게 합니다.
+     */
+    private const val CS_CINEMA_FREE_JS = "function csCinemaFree(v,on){try{" +
+        "if(on){var old=window.__jiniCinemaParents||[];" +
+        "for(var k=0;k<old.length;k++){try{old[k][0].setAttribute('style',old[k][1]);}catch(e){}}" +
+        "var rt=window.__jiniCinemaRoot||[];" +
+        "if(!rt.length){rt=window.__jiniCinemaRoot=[];" +
+        "var b=document.body,h=document.documentElement;" +
+        "rt.push([b,b?b.getAttribute('style')||'':'' ]);" +
+        "rt.push([h,h?h.getAttribute('style')||'':'' ]);}" +
+        "var arr=[];var p=v?v.parentElement:null;var g=0;" +
+        "while(p&&p!==document.body&&p!==document.documentElement&&g<80){g++;" +
+        "try{arr.push([p,p.getAttribute('style')||'']);}catch(e){}" +
+        "try{var ps=p.style;if(ps){" +
+        "ps.setProperty('transform','none','important');" +
+        "ps.setProperty('-webkit-transform','none','important');" +
+        "ps.setProperty('translate','none','important');" +
+        "ps.setProperty('overflow','visible','important');" +
+        "ps.setProperty('overflow-x','visible','important');" +
+        "ps.setProperty('overflow-y','visible','important');" +
+        "ps.setProperty('contain','none','important');" +
+        "ps.setProperty('clip-path','none','important');" +
+        "ps.setProperty('filter','none','important');" +
+        "ps.setProperty('perspective','none','important');" +
+        "ps.setProperty('z-index','auto','important');" +
+        "ps.setProperty('isolation','auto','important');}}catch(e){}" +
+        "p=p.parentElement;}" +
+        "window.__jiniCinemaParents=arr;" +
+        "try{var b2=document.body,h2=document.documentElement;" +
+        "if(b2){b2.style.setProperty('overflow','hidden','important');b2.style.setProperty('background','#000','important');}" +
+        "if(h2){h2.style.setProperty('overflow','hidden','important');h2.style.setProperty('background','#000','important');}}catch(e){}" +
+        "}else{var a=window.__jiniCinemaParents||[];" +
+        "for(var i=0;i<a.length;i++){try{a[i][0].setAttribute('style',a[i][1]);}catch(e){}}" +
+        "window.__jiniCinemaParents=[];" +
+        "var rr=window.__jiniCinemaRoot||[];" +
+        "for(var m=0;m<rr.length;m++){try{if(rr[m][0])rr[m][0].setAttribute('style',rr[m][1]);}catch(e){}}" +
+        "window.__jiniCinemaRoot=[];}}catch(e){}}"
+
+    /**
      * 세로 → 가로로 돌렸을 때 재생 중인 영상을 전체화면으로 넣어 달라고 페이지에 청합니다
      * (v2.2.2, 요구사항 5).
      *
@@ -1529,6 +1584,7 @@ window.__csTtsExtract = function(){
      * 꽉 차게 보여 주는 쪽으로 내려갑니다.
      */
     val AUTO_FULLSCREEN = "(function(){try{" + CS_VIDEOS_JS +
+        "if(csAdShowing())return 'A';" +
         "var l=csVideos();if(!l.length)return '';var v=null;" +
         "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0){v=l[i];break;}}catch(e){}}" +
         "if(!v)return '';" +
@@ -1549,13 +1605,19 @@ window.__csTtsExtract = function(){
      * 페이지가 전체화면을 거절했을 때의 대신 방법 (v2.2.2, 요구사항 5):
      * 재생 중인 영상을 화면에 고정해 꽉 차게 보여 주고, 원래 스타일은 [CINEMA_RESTORE] 로 되돌립니다.
      */
-    val CINEMA_FILL = "(function(){try{" + CS_VIDEOS_JS +
+    val CINEMA_FILL = "(function(){try{" + CS_VIDEOS_JS + CS_AD_JS + CS_CINEMA_FREE_JS +
+        // v2.3.2 (시네아 모드 수정 3): 광고가 재생 중이면 광고 영상을 시네아 모드로 키우지 않고,
+        // 앱이 본 영상이 시작된 뒤 다시 시도합니다.
+        "if(csAdShowing())return 'A';" +
         "var v=window.__jiniCinemaVideo||null;" +
         "if(!v){var l=csVideos();for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0){v=l[i];break;}}catch(e){}}}" +
         "if(!v)return '';" +
         "window.__jiniCinemaVideo=v;" +
         "try{window.__jiniCinemaStyle=v.getAttribute('style')||'';}catch(e){window.__jiniCinemaStyle='';}" +
         "try{window.__jiniCinemaControls=(v.controls===true);}catch(e){window.__jiniCinemaControls=false;}" +
+        // v2.3.2 (시네아 모드 수정 2): 영상 조상의 transform·overflow·contain 을 풀어야
+        // 영상이 조상 상자에 갈히지 않고 화면 전체를 씁니다.
+        "csCinemaFree(v,true);" +
         "var s=v.style;" +
         "s.setProperty('position','fixed','important');" +
         "s.setProperty('left','0','important');" +
@@ -1574,8 +1636,10 @@ window.__csTtsExtract = function(){
         "try{v.controls=true;}catch(e){}" +
         "return 'C';}catch(e){return '';}})();"
 
-    /** [CINEMA_FILL] 로 바꾼 영상 스타일을 원래대로 돌려놓습니다 (v2.2.2). */
-    val CINEMA_RESTORE = "(function(){try{var v=window.__jiniCinemaVideo;if(!v)return '';" +
+    /** [CINEMA_FILL] 로 바꾼 영상·조상 스타일을 원래대로 돌려놓습니다 (v2.2.2 → v2.3.2). */
+    val CINEMA_RESTORE = "(function(){try{" + CS_CINEMA_FREE_JS +
+        "var v=window.__jiniCinemaVideo;if(!v)return 'R';" +
+        "csCinemaFree(v,false);" +
         "var s=window.__jiniCinemaStyle||'';" +
         "try{v.setAttribute('style',s);}catch(e){}" +
         "try{v.controls=(window.__jiniCinemaControls===true);}catch(e){}" +
@@ -1624,6 +1688,8 @@ window.__csTtsExtract = function(){
     private const val CS_PIP_FREE_JS = "function csPipFree(v,on){try{" +
         "if(on){var old=window.__jiniPipParents||[];" +
         "for(var k=0;k<old.length;k++){try{old[k][0].setAttribute('style',old[k][1]);}catch(e){}}" +
+        "var rt=window.__jiniPipRoot||[];" +
+        "for(var t=0;t<rt.length;t++){try{if(rt[t][0])rt[t][0].setAttribute('style',rt[t][1]);}catch(e){}}" +
         "var arr=[];" +
         "var p=v?v.parentElement:null;var g=0;" +
         "while(p&&p!==document.body&&p!==document.documentElement&&g<80){g++;" +
@@ -1639,12 +1705,43 @@ window.__csTtsExtract = function(){
         "ps.setProperty('clip-path','none','important');" +
         "ps.setProperty('filter','none','important');" +
         "ps.setProperty('perspective','none','important');" +
-        "ps.setProperty('will-change','auto','important');}}catch(e){}" +
+        "ps.setProperty('will-change','auto','important');" +
+        // v2.3.2 (PiP 수정 1): 조상에 `position:relative; z-index:1` 같은 **스태킹 컨텍스트**가
+        // 있으면 영상의 z-index 2147483647 이 그 조상 밖으로 나가지 못해 유튜브 헤더·배너에
+        // 가려집니다. z-index/isolation/opacity 를 함께 풀어야 영상이 맨 위에 옵니다.
+        "ps.setProperty('z-index','auto','important');" +
+        "ps.setProperty('isolation','auto','important');" +
+        "ps.setProperty('opacity','1','important');}}catch(e){}" +
         "p=p.parentElement;}" +
         "window.__jiniPipParents=arr;" +
+        // body·html 도 임시로 스크롤을 막고 검게 칠합니다(작은 창 가장자리로 페이지가 비치지 않게).
+        "var b=document.body,h=document.documentElement;" +
+        "window.__jiniPipRoot=[[b,b?b.getAttribute('style')||'':''],[h,h?h.getAttribute('style')||'':'' ]];" +
+        "try{if(b){b.style.setProperty('overflow','hidden','important');b.style.setProperty('background','#000','important');}}catch(e){}" +
+        "try{if(h){h.style.setProperty('overflow','hidden','important');h.style.setProperty('background','#000','important');}}catch(e){}" +
         "}else{var a=window.__jiniPipParents||[];" +
         "for(var i=0;i<a.length;i++){try{a[i][0].setAttribute('style',a[i][1]);}catch(e){}}" +
-        "window.__jiniPipParents=[];}}catch(e){}}"
+        "window.__jiniPipParents=[];" +
+        "var rr=window.__jiniPipRoot||[];" +
+        "for(var m=0;m<rr.length;m++){try{if(rr[m][0])rr[m][0].setAttribute('style',rr[m][1]);}catch(e){}}" +
+        "window.__jiniPipRoot=[];}}catch(e){}}"
+
+    /**
+     * v2.3.2 (PiP 수정 2): 작은 창에 있는 동안 2초마다 가볍게 확인만 합니다.
+     *
+     * v2.3.1 은 1초마다 [PIP_KEEP_PLAYING] 으로 조상 스타일을 되돌렸다 다시 걸어, 작은 창이
+     * 깜빡이고 영상이 꺼졌다 켜졌다 했습니다. 이제는
+     *  - 멈춰 있을 때만 `play()` 를 밀어 주고,
+     *  - 지금 꽉 채운 영상이 그대로면(`'K'`) 스타일을 건드리지 않습니다,
+     *  - 유튜브가 영상을 새로 갈아 붙여 다른 영상이면(`'N'`) 그때만 다시 꽉 채웁니다.
+     */
+    val PIP_KEEP = "(function(){try{" + CS_VIDEOS_JS +
+        "var l=csVideos();if(!l.length)return '';var v=null;" +
+        "for(var i=0;i<l.length;i++){try{if(!l[i].paused&&!l[i].ended&&l[i].currentTime>0.2){v=l[i];break;}}catch(e){}}" +
+        "if(!v){v=window.__jiniPipVideo||null;if(!v||!v.isConnected)v=null;}" +
+        "if(!v)return '';" +
+        "try{if(v.paused&&!v.ended){var p=v.play();if(p&&p.catch)p.catch(function(){});}}catch(e){}" +
+        "return (v.__jiniPipFilled===true)?'K':'N';}catch(e){return '';}})();"
 
     /**
      * 작은 창(PiP)에 들어갔다고 페이지에도 알려 줍니다 (v2.3.1, 요구사항 3).
@@ -1691,6 +1788,7 @@ window.__csTtsExtract = function(){
         "s.setProperty('background','#000','important');" +
         "s.setProperty('z-index','2147483647','important');" +
         "try{v.controls=true;}catch(e){}" +
+        "try{v.__jiniPipFilled=true;}catch(e){}" +
         "if(" + (if (resume) "true" else "false") + "){try{if(v.paused)v.play();}catch(e){}}" +
         "return 'C';}catch(e){return '';}})();"
 
@@ -1736,6 +1834,7 @@ window.__csTtsExtract = function(){
         "var v=window.__jiniPipVideo;if(!v)return 'R';" +
         "var s=window.__jiniPipStyle||'';" +
         "try{v.setAttribute('style',s);}catch(e){}" +
+        "try{v.__jiniPipFilled=false;}catch(e){}" +
         "try{v.controls=(window.__jiniPipControls===true);}catch(e){}" +
         "window.__jiniPipVideo=null;window.__jiniPipStyle='';" +
         "return 'R';}catch(e){return '';}})();"

@@ -98,7 +98,9 @@ class PipV224Test {
             activity.contains("pipNow || inlineVideoPlaying ||")
         )
         assertTrue("영상 재생 상태를 주기적으로 확인합니다", activity.contains("Scripts.INLINE_VIDEO_PLAYING"))
-        assertTrue("PiP 안에서도 계속 재생을 지켜봅니다", activity.contains("Scripts.PIP_KEEP_PLAYING"))
+        // v2.3.2: 1초마다 스타일을 되돌렸다 걸던 PIP_KEEP_PLAYING 대신, 가벼운 PIP_KEEP 으로
+        // 멈춰 있을 때만 재생을 밀고 영상이 갈아 붙었을 때만 다시 꽉 채웁니다.
+        assertTrue("PiP 안에서도 계속 가볍게 지켜봅니다", activity.contains("Scripts.PIP_KEEP"))
     }
 
     @Test

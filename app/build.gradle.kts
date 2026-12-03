@@ -26,11 +26,17 @@ android {
         // v2.3.0: 공통(외부 인터넷 연결 허용·자동 업데이트 연동) + 지니브라우저 요구사항 24건.
         // 온디바이스 모델(Qwen2.5-1.5B)을 걷어 내고 AI 모델을 [1. 기본 / 2. 제미나이 API] 두 갈래로
         // 줄였으며, 플레이어·전체화면·다운로드 탐색기·유튜브 광고를 함께 다듬었습니다.
+        // v2.3.2: ① 앱 안 VPN 이 `연결 중…` 에서 멈추던 문제(VPNGate 의 AES-128-CBC·SHA1 협상
+        // 실패 → 로컬 엔진 판 1.1.3-jini.1 + 20초 안전장치), ② VPN 을 끊어도 설정 창 글자가
+        // 남던 문제, ③ 해외 서버 빠른 순 5곳(유튜브 뮤직 우회), ④ 티비몬 cross-origin 플레이어에
+        // 두 번 톡 ×4(+40초) 실제 터치 전달, ⑤ 가로 진입 시 시네아 모드 검은 바탕·조상 스타일 해제,
+        // ⑥ 작은 창(PiP) 꽉찬화면·꺼졌다 켜짐(스태킹 컨텍스트·onPause 타이밍).
+        //
         // v2.3.1 (요구사항 24·1~6): 무료 VPN 을 **앱 안에서** 연결합니다. .ovpn 을 다른 OpenVPN 앱에
         // 넘기던 방식을 걷어 내고, 앱에 넣은 OpenVPN 3 엔진(libovpn3)이 VpnService 위에서 직접
         // 터널을 열며, 화면은 엔진이 알려 준 실제 상태와 바뀐 주소를 보여 줍니다.
-        versionCode = 29
-        versionName = "2.3.1"
+        versionCode = 30
+        versionName = "2.3.2"
 
         // v2.1.0: 지니 AI 가 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 넣습니다.
@@ -129,7 +135,13 @@ dependencies {
     // Apache-2.0 라이브러리입니다. v2.3.0 이 GPL(ics-openvpn) 때문에 미뤄 두었던 "앱 안 터널"을
     // 이 라이브러리로 엽니다. 라이브러리의 매니페스트가 VpnService(BIND_VPN_SERVICE)를 선언하며
     // 앱 매니페스트로 합쳐집니다.
-    implementation("io.github.tim06:openvpn:1.1.3")
+    //
+    // v2.3.2 (VPN 수정 1): 원본 1.1.3 은 ClientAPI_Config 에서
+    // `setEnableLegacyAlgorithms(false)` 로 못 박고 `setEnableNonPreferredDCAlgorithms` 를
+    // 아예 부르지 않아, VPNGate 공개 서버가 쓰는 `AES-128-CBC`·`SHA1` 협상이 실패하고
+    // CONNECTING 에서 멈췄습니다. 그 두 깃발을 켠 판(`1.1.3-jini.1`)을 `local-maven` 에 둡니다.
+    // (고친 파일·재현 방법: tools/openvpn-legacy/)
+    implementation("io.github.tim06:openvpn:1.1.3-jini.1")
 
     // v2.1.6: 재생 창 터치·제스처 단위 테스트 (Robolectric 으로 실제 MotionEvent 를 보냅니다).
     testImplementation("junit:junit:4.13.2")
