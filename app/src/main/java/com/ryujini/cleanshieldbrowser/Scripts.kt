@@ -311,23 +311,32 @@ object Scripts {
 """.trimIndent()
 
     /**
-     * 유튜브 광고 0초 (v2.2.3, 요구사항 2).
+     * 유튜브 광고 0초 차단 (v2.2.3 → v2.3.4 문서 시작 방식).
      *
-     * 페이지가 시작되는 순간(`onPageStarted`)에 넣어, 유튜브 스크립트가 재생 정보를 받아
-     * 쓰기 **전에** 문을 잡습니다.
-     *  1. `window.fetch` — `/youtubei/v1/player` 응답 본문에서 광고 자리를 지웁니다.
-     *  2. `XMLHttpRequest` — 같은 응답을 옛 방식으로 받아 가는 경우도 똑같이 지웁니다.
-     *  3. `ytInitialPlayerResponse` — 페이지가 직접 넣는 재생 정보에서도 지웁니다.
+     * v2.3.4 (사용자 지시): 앱이 유튜브 HTML 을 대신 받아 고치던 방식을 걷어 내고,
+     * **유튜브 스크립트가 실행되기 직전(0ms)** 에 이 스크립트를 걸어 광고 정보를 미리 지웁니다
+     * (`WebViewCompat.addDocumentStartJavaScript`). 그래서 페이지가 그려지기 전부터 광고 자리가
+     * 비어 있어, 광고가 1~2초 멈춰 선 화면이 보였다가 넘어가는 일이 없습니다.
+     *  1. `JSON.parse` — 유튜브가 받아 온 재생 정보(JSON)를 객체로 만드는 순간 지웁니다.
+     *  2. `Response.prototype.json` — fetch 로 받은 응답을 객체로 읽는 경우도 함께 지웁니다.
+     *  3. `window.fetch` — `/youtubei/v1/player` 응답 본문(글자)에서 지웁니다.
+     *  4. `XMLHttpRequest` — 같은 응답을 옛 방식으로 받아 가는 경우도 똑같이 지웁니다.
+     *  5. `ytInitialPlayerResponse` — 페이지가 직접 넣는 재생 정보에서도 지웁니다.
      * 지우는 필드는 [YouTubeAdJson.AD_FIELDS] 와 같습니다(adPlacements · playerAds · adSlots ·
      * adBreakHeartbeatParams). 광고가 붙지 않으면 건널 것도 없어 0초에 바로 영상이 시작됩니다.
      *
      * 영상 주소(`streamingData`)와 재생 가능 여부(`playabilityStatus`)는 건드리지 않습니다.
-     * 응답 모양이 다르면 원문을 그대로 넘겨 재생을 막지 않고, 그래도 광고가 뜨는 경우를 위해
-     * [YOUTUBE] 의 건너뛰기(ad-showing · .ytp-ad-skip-button)가 그대로 이중으로 남아 있습니다.
+     * 모양이 다른 응답은 원문 그대로 넘겨 재생을 막지 않습니다. 스위치(`유튜브 광고 차단`)가
+     * 꺼져 있으면 이 스크립트를 아예 등록하지 않아, 유튜브 광고가 정상적으로 나옵니다.
      */
     val YOUTUBE_AD_HOOK = """
 (function(){
   try{
+    // 문서 시작 스크립트는 이 WebView 가 여는 모든 페이지에 걸립니다. 유튜브 문서가 아니면
+    // 곧바로 빠져나가 다른 사이트에는 아무 흔적도 남기지 않습니다.
+    var h = '';
+    try{ h = (location.hostname || '').toLowerCase(); }catch(e){ h = ''; }
+    if(!(/(^|\.)youtube\.com$/.test(h) || /(^|\.)youtube-nocookie\.com$/.test(h))) return;
     if(window.__csYtAd0) return;
     window.__csYtAd0 = true;
 
@@ -403,7 +412,35 @@ object Scripts {
       }catch(e){ return text; }
     }
 
-    // 1) fetch
+    // 1) JSON.parse — 유튜브가 재생 정보를 JSON 글자에서 객체로 만드는 순간 지웁니다.
+    //      (문자열에 광고 자리가 있을 때만 손대므로 다른 JSON 은 그대로입니다.)
+    try{
+      var realParse = JSON.parse;
+      JSON.parse = function(text, reviver){
+        var value = realParse.apply(this, arguments);
+        try{
+          if(typeof text === 'string' && hasAds(text)) strip(value, 0);
+        }catch(e){}
+        return value;
+      };
+    }catch(e){}
+
+    // 2) Response.prototype.json — fetch 응답을 .json() 으로 읽는 경우.
+    try{
+      var R = window.Response;
+      var realJson = R && R.prototype && R.prototype.json;
+      if(realJson){
+        R.prototype.json = function(){
+          var self = this;
+          return realJson.apply(self, arguments).then(function(value){
+            try{ strip(value, 0); }catch(e){}
+            return value;
+          });
+        };
+      }
+    }catch(e){}
+
+    // 3) fetch
     try{
       var realFetch = window.fetch;
       if(realFetch){
@@ -430,7 +467,7 @@ object Scripts {
       }
     }catch(e){}
 
-    // 2) XMLHttpRequest
+    // 4) XMLHttpRequest
     try{
       var XP = XMLHttpRequest.prototype;
       var realOpen = XP.open;
@@ -475,7 +512,7 @@ object Scripts {
       };
     }catch(e){}
 
-    // 3) ytInitialPlayerResponse (페이지가 직접 넣는 재생 정보)
+    // 5) ytInitialPlayerResponse (페이지가 직접 넣는 재생 정보)
     var initial = null;
     try{ initial = window.ytInitialPlayerResponse || null; }catch(e){}
     try{
@@ -490,7 +527,7 @@ object Scripts {
     }catch(e){}
     try{ if(initial) strip(initial, 0); }catch(e){}
 
-    // 4) 플레이어가 나중에 다시 채우는 경우를 몇 초 더 지켜봅니다(맨 위 필드만 싸게 확인).
+    // 6) 플레이어가 나중에 다시 채우는 경우를 몇 초 더 지켜봅니다(맨 위 필드만 싸게 확인).
     var ticks = 0;
     var timer = setInterval(function(){
       ticks++;
@@ -561,6 +598,10 @@ object Scripts {
     val YOUTUBE_EARLY_STYLE: String = """
 (function(){
   try{
+    // v2.3.4: 문서 시작 스크립트로도 쓰이므로(모든 페이지에 걸림) 유튜브 문서에서만 돕니다.
+    var h = '';
+    try{ h = (location.hostname || '').toLowerCase(); }catch(e){ h = ''; }
+    if(!(/(^|\.)youtube\.com$/.test(h) || /(^|\.)youtube-nocookie\.com$/.test(h))) return;
     var ID = '__cs_yt_early';
     var CSS = __CS_CSS__;
     function apply(){
@@ -706,25 +747,13 @@ object Scripts {
         if(!ADON) return;
         if(!adShowing()){ unmute(); return; }
         var v = q('video');
+        // v2.3.4 (사용자 지시): 광고를 끝으로 밀어 넘기던 seek·강제 재생을 걷어 냈습니다.
+        // 그 방식은 광고 첫 화면이 1~2초 멈춰 선 채로 보이다가 넘어가는 원인이었습니다.
+        // 문서 시작(0ms)에서 광고 정보를 지우므로 대부분은 애초에 광고가 붙지 않고,
+        // 혹시 붙은 광고는 소리만 끄고 [건너뛰기] 단추를 눌러 넘깁니다(정지 화면 없음).
         if(v){
           if(!v.muted){ try{ v.muted = true; mutedByUs = true; }catch(e){} }
-          try{
-            var d = v.duration;
-            // A served ad has a finite length; live segments report Infinity.
-            if(isFinite(d) && d > 0 && v.currentTime < d - 0.5){ v.currentTime = d; }
-          }catch(e){}
-          try{ if(v.paused){ v.play(); } }catch(e){}
         }
-        // v2.3.0 (요구사항 8): 광고가 떠 있으면 끝까지 밀어 바로 본 영상으로 넘깁니다.
-        // (광고 길이를 모르는 라이브 광고는 건드리지 않습니다.)
-        try{
-          var vv = q('video');
-          if(vv && isFinite(vv.duration) && vv.duration > 0 && vv.duration < 90){
-            if(vv.currentTime < vv.duration - 0.3){ vv.currentTime = vv.duration; }
-            var pr = vv.play();
-            if(pr && pr.catch) pr.catch(function(){});
-          }
-        }catch(e){}
         clickAll('.ytp-ad-skip-button');
         clickAll('.ytp-ad-skip-button-modern');
         clickAll('.ytp-skip-ad-button');
@@ -1576,6 +1605,31 @@ window.__csTtsExtract = function(){
         "catch(e){}}" +
         "if(v&&v.videoWidth>0&&v.videoHeight>0)return v.videoWidth+'x'+v.videoHeight;return '';}" +
         "catch(e){return '';}})();"
+
+    /**
+     * v2.3.4 (사용자 지시): 세로 모드 영상 플로팅 바 — 지금 페이지에서 영상이 **실제로 재생 중**인지.
+     *
+     * 재생 중이면 'P', 유튜브 광고가 재생 중이면 'A', 아니면 빈 문자열입니다.
+     * 2초마다 부르므로 **가볍게** 작성합니다: 문서와 같은 출처 iframe 안의 `<video>` 만 곧바로 봅니다
+     * (shadowRoot 를 전부 훑는 [CS_VIDEOS_JS] 는 무거워서 쓰지 않습니다). cross-origin iframe
+     * (tvmon 같은 사이트의 재생기)은 읽을 수 없어 빈 문자열이 되고, 그런 페이지는 앱이
+     * StreamProbe·영상 감지로 잡아 둔 스트림(VideoRegistry)으로 대신 판단합니다.
+     */
+    val PORTRAIT_VIDEO_PLAYING = "(function(){try{" + CS_AD_JS +
+        "if(csAdShowing())return 'A';" +
+        "var docs=[document];" +
+        "try{var fr=document.querySelectorAll('iframe,frame');" +
+        "for(var f=0;f<fr.length&&f<20;f++){var d=null;" +
+        "try{d=fr[f].contentDocument;}catch(e){d=null;}" +
+        "if(d)docs.push(d);}}catch(e){}" +
+        "for(var j=0;j<docs.length;j++){try{" +
+        "var l=docs[j].querySelectorAll('video');" +
+        "for(var i=0;i<l.length;i++){var v=l[i];" +
+        "if(v.paused||v.ended||v.currentTime<=0.2)continue;" +
+        // 목록·배너에 깔린 작은 미리보기 영상으로 바가 뜨지 않게, 눈에 보이는 크기만 봅니다.
+        "if((v.clientWidth||0)<160||(v.clientHeight||0)<90)continue;" +
+        "return 'P';}}catch(e){}}" +
+        "return '';}catch(e){return '';}})();"
 
     /** 동영상이 화면을 꽉 채우도록 스스로 크기를 줄였는지 되돌릴 때 쓰는 호출. */
     val RESET_VIDEO_STYLE = "(function(){try{var l=document.querySelectorAll('video');" +

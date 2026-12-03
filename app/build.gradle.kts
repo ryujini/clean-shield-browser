@@ -42,8 +42,17 @@ android {
         //  10분 쿨다운 블랙리스트), ③ 유튜브/웹 동영상 작은 창(PiP) 기능을 남김없이 제거,
         //  ④ 유튜브 광고 차단 스위치가 꺼져 있으면 광고 건너뛰기·숨김 스크립트를 넣지 않음,
         //  ⑤ 돌려서 전체화면에서 사이트가 거절하면 시네아 모드로 대신 띄우지 않음.
-        versionCode = 31
-        versionName = "2.3.3"
+        //
+        // v2.3.4 (사용자 실기기 오류 2건 + 지시 2건):
+        //  ① shouldInterceptRequest(Chromium 백그라운드 스레드)에서 WebView.getUrl() 을 불러
+        //    Android 17 에서 죽던 크래시 — 주소 사본(volatile)만 읽도록 고쳤습니다.
+        //  ② 유튜브·OTT 에서 WebView 상태(WEBVIEW_CHROMIUM_STATE)가 700KB 를 넘어
+        //    TransactionTooLargeException 으로 죽던 크래시 — 상태가 크면 걷어 내고 주소로 다시 엽니다.
+        //  ③ 세로 모드 영상 플로팅 바(전체 화면·꽉 찬 화면·내장 플레이어·다운로드·닫기).
+        //  ④ 유튜브 광고 차단을 HTML 재작성 대신 문서 시작(0ms) 스크립트로 바꿔, 광고가 1~2초
+        //    멈춰 선 화면 없이 바로 본 영상이 시작되게 했습니다(스위치가 꺼지면 아무것도 건드리지 않음).
+        versionCode = 32
+        versionName = "2.3.4"
 
         // v2.1.0: 지니 AI 가 쓰는 Google Gemini 키.
         // 저장소가 공개라 소스에 적지 않고, CI(GitHub Actions)의 secret 을 환경변수로 받아 넣습니다.

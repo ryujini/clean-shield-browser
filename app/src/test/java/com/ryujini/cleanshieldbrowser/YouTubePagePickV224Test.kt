@@ -1,21 +1,23 @@
 package com.ryujini.cleanshieldbrowser
 
-import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
 /**
- * 어느 유튜브 응답을 앱이 대신 받아 광고를 지울지 고르는 규칙 (v2.2.4, 요구사항 3).
+ * 어느 유튜브 주소가 "재생 페이지" 인지 가리는 규칙 (v2.2.4 → v2.3.4 정리).
  *
- * 잘못 고르면 재생이 망가지므로, **재생 페이지 문서 하나**만 넘깁니다.
- *  - 넘김: `youtube.com/watch?v=…`, `m.youtube.com/watch`, `youtube.com/shorts/…`, `m.youtube.com/`
- *  - 넘기지 않음: 재생 정보 API(`/youtubei/v1/player`), 영상 바이트(googlevideo), 이미지, 다른 사이트
+ * v2.2.4 때는 이 규칙으로 **앱이 HTML 을 대신 받아 고쳤습니다**([YouTubePage]). v2.3.4 에서 그
+ * 방식을 걷어 내고 문서 시작(0ms) 스크립트로 바꾸면서, HTML 을 다시 받는 통로는 사라졌습니다.
+ * 규칙 자체는 그대로 남아 앱의 여러 곳에서 "유튜브 재생 페이지인가"를 가리는 데 씁니다.
+ *  - 참: `youtube.com/watch?v=…`, `m.youtube.com/watch`, `youtube.com/shorts/…`
+ *  - 거짓: 첫 화면(피드), 재생 정보 API(`/youtubei/v1/player`), 영상 바이트(googlevideo), 이미지,
+ *          임베드 주소, 다른 사이트
  */
 class YouTubePagePickV224Test {
 
     @Test
-    fun watchAndShortsPagesAreRewritten() {
+    fun watchAndShortsPagesArePlaybackPages() {
         assertTrue(AdBlocker.isYouTubePageDocument("https://www.youtube.com/watch?v=abc123"))
         assertTrue(AdBlocker.isYouTubePageDocument("https://m.youtube.com/watch?v=abc123&t=10"))
         assertTrue(AdBlocker.isYouTubePageDocument("https://youtube.com/shorts/xyz"))
@@ -23,8 +25,6 @@ class YouTubePagePickV224Test {
 
     @Test
     fun theHomeFeedIsLeftToThePageItself() {
-        // 첫 화면(피드)은 SPA 로 계속 다시 그려져, 통째로 손대면 오히려 깨질 수 있습니다.
-        // 거기 광고는 페이지가 시작된 뒤 심는 CSS 가 막습니다.
         assertFalse(AdBlocker.isYouTubePageDocument("https://m.youtube.com/"))
         assertFalse(AdBlocker.isYouTubePageDocument("https://www.youtube.com/"))
     }
@@ -40,23 +40,15 @@ class YouTubePagePickV224Test {
     }
 
     @Test
-    fun onlyMainFrameGetRequestsAreServed() {
-        val watch = "https://m.youtube.com/watch?v=abc"
-        assertTrue(YouTubePage.shouldServe(watch, "GET", true, true))
-        assertFalse("광고 차단이 꺼져 있으면 그대로 둡니다", YouTubePage.shouldServe(watch, "GET", true, false))
-        assertFalse("POST 는 건드리지 않습니다", YouTubePage.shouldServe(watch, "POST", true, true))
-        assertFalse("iframe 안의 요청은 건드리지 않습니다", YouTubePage.shouldServe(watch, "GET", false, true))
-        assertFalse(
-            "재생 정보 API 는 v2.2.3 처럼 스크립트가 지웁니다",
-            YouTubePage.shouldServe("https://www.youtube.com/youtubei/v1/player", "GET", true, true)
-        )
-    }
-
-    @Test
-    fun onlyHtmlResponsesAreRewritten() {
-        assertEquals("text/html", YouTubePage.htmlMime("text/html; charset=utf-8"))
-        assertEquals("text/html", YouTubePage.htmlMime(null))
-        assertEquals("", YouTubePage.htmlMime("application/json"))
-        assertEquals("", YouTubePage.htmlMime("video/mp4"))
+    fun theHtmlRewritePathIsGoneInV234() {
+        val main = java.io.File(
+            listOf(
+                java.io.File("src/main"),
+                java.io.File("app/src/main")
+            ).first { it.isDirectory },
+            "java/com/ryujini/cleanshieldbrowser/MainActivity.kt"
+        ).readText()
+        assertFalse("HTML 을 다시 받아 고치던 호출이 남으면 안 됩니다", main.contains("YouTubePage."))
+        assertFalse("유튜브 HTML 손질을 가로채면 안 됩니다", main.contains("shouldServe("))
     }
 }

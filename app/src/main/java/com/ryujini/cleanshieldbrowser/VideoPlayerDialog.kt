@@ -71,7 +71,12 @@ class VideoPlayerDialog(
      * 창을 닫을 때(✕·재생 실패 포함) 한 번 불립니다 (v2.1.5).
      * 다운로드 탐색기의 📱 로 폰 영상을 열었을 때, 재생이 끝나면 목록으로 돌아오게 하는 데 씁니다.
      */
-    private val onClosed: (() -> Unit)? = null
+    private val onClosed: (() -> Unit)? = null,
+    /**
+     * v2.3.4: 페이지에서 잡은 영상 주소(http/https)를 재생할 때 함께 보낼 요청 머리글.
+     * 사이트가 Referer·Cookie·User-Agent 를 보고 영상을 내주는 경우가 많습니다.
+     */
+    private val headers: Map<String, String> = emptyMap()
 ) {
 
     companion object {
@@ -544,8 +549,12 @@ class VideoPlayerDialog(
             // v2.1.5: 파일 경로든 폰에서 고른 content:// 주소든 모두 재생합니다.
             // (캐시에 복사해 둔 경우에는 그 파일 경로로 엽니다.)
             val copy = cachedCopy
+            val remote = uri.scheme.equals("http", true) || uri.scheme.equals("https", true)
             if (copy != null) {
                 mp.setDataSource(copy.absolutePath)
+            } else if (remote) {
+                // v2.3.4 (세로 영상 바의 ▶): 페이지에서 잡은 스트림 주소를 그대로 엽니다.
+                mp.setDataSource(uri.toString(), headers)
             } else {
                 mp.setDataSource(activity, uri)
             }

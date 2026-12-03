@@ -345,6 +345,20 @@ object AdBlocker {
     }
 
     /**
+     * v2.3.4 (사용자 실기기 크래시 1): 백그라운드 스레드에서도 안전한 "지금 탭이 유튜브인지" 판별.
+     *
+     * `shouldInterceptRequest` 는 Chromium 이 만든 다른 스레드에서 불립니다. 그 안에서
+     * `WebView.getUrl()` 을 부르면 Android 17 에서 앱이 즉시 죽습니다. 그래서 화면 쪽에서
+     * 미리 적어 둔 주소 사본과, 요청에 붙은 Referer 만으로 가립니다. 둘 다 문자열이라
+     * 어느 스레드에서 읽어도 안전합니다.
+     */
+    fun isYouTubeRequestPage(pageUrlSnapshot: String, referer: String?): Boolean {
+        if (isYouTubeHost(hostOfUrl(pageUrlSnapshot))) return true
+        if (referer.isNullOrBlank()) return false
+        return isYouTubeHost(hostOfUrl(referer))
+    }
+
+    /**
      * A YouTube ad / ad-tracking request, kept apart from the normal blocklist so that the
      * video path can never be caught by it.
      */
@@ -382,10 +396,11 @@ object AdBlocker {
     fun canStripYouTubeAds(rawUrl: String): Boolean = isYouTubePlayerApi(rawUrl)
 
     /**
-     * 유튜브의 **페이지 문서**(HTML)인지 (v2.2.4, 요구사항 3).
+     * 유튜브의 **페이지 문서**(HTML)인지 (v2.2.4 → v2.3.4 정리).
      *
-     * 이 응답만 [YouTubePage] 가 대신 받아, 초기 재생 정보의 광고 자리를 지우고 광고 숨김
-     * CSS 를 `<head>` 앞에 넣은 뒤 돌려줍니다. 영상·목록·이미지 요청은 건드리지 않습니다.
+     * v2.2.4 때는 이 응답을 앱이 대신 받아 HTML 을 고쳤지만, v2.3.4 에서 그 방식을 걷어 냈습니다.
+     * 지금은 문서가 시작되는 0ms 에 거는 스크립트가 광고 정보를 지우며, 이 함수는 앱의 여기저기서
+     * "유튜브 재생 페이지인가"를 가리는 규칙으로 남아 있습니다. 영상·목록·이미지 요청은 건드리지 않습니다.
      */
     fun isYouTubePageDocument(rawUrl: String): Boolean {
         if (rawUrl.isEmpty()) return false

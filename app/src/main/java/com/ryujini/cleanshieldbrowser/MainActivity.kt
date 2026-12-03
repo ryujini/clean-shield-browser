@@ -24,6 +24,8 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.Parcel
+import android.os.Parcelable
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.text.InputType
@@ -64,8 +66,10 @@ import android.widget.Toast
 import android.view.animation.LinearInterpolator
 import androidx.webkit.ProxyConfig
 import androidx.webkit.ProxyController
+import androidx.webkit.ScriptHandler
 import androidx.webkit.WebSettingsCompat
 import androidx.webkit.WebViewAssetLoader
+import androidx.webkit.WebViewCompat
 import androidx.webkit.WebViewFeature
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -154,12 +158,6 @@ class MainActivity : Activity() {
 
     /** 설치 허용을 켜고 돌아왔을 때 이어서 물어볼 버전 (v2.2.4). */
     private var pendingUpdateVersion: String? = null
-
-    /**
-     * v2.2.4 (요구사항 3): 앱이 대신 받은 유튜브 HTML 로 화면을 그린 마지막 시각.
-     * 혹 화면이 안 뜨면 이 시간을 보고 "우리가 손댄 탓인지" 가려 잠시 기능을 꺼 둡니다.
-     */
-    private var ytPageRewrittenAt = 0L
 
     // ---------------------------------------------------------------- state
 
@@ -258,7 +256,22 @@ class MainActivity : Activity() {
     private var ttsToken = 0
 
     private val ttsReader by lazy { TtsReader(this) { handler.post { updateTtsButton() } } }
+
+    /**
+     * v2.3.4 (사용자 실기기 크래시 1): shouldInterceptRequest 는 Chromium 의 백그라운드 스레드
+     * (ThreadPoolForeg)에서 불립니다. 그 안에서 `webView.url`(WebView.getUrl) 같은 WebView 메서드를
+     * 부르면 Android 17 에서 RuntimeError 로 앱이 즉시 죽었습니다. 그래서 화면 쪽에서 주소가 바뀔
+     * 때마다 이 사본에 적어 두고, 백그라운드에서는 이 값만 읽습니다.
+     */
+    @Volatile
+    private var interceptorPageUrl: String = ""
+
     private var pageUrl: String = ""
+        set(value) {
+            field = value
+            interceptorPageUrl = value
+        }
+
     private var userAgentString: String = ""
 
     /** 주소창이 마지막으로 포커스를 잃은 시각. EN 버튼이 "방금 주소창에 입력했는지" 판단합니다. */
@@ -310,21 +323,34 @@ class MainActivity : Activity() {
     private var lastYtEndedAt = 0L
 
     /**
-     * v2.3.0 (요구사항 2): 대기열에서 영상을 열 때는 유튜브 HTML 손질을 **한 번 건너뜁니다.**
-     *
-     * 대기열 항목을 누르면 watch 주소를 새로 불러오는데, 그때 앱이 대신 받아 고친 HTML 이
-     * 유튜브의 첫 화면 스크립트와 어긋나면 **하얀 화면**(재생기 없음)만 남는 일이 있었습니다.
-     * 대기열로 넘어갈 때는 손대지 않은 원래 페이지를 받아 재생을 확실히 하고, 그 뒤로는
-     * 평소대로 광고를 미리 지웁니다.
+     * v2.3.4: 유튜브가 실행되기 직전(0ms)에 걸어 둔 스크립트 핸들. 탭을 닫거나 스위치를
+     * 끄면 [ScriptHandler.remove] 로 걷어 냅니다.
      */
-    private var skipYtRewriteUntil = 0L
+    private val ytDocumentScripts = HashMap<ShieldWebView, ScriptHandler>()
 
-    /** v2.3.0 (요구사항 2): 하얀 화면을 한 페이지에서 두 번 되풀이하지 않게 하는 표시. */
-    private var ytBlankRetried = false
+    // ---------------------------------------------------------------- 세로 영상 바 (v2.3.4)
 
-    private fun skipYtRewriteOnce(windowMs: Long = 15000L) {
-        skipYtRewriteUntil = System.currentTimeMillis() + windowMs
+    /** 세로 모드에서 영상이 재생 중일 때 화면 오른쪽 가운데에 뜨는 반투명 바. */
+    private var portraitBar: LinearLayout? = null
+    private var portraitPlayerButton: TextView? = null
+    private var portraitDownloadButton: TextView? = null
+
+    /** ✕ 나 다른 단추를 눌러 닫아 둔 영상·세션의 열쇠. */
+    private var portraitBarDismissedKey: String? = null
+
+    /** 2초마다 영상이 재생 중인지 살펴보는 시계. */
+    private val portraitBarWatch = object : Runnable {
+        override fun run() {
+            try {
+                checkPortraitVideoBar()
+            } catch (t: Throwable) {
+            }
+            handler.postDelayed(this, PORTRAIT_BAR_POLL_MS)
+        }
     }
+
+    /** 앱이 화면에 떠 있는 동안에만 영상 바를 살핍니다 (배터리). */
+    private var appResumed = false
 
     /** ⬇ 영상 다운로드 창 (v2.1.8: 📁 다운로드 목록 열기 때 함께 닫습니다). */
     private var videoSheetDialog: AlertDialog? = null
@@ -389,12 +415,21 @@ class MainActivity : Activity() {
         if (sniBypassOn) applySniBypass(true, false)
         handler.post(sleepTicker)
         loadTrendingIfNeeded()
+        // v2.3.4: 세로 영상 플로팅 바 감시를 켭니다(2초마다 영상이 재생 중인지 살펴봄).
+        handler.postDelayed(portraitBarWatch, PORTRAIT_BAR_POLL_MS)
 
         if (savedInstanceState != null && !reloadHomeOnCreate) {
             // v1.8.0: 여러 탭이면 탭을 먼저 되살려 지금 탭을 정한 뒤, 그 탭에 WebView 상태를 복원합니다.
             // (그래야 화면을 다시 만들 때 지금 보던 탭이 제자리에 돌아옵니다.)
+            // v2.3.4 (사용자 실기기 크래시 2): WebView 상태가 너무 커서(Binder 한도 초과)
+            // 저장 단계에서 걷어 냈다면, 같은 상태를 복원하려 들지 않고 적어 둔 주소로 다시 엽니다.
             restoreTabs(savedInstanceState)
-            webView.restoreState(savedInstanceState)
+            val pruned = try {
+                savedInstanceState.getBoolean(KEY_WEBVIEW_STATE_PRUNED, false)
+            } catch (t: Throwable) {
+                false
+            }
+            if (pruned) loadSavedActiveTab(savedInstanceState) else webView.restoreState(savedInstanceState)
         } else {
             // 테마·글꼴·글자 크기를 바꾸러 화면을 새로 만들었고 그때 첫 화면을 보고 있었다면,
             // 예전 HTML 이 되살아나지 않게 새 설정으로 첫 화면을 다시 그립니다 (v1.7.0).
@@ -486,7 +521,19 @@ class MainActivity : Activity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        webView.saveState(outState)
+        // v2.3.4 (사용자 실기기 크래시 2): WebView 의 내비게이션·SPA 상태(`WEBVIEW_CHROMIUM_STATE`)는
+        // 유튜브·OTT 에서 700KB 를 넘습니다. 화면 상태(Bundle)는 Binder(1MB 남짓)로 시스템에
+        // 넘어가는데, 이 상태가 그 한도를 넘기면 TransactionTooLargeException 으로 앱이 죽습니다.
+        // 상태가 작을 때(보던 자리 그대로 복원)는 그대로 두고, 커지면 통째로 걷어 낸 뒤
+        // 아래에 적어 둔 탭 주소로 다시 열게 합니다.
+        try {
+            webView.saveState(outState)
+        } catch (t: Throwable) {
+        }
+        if (savedStateSizeBytes(outState) > MAX_SAVED_STATE_BYTES) {
+            removeWebViewState(outState)
+            outState.putBoolean(KEY_WEBVIEW_STATE_PRUNED, true)
+        }
         // v1.8.0: 열려 있던 다른 탭의 주소도 적어 두었다가 화면을 다시 만들 때 되살립니다.
         try {
             val urls = JSONArray()
@@ -499,8 +546,79 @@ class MainActivity : Activity() {
         saveTabSession()
     }
 
+    /**
+     * 화면 상태(Bundle)의 크기를 메모리 안에서만 재어 봅니다.
+     * Binder 로 넘기기 전에 미리 알아, 한도(1MB 남짓)를 넘길 상태를 걸러 내기 위한 것입니다.
+     */
+    private fun savedStateSizeBytes(state: Bundle): Int {
+        val parcel = Parcel.obtain()
+        return try {
+            parcel.writeBundle(state)
+            parcel.dataSize()
+        } catch (t: Throwable) {
+            0
+        } finally {
+            try {
+                parcel.recycle()
+            } catch (t: Throwable) {
+            }
+        }
+    }
+
+    /**
+     * v2.3.4: 화면 상태에서 WebView 의 거대한 상태(`WEBVIEW_CHROMIUM_STATE`)를 걷어 냅니다.
+     * 걷어 낸 뒤에는 [loadSavedActiveTab] 이 적어 둔 주소로 지금 탭을 다시 엽니다.
+     */
+    private fun removeWebViewState(state: Bundle) {
+        try {
+            for (key in ArrayList(state.keySet())) {
+                if (isWebViewStateKey(key)) state.remove(key)
+            }
+            val hierarchy = state.getSparseArray<Parcelable>("android:viewHierarchyState")
+            if (hierarchy != null) {
+                var i = hierarchy.size() - 1
+                while (i >= 0) {
+                    val value = hierarchy.valueAt(i)
+                    if (value is Bundle && value.keySet().any { isWebViewStateKey(it) }) {
+                        hierarchy.removeAt(i)
+                    }
+                    i--
+                }
+            }
+        } catch (t: Throwable) {
+        }
+    }
+
+    private fun isWebViewStateKey(key: String): Boolean {
+        return key.contains("WEBVIEW", ignoreCase = true) || key.contains("CHROMIUM", ignoreCase = true)
+    }
+
+    /** WebView 상태를 걷어 냈을 때, 적어 둔 주소로 지금 탭을 다시 엽니다 (v2.3.4). */
+    private fun loadSavedActiveTab(state: Bundle) {
+        val raw = try {
+            state.getString("tab_urls") ?: ""
+        } catch (t: Throwable) {
+            ""
+        }
+        val urls = try {
+            JSONArray(raw)
+        } catch (t: Throwable) {
+            null
+        }
+        val url = if (urls != null && activeIndex in 0 until urls.length()) urls.optString(activeIndex) else ""
+        val tab = activeTabOrNull() ?: return
+        if (url.isBlank() || url.startsWith("data:") || url.startsWith(START_ORIGIN)) {
+            tab.loadDataWithBaseURL(START_ORIGIN, homeHtml(), "text/html", "UTF-8", null)
+        } else {
+            tab.loadUrl(url)
+        }
+    }
+
     override fun onPause() {
         super.onPause()
+        appResumed = false
+        // v2.3.4: 화면이 내려가면 세로 영상 바는 감춥니다(올라오면 2초 안에 다시 살펴봅니다).
+        hidePortraitVideoBar()
         // v2.2.2 (요구사항 5): 화면이 내려가면 방향 감지를 꺼 둡니다(배터리).
         handler.removeCallbacks(rotateEnterFullscreenCheck)
         try {
@@ -544,6 +662,7 @@ class MainActivity : Activity() {
 
     override fun onResume() {
         super.onResume()
+        appResumed = true
         // v2.2.2 (요구사항 5): 앱이 화면에 있는 동안 방향을 지켜봅니다.
         // (웹 화면에서 세로 → 가로로 돌리면 재생 중인 영상을 전체화면에 넣습니다)
         if (fullscreenHolder == null) rotateToFullscreenGuard.start()
@@ -571,6 +690,10 @@ class MainActivity : Activity() {
         handler.removeCallbacks(sleepTicker)
         handler.removeCallbacks(fullscreenWatch)
         handler.removeCallbacks(fullscreenSkipHide)
+        // v2.3.4: 세로 영상 바 감시를 멈춥니다.
+        handler.removeCallbacks(portraitBarWatch)
+        // v2.3.4: 탭마다 걸어 둔 유튜브 문서 시작 스크립트를 걷어 냅니다.
+        for (tab in tabs) removeYouTubeDocumentScripts(tab)
         // v2.2.4: 업데이트 완료를 앱 화면으로 넘기던 통로와 영상 상태 확인을 정리합니다.
         Updater.listener = null
         // v2.3.1: VPN 서버 감시와 창 상태 알림을 정리합니다. (터널 자체는 엔진이 계속 돌립니다.)
@@ -1600,6 +1723,12 @@ class MainActivity : Activity() {
                 ViewGroup.LayoutParams.MATCH_PARENT
             )
             setBackgroundColor(if (Skin.dark(this@MainActivity)) 0xFF0F1218.toInt() else Color.WHITE)
+            // v2.3.4 (사용자 실기기 크래시 2): WebView 의 내비게이션·SPA 상태(`WEBVIEW_CHROMIUM_STATE`)는
+            // 유튜브·OTT 에서 700KB 넘게 불어나, Activity 상태(Bundle)에 담겨 Binder 로 넘어갈 때
+            // TransactionTooLargeException 으로 앱이 죽었습니다. 열어 둔 탭 주소는 앱이 직접 적어
+            // 두므로, 뷰 계층의 자동 상태 저장은 꺼 둡니다.
+            isSaveEnabled = false
+            isSaveFromParentEnabled = false
             keepPlayingInBackground = { (backgroundPlayOn && isYouTubePage()) || sleepRemainingMs() > 0 }
             visibility = if (visible) View.VISIBLE else View.GONE
             // v2.0.0 (요청 11): 이 탭을 위아래로 스크롤하면 주소창·하단 바를 숨기거나 보여 줍니다.
@@ -1695,6 +1824,10 @@ class MainActivity : Activity() {
                 if (ok) toast("파일을 내려받기 시작했어요") else toast("다운로드를 시작하지 못했어요")
             }
         }
+
+        // v2.3.4 (사용자 지시): 유튜브 스크립트가 실행되기 전(0ms)에 광고 정보를 지우는 스크립트를
+        // 이 탭에 걸어 둡니다. 스위치가 꺼져 있으면 아무것도 걸지 않습니다.
+        installYouTubeDocumentScripts(target)
     }
 
     /** 탭 단추에 지금 탭 개수를 보여 줍니다. */
@@ -1828,6 +1961,8 @@ class MainActivity : Activity() {
         // v2.1.6: 닫은 탭의 제목·주소 기억은 지웁니다.
         tabTitles.remove(closing)
         tabUrls.remove(closing)
+        // v2.3.4: 닫은 탭에 걸어 둔 문서 시작 스크립트도 함께 걷어 냅니다.
+        removeYouTubeDocumentScripts(closing)
         try {
             contentHolder.removeView(closing)
         } catch (t: Throwable) {
@@ -2237,6 +2372,23 @@ class MainActivity : Activity() {
     private inner class BrowserClient : WebViewClient() {
 
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
+            // v2.3.4 (사용자 실기기 크래시 1): 이 함수는 Chromium 이 백그라운드 스레드(ThreadPoolForeg)
+            // 에서 부릅니다. 여기서 WebView 메서드(getUrl 등)를 부르면 Android 17 에서
+            // `RuntimeException: A WebView method was called on thread 'ThreadPoolForeg'` 로 앱이 죽습니다.
+            // 판단에 필요한 값은 화면 쪽이 적어 둔 스레드 안전한 사본만 쓰고, 그래도 무슨 일이
+            // 생기면 페이지가 평소처럼 열리도록 한 번 더 감싸 둡니다.
+            return try {
+                interceptRequest(view, request)
+            } catch (t: Throwable) {
+                null
+            }
+        }
+
+        /**
+         * [shouldInterceptRequest] 의 본체.
+         * **이 안에서는 WebView 메서드를 절대 부르지 않습니다** (v2.3.4).
+         */
+        private fun interceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
             if (request == null) return null
             val url = request.url?.toString() ?: return null
             // v2.3.0 (공통 요구사항 1): 외부 인터넷 연결이 꺼져 있으면 밖으로 나가는 요청을
@@ -2279,11 +2431,11 @@ class MainActivity : Activity() {
                 countBlocked("ad")
                 return blockedResponse()
             }
-            // v2.3.3: 유튜브 광고 차단 스위치가 꺼져 있으면, 일반 광고 차단이 켜져 있어도
-            // 유튜브가 광고를 불러오는 Google 광고 서버는 막지 않습니다(두 스위치 독립).
-            // 팝업·납치 창 같은 다른 광고는 그대로 막습니다.
+            // v2.3.4: 유튜브 광고 차단은 HTML 을 다시 받아 고치던 방식을 걷어 냈습니다
+            // (사용자 지시). 이제 문서가 시작되는 0ms 에 [Scripts.YOUTUBE_AD_HOOK] 를 걸어
+            // 광고 정보를 지우므로, 여기서는 요청을 가로채지 않습니다(페이지가 빠르게 열림).
             val youtubeAdsAllowed = !ytAdBlockOn &&
-                (isYouTubePage() || AdBlocker.isYouTubeAdServer(url))
+                (isYouTubeRequestPage(request) || AdBlocker.isYouTubeAdServer(url))
             if (AdBlocker.isBlocked(url, adBlockOn, keepYouTubeAds = youtubeAdsAllowed)) {
                 countBlocked("ad")
                 return blockedResponse()
@@ -2292,23 +2444,7 @@ class MainActivity : Activity() {
                 countBlocked("ad")
                 return blockedResponse()
             }
-            // v2.2.4 (요구사항 3): 유튜브 재생 페이지 문서는 앱이 대신 받아, 초기 재생 정보의
-            // 광고 자리를 지우고 광고 숨김 CSS 를 <head> 앞에 넣은 뒤 돌려줍니다.
-            // 실패하면 null 이라 WebView 가 평소처럼 직접 받습니다(페이지가 안 열리는 일 없음).
-            if (YouTubePage.shouldServe(
-                    url,
-                    method,
-                    request.isForMainFrame,
-                    ytAdBlockOn && !YouTubePage.isDisabled(this@MainActivity) &&
-                    System.currentTimeMillis() > skipYtRewriteUntil
-                )
-            ) {
-                val rewritten = YouTubePage.fetch(url, userAgentString, YouTubePage.cookieFor(url))
-                if (rewritten != null) {
-                    ytPageRewrittenAt = System.currentTimeMillis()
-                    return rewritten
-                }
-            }
+            // v2.3.4: (예전에 있던 유튜브 HTML 재요청·재작성 통로는 이 자리에서 걷어 냈습니다.)
             if (adBlockOn && isActiveView(view)) {
                 val genAtRequest = (view as? ShieldWebView)?.pageGen ?: 0L
                 if (VideoRegistry.detectNetwork(url) && isStillCurrent(view, genAtRequest)) {
@@ -2345,18 +2481,23 @@ class MainActivity : Activity() {
                 if (!url.isNullOrBlank()) tabUrls[it] = url
             }
             // v2.2.3 (요구사항 2): 유튜브 광고 0초. 유튜브 스크립트가 재생 정보를 받아 가기
-            // 전에 fetch·XMLHttpRequest·ytInitialPlayerResponse 문을 잠급니다. 배경 탭에도
+            // 전에 문을 잠급니다(fetch·XMLHttpRequest·JSON.parse·ytInitialPlayerResponse). 배경 탭에도
             // 넣어야 탭을 바꿔 바로 재생할 때도 광고가 붙지 않으므로 아래 isActiveView 검사보다
             // 앞에 둡니다.
-            // v2.3.0 (요구사항 2): 새 페이지마다 "하얀 화면 되불러오기"를 한 번만 하도록 풉니다.
-            ytBlankRetried = false
+            // v2.3.4: 새 페이지로 가면 세로 영상 바를 곧바로 닫습니다(2초 기다리지 않게).
+            hidePortraitVideoBar()
             if (ytAdBlockOn && view != null && url != null &&
                 AdBlocker.isYouTubeHost(AdBlocker.hostOfUrl(url))
             ) {
                 try {
-                    view.evaluateJavascript(Scripts.YOUTUBE_AD_HOOK, null)
+                    // v2.3.4 (사용자 지시): 유튜브 스크립트보다 먼저(0ms) 걸어 광고 정보를 지웁니다.
+                    // 문서 시작 스크립트를 지원하는 WebView 에서는 이미 걸려 있으므로,
+                    // 지원하지 않는 기기에서만 여기서 예전처럼 넣습니다.
+                    if (!ytDocumentStartSupported()) {
+                        view.evaluateJavascript(Scripts.YOUTUBE_AD_HOOK, null)
+                    }
                     // v2.2.4 (요구사항 3): 광고 숨김 CSS 를 첫 페인트 전에 심습니다.
-                    // (HTML 응답을 못 고쳤을 때도 광고가 번쩍이지 않게 하는 두 번째 방어)
+                    // (문서 시작 스크립트로도 넣지만, 목록·배너가 나중에 그려질 때를 대비합니다.)
                     view.evaluateJavascript(Scripts.YOUTUBE_EARLY_STYLE, null)
                     // v2.3.1 (요구사항 2): 첫 영상에서 광고가 "잠깐 멈춰 있다 넘어가던" 문제.
                     // 예전에는 광고를 끝으로 밀어 넘기는 감시(tick)가 onPageFinished 뒤에야 시작돼,
@@ -2424,30 +2565,6 @@ class MainActivity : Activity() {
             // v2.1.6: 페이지가 열릴 때마다 지금 탭 주소를 적어 둡니다.
             saveTabSession()
             applyYadongGateCookie(pageUrl)
-            // v2.3.0 (요구사항 2): 유튜브 화면이 **하얗게** 남는 경우(영상 요소도, 글도 없는 상태)를
-            // 2.5초 뒤에 살펴, 그때는 HTML 손질을 끄고 한 번 다시 불러옵니다.
-            val checkedUrl = pageUrl
-            handler.postDelayed({
-                if (isFinishing || isDestroyed || ytBlankRetried) return@postDelayed
-                if (!AdBlocker.isYouTubePageDocument(checkedUrl)) return@postDelayed
-                // 앱이 HTML 을 고친 지 오래됐으면(30초) 이 문제와 상관없으므로 그냥 둡니다.
-                if (System.currentTimeMillis() - ytPageRewrittenAt > 30_000L) return@postDelayed
-                val target = activeTabOrNull() ?: return@postDelayed
-                target.evaluateJavascript(
-                    "(function(){try{var v=document.querySelector('video');" +
-                        "var b=document.body;var t=b?b.innerText.trim():'';" +
-                        "return v?'V':(t.length>60?'T':'B');}catch(e){return 'B';}})();"
-                ) { raw ->
-                    if (decodeJsString(raw) == "B" && !ytBlankRetried) {
-                        ytBlankRetried = true
-                        skipYtRewriteOnce(120_000L)
-                        try {
-                            target.reload()
-                        } catch (t: Throwable) {
-                        }
-                    }
-                }
-            }, 2500L)
         }
 
         /**
@@ -2476,24 +2593,9 @@ class MainActivity : Activity() {
             super.onReceivedError(view, request, error)
             if (request == null || !request.isForMainFrame) return
             if (!isActiveView(view)) return
-            // v2.2.4 (요구사항 3): 앱이 대신 받은 유튜브 HTML 로 화면이 안 뜨면, 이 기능을 잠시
-            // 꺼 두고 다시 받습니다(그때는 WebView 가 평소처럼 직접 받습니다). 페이지 하나 때문에
-            // 유튜브를 못 보는 일은 없어야 합니다.
-            val failed = request.url?.toString() ?: ""
-            if (AdBlocker.isYouTubePageDocument(failed) &&
-                // 이미 꺼 두었으면 되풀이하지 않습니다(무한 다시 불러오기 방지).
-                !YouTubePage.isDisabled(this@MainActivity) &&
-                System.currentTimeMillis() - ytPageRewrittenAt < 30_000L
-            ) {
-                YouTubePage.disableForAWhile(this@MainActivity)
-                this@MainActivity.toast("유튜브 화면을 다시 불러올게요")
-                try {
-                    view?.reload()
-                } catch (t: Throwable) {
-                }
-                return
-            }
-            fallBackToHttp(failed)
+            // v2.3.4 (사용자 지시): 앱이 유튜브 HTML 을 대신 받아 고치던 방식을 걷어 냈으므로,
+            // 화면이 안 뜰 때 HTML 손질을 잠시 끄고 다시 불러오던 처리도 함께 없앴습니다.
+            fallBackToHttp(request.url?.toString() ?: "")
         }
 
         override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
@@ -2593,6 +2695,8 @@ class MainActivity : Activity() {
             })
             holder.bindVideo(view)
             fullscreenHolder = holder
+            // v2.3.4: 전체 화면에서는 세로 영상 바를 보이지 않게 합니다.
+            hidePortraitVideoBar()
             contentHolder.addView(
                 holder,
                 FrameLayout.LayoutParams(
@@ -2934,6 +3038,8 @@ class MainActivity : Activity() {
     /** 영상만 보는 동안 앱의 위·아래 바를 숨기고, 빠져나올 ✕ 단추를 둡니다 (v2.2.2). */
     private fun showCinemaChrome() {
         cinemaChromeShown = true
+        // v2.3.4: 꽉 찬 화면에서도 세로 영상 바는 감춥니다.
+        hidePortraitVideoBar()
         applyCinemaBackdrop()
         try {
             topBar.visibility = View.GONE
@@ -4353,6 +4459,62 @@ class MainActivity : Activity() {
         return AdBlocker.isYouTubeHost(host)
     }
 
+    /**
+     * v2.3.4 (사용자 실기기 크래시 1): `shouldInterceptRequest`(백그라운드 스레드)에서 쓰는 판별.
+     * WebView 를 건드리지 않고 화면이 적어 둔 주소 사본과 요청 Referer 만 봅니다.
+     */
+    private fun isYouTubeRequestPage(request: WebResourceRequest?): Boolean {
+        val referer = try {
+            request?.requestHeaders?.get("Referer")
+        } catch (t: Throwable) {
+            null
+        }
+        return AdBlocker.isYouTubeRequestPage(interceptorPageUrl, referer)
+    }
+
+    /**
+     * 문서 시작 스크립트(`WebViewCompat.addDocumentStartJavaScript`)를 쓸 수 있는 WebView 인지.
+     * Chromium 105 이상에서만 쓸 수 있어, 아니면 `onPageStarted` 에서 넣는 예전 길로 갑니다.
+     */
+    private fun ytDocumentStartSupported(): Boolean {
+        return try {
+            WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)
+        } catch (t: Throwable) {
+            false
+        }
+    }
+
+    /**
+     * v2.3.4 (사용자 지시): 유튜브 스크립트가 **실행되기 직전(0ms)** 에 광고 정보를 지우는 스크립트를
+     * 탭마다 걸어 둡니다. 이렇게 하면 광고가 붙기 전에 재생 정보가 비어 있어, 광고가 1~2초
+     * 멈춰 선 화면이 보였다가 넘어가는 일이 없습니다.
+     *
+     * `유튜브 광고 차단` 스위치가 꺼져 있으면 핸들을 걸지 않고(또는 걷어 내) **아무것도 하지 않습니다.**
+     * 첫 영상이든 탭 안에서 갈아탄 두 번째·세 번째 영상이든 광고 JSON·광고 서버를 건드리지 않습니다.
+     */
+    private fun installYouTubeDocumentScripts(tab: ShieldWebView) {
+        removeYouTubeDocumentScripts(tab)
+        if (!ytAdBlockOn) return
+        if (!ytDocumentStartSupported()) return
+        try {
+            val handler = WebViewCompat.addDocumentStartJavaScript(
+                tab,
+                Scripts.YOUTUBE_AD_HOOK,
+                setOf("*")
+            )
+            ytDocumentScripts[tab] = handler
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 탭에 걸어 둔 문서 시작 스크립트를 걷어 냅니다 (스위치를 끄거나 탭을 닫을 때). */
+    private fun removeYouTubeDocumentScripts(tab: ShieldWebView) {
+        try {
+            ytDocumentScripts.remove(tab)?.remove()
+        } catch (t: Throwable) {
+        }
+    }
+
     // ---------------------------------------------------------------- https · downloads
 
     /** 🔒 / ⚠ beside the address bar, reflecting how the page is actually connected. */
@@ -5610,6 +5772,9 @@ class MainActivity : Activity() {
         addSwitch("유튜브 광고 차단 · 자동 건너뛰기", ytAdBlockOn, null) { on ->
             ytAdBlockOn = on
             save("ytadblock", on)
+            // v2.3.4 (사용자 지시): 스위치를 켜고 끄면 문서 시작 스크립트를 곧바로 겁니다/걷어 냅니다.
+            // 끄면 광고 JSON·광고 서버를 하나도 건드리지 않습니다(탭 안에서 갈아탄 영상 포함).
+            for (tab in tabs) installYouTubeDocumentScripts(tab)
             if (isYouTubePage()) webView.reload()
         }
         addSwitch("유튜브 백그라운드 재생", backgroundPlayOn, "화면을 꺼도 소리가 이어집니다") { on ->
@@ -7450,7 +7615,6 @@ class MainActivity : Activity() {
         updateYtQueueButton()
         closeYtQueueSheet()
         pendingYtAutoplay = entry.videoId
-        skipYtRewriteOnce()
         allowedOnce.add(entry.url)
         // 전체 화면으로 보던 중이면 먼저 전체 화면을 닫고 넘어갑니다(검은 화면이 남지 않게).
         if (fullscreenHolder != null) exitFullscreen()
@@ -7483,7 +7647,6 @@ class MainActivity : Activity() {
         saveYtQueue()
         updateYtQueueButton()
         pendingYtAutoplay = next.videoId
-        skipYtRewriteOnce()
         allowedOnce.add(next.url)
         // 전체 화면으로 보던 중이면 먼저 전체 화면을 닫고 넘어갑니다.
         if (fullscreenHolder != null) exitFullscreen()
@@ -7683,6 +7846,221 @@ class MainActivity : Activity() {
                 if (ok) toast("다운로드를 시작했어요. 다운로드 탐색기에서 볼 수 있어요")
                 else toast("다운로드를 시작하지 못했어요")
             }
+        }
+    }
+
+    // ---------------------------------------------------------------- 세로 영상 플로팅 바 (v2.3.4)
+
+    /**
+     * v2.3.4 (사용자 지시): 세로 모드에서 영상이 재생 중이면 화면 오른쪽 가운데에 반투명한 바를
+     * 띄웁니다. 단추는 다섯 개 — 전체 화면·꽉 찬 화면·내장 플레이어·다운로드·닫기.
+     *
+     * 2초마다([portraitBarWatch]) "지금 영상이 재생 중인가" 만 살짝 묻고, 조건이 맞을 때만 바를
+     * 보입니다. 페이지에 물어볼 수 없는 cross-origin iframe(tvmon 등)은 StreamProbe·영상 감지가
+     * 잡아 둔 스트림이 있는지로 대신 가립니다.
+     */
+    private fun checkPortraitVideoBar() {
+        if (!this::contentHolder.isInitialized || isFinishing || !appResumed) {
+            hidePortraitVideoBar()
+            return
+        }
+        val portrait = try {
+            resources.configuration.orientation == android.content.res.Configuration.ORIENTATION_PORTRAIT
+        } catch (t: Throwable) {
+            false
+        }
+        if (!PortraitVideoBar.eligible(
+                portrait = portrait,
+                onHomePage = isHomePage(),
+                fullscreen = fullscreenHolder != null || customView != null,
+                cinema = cinemaMode,
+                playerOpen = VideoPlayerDialog.active != null
+            )
+        ) {
+            hidePortraitVideoBar()
+            return
+        }
+        if (PortraitVideoBar.isDismissed(portraitBarDismissedKey, pageUrl, primaryStream()?.url)) {
+            hidePortraitVideoBar()
+            return
+        }
+        // 이미 영상 스트림이 잡혀 있으면(티비몬처럼 cross-origin 재생기) 페이지에 물어볼 필요 없이 뜨립니다.
+        if (primaryStream() != null) {
+            showPortraitVideoBar()
+            return
+        }
+        val tab = activeTabOrNull() ?: return
+        val askedKey = PortraitVideoBar.key(pageUrl, primaryStream()?.url)
+        try {
+            tab.evaluateJavascript(Scripts.PORTRAIT_VIDEO_PLAYING) { raw ->
+                // 대답이 늦게 와도 그사이 화면이 바뀌었으면 버립니다.
+                if (isFinishing || PortraitVideoBar.key(pageUrl, primaryStream()?.url) != askedKey) {
+                    return@evaluateJavascript
+                }
+                val playing = decodeJsString(raw) == "P"
+                if (PortraitVideoBar.shouldShow(playing, primaryStream() != null)) {
+                    showPortraitVideoBar()
+                } else {
+                    hidePortraitVideoBar()
+                }
+            }
+        } catch (t: Throwable) {
+            if (primaryStream() != null) showPortraitVideoBar() else hidePortraitVideoBar()
+        }
+    }
+
+    /** 지금 페이지에서 잡힌 첫 영상 (다운로드·재생에 쓸 대상). */
+    private fun primaryStream(): VideoRegistry.Item? = VideoRegistry.snapshot().firstOrNull()
+
+    /** 내장 플레이어로 바로 틀 수 있는 한 파일짜리 영상(MP4·WEBM) 인지. */
+    private fun playableStream(item: VideoRegistry.Item?): Boolean {
+        if (item == null) return false
+        return item.kind == VideoRegistry.Kind.MP4 || item.kind == VideoRegistry.Kind.WEBM
+    }
+
+    /** 영상 플로팅 바를 만들어 보입니다 (없으면 이때 한 번 만듭니다). */
+    private fun showPortraitVideoBar() {
+        val bar = ensurePortraitBar() ?: return
+        val item = primaryStream()
+        val canPlay = playableStream(item)
+        val canDownload = item != null
+        portraitPlayerButton?.let {
+            setBarActionEnabled(it, PortraitVideoBar.enabled(PortraitVideoBar.Action.PLAYER, canPlay, canDownload))
+        }
+        portraitDownloadButton?.let {
+            setBarActionEnabled(it, PortraitVideoBar.enabled(PortraitVideoBar.Action.DOWNLOAD, canPlay, canDownload))
+        }
+        try {
+            if (bar.visibility != View.VISIBLE) bar.visibility = View.VISIBLE
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 바를 화면에서 감춥니다(기억은 하지 않음). */
+    private fun hidePortraitVideoBar() {
+        try {
+            portraitBar?.visibility = View.GONE
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 바를 만들고 contentHolder 오른쪽 가운데에 답니다. 처음 한 번만 만듭니다. */
+    private fun ensurePortraitBar(): LinearLayout? {
+        if (!this::contentHolder.isInitialized) return null
+        portraitBar?.let { return it }
+        val bar = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            gravity = Gravity.CENTER_HORIZONTAL
+            // 반투명(검정 60%) 바탕. 영상 위에 올라가도 뒤가 비칩니다.
+            background = Skin.rounded(0x99101010.toInt(), 22, this@MainActivity)
+            setPadding(dp(3), dp(4), dp(3), dp(4))
+            elevation = dp(6).toFloat()
+        }
+        for (action in PortraitVideoBar.ACTIONS) {
+            val button = barButton(action)
+            bar.addView(button)
+            when (action) {
+                PortraitVideoBar.Action.PLAYER -> portraitPlayerButton = button
+                PortraitVideoBar.Action.DOWNLOAD -> portraitDownloadButton = button
+                else -> {
+                }
+            }
+        }
+        try {
+            contentHolder.addView(
+                bar,
+                FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT,
+                    Gravity.END or Gravity.CENTER_VERTICAL
+                ).apply { rightMargin = dp(8) }
+            )
+        } catch (t: Throwable) {
+            return null
+        }
+        portraitBar = bar
+        return bar
+    }
+
+    private fun barButton(action: PortraitVideoBar.Action): TextView {
+        return TextView(this).apply {
+            text = action.glyph
+            contentDescription = action.label
+            textSize = 17f
+            setTextColor(Color.WHITE)
+            gravity = Gravity.CENTER
+            isClickable = true
+            setPadding(dp(4), dp(6), dp(4), dp(6))
+            layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { topMargin = dp(1) }
+            setOnClickListener { onPortraitBarTap(action) }
+        }
+    }
+
+    /** 못 누르는 단추(잡힌 스트림이 없는 내장 플레이어·다운로드)는 흐리게 두고 눌리지 않게 합니다. */
+    private fun setBarActionEnabled(button: TextView, enabled: Boolean) {
+        try {
+            button.isEnabled = enabled
+            button.isClickable = enabled
+            button.alpha = if (enabled) 1f else 0.35f
+        } catch (t: Throwable) {
+        }
+    }
+
+    /**
+     * 바의 단추를 눌렀을 때. **어느 단추든 실행한 뒤에는 바가 바로 사라지고**, 그 영상에서는
+     * 다시 뜨지 않습니다(✕ 도 같음). 새 페이지·다른 영상으로 가면 열쇠가 달라져 다시 뜨니다.
+     */
+    private fun onPortraitBarTap(action: PortraitVideoBar.Action) {
+        val item = primaryStream()
+        portraitBarDismissedKey = PortraitVideoBar.key(pageUrl, item?.url)
+        hidePortraitVideoBar()
+        when (action) {
+            PortraitVideoBar.Action.FULLSCREEN -> requestFullscreenFromBar()
+            PortraitVideoBar.Action.CINEMA -> enterCinemaMode()
+            PortraitVideoBar.Action.PLAYER -> if (item != null) openStreamInPlayer(item)
+            PortraitVideoBar.Action.DOWNLOAD -> if (item != null) downloadItem(item)
+            PortraitVideoBar.Action.CLOSE -> Unit
+        }
+    }
+
+    /** 바의 ⛶ — 지금 재생 중인 영상에 페이지 전체화면을 청합니다. */
+    private fun requestFullscreenFromBar() {
+        if (fullscreenHolder != null || customView != null || cinemaMode) return
+        val tab = activeTabOrNull() ?: return
+        try {
+            tab.evaluateJavascript(Scripts.AUTO_FULLSCREEN) { raw ->
+                if (decodeJsString(raw) != "A") return@evaluateJavascript
+                // 광고 중에는 광고를 키우지 않습니다(본 영상이 시작된 뒤 다시 누르면 됩니다).
+                toast("광고가 재생 중이에요. 본 영상이 시작된 뒤 다시 눌러 주세요")
+            }
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 바의 ▶ — 페이지에서 잡힌 스트림을 앱 안 재생 창으로 열니다(Referer·Cookie 동봉). */
+    private fun openStreamInPlayer(item: VideoRegistry.Item) {
+        val headers = HashMap<String, String>()
+        if (pageUrl.isNotBlank()) headers["Referer"] = pageUrl
+        if (userAgentString.isNotBlank()) headers["User-Agent"] = userAgentString
+        val cookie = try {
+            CookieManager.getInstance().getCookie(item.url)
+        } catch (t: Throwable) {
+            null
+        }
+        if (!cookie.isNullOrBlank()) headers["Cookie"] = cookie
+        try {
+            val player = VideoPlayerDialog(
+                this,
+                shortHost(item.url),
+                Uri.parse(item.url),
+                // 네트워크 영상은 최근 본 영상 목록에 넣지 않습니다(재생할 때마다 주소가 달라집니다).
+                recordRecent = false,
+                headers = headers
+            )
+            player.onRecord = { rect -> startFocusRecording(rect) }
+            player.show()
+        } catch (t: Throwable) {
+            toast("영상을 열지 못했어요")
         }
     }
 
@@ -8455,6 +8833,19 @@ class MainActivity : Activity() {
 
         /** v2.3.2: 광고 뒤 다시 시도하는 간격(본 영상이 시작되면 바로 잡힐 만큼 짧게). */
         private const val CINEMA_AD_RETRY_MS = 1_000L
+
+        /** v2.3.4: 세로 영상 플로팅 바가 "재생 중인가"를 살피는 간격. */
+        private const val PORTRAIT_BAR_POLL_MS = 2_000L
+
+        /**
+         * v2.3.4: 화면 상태를 이 크기(바이트)보다 키우지 않습니다.
+         * Activity 상태는 Binder 로 시스템에 넘어가고 그 한도가 1MB 남짓이라, 그 절반을 넘으면
+         * WebView 의 거대한 상태를 걷어 냅니다.
+         */
+        private const val MAX_SAVED_STATE_BYTES = 500_000
+
+        /** v2.3.4: 화면 상태에서 WebView 상태를 걷어 냈다는 표시(복원할 때 주소로 다시 엽니다). */
+        private const val KEY_WEBVIEW_STATE_PRUNED = "webview_state_pruned"
 
         /** v2.1.7: 화면 녹화를 할 때 앱 소리까지 담으려고 묻는 마이크 권한 번호. */
         private const val REQ_RECORD_AUDIO = 1060
