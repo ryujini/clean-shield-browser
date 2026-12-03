@@ -1606,30 +1606,6 @@ window.__csTtsExtract = function(){
         "if(v&&v.videoWidth>0&&v.videoHeight>0)return v.videoWidth+'x'+v.videoHeight;return '';}" +
         "catch(e){return '';}})();"
 
-    /**
-     * v2.3.4 (사용자 지시): 세로 모드 영상 플로팅 바 — 지금 페이지에서 영상이 **실제로 재생 중**인지.
-     *
-     * 재생 중이면 'P', 유튜브 광고가 재생 중이면 'A', 아니면 빈 문자열입니다.
-     * 2초마다 부르므로 **가볍게** 작성합니다: 문서와 같은 출처 iframe 안의 `<video>` 만 곧바로 봅니다
-     * (shadowRoot 를 전부 훑는 [CS_VIDEOS_JS] 는 무거워서 쓰지 않습니다). cross-origin iframe
-     * (tvmon 같은 사이트의 재생기)은 읽을 수 없어 빈 문자열이 되고, 그런 페이지는 앱이
-     * StreamProbe·영상 감지로 잡아 둔 스트림(VideoRegistry)으로 대신 판단합니다.
-     */
-    val PORTRAIT_VIDEO_PLAYING = "(function(){try{" + CS_AD_JS +
-        "if(csAdShowing())return 'A';" +
-        "var docs=[document];" +
-        "try{var fr=document.querySelectorAll('iframe,frame');" +
-        "for(var f=0;f<fr.length&&f<20;f++){var d=null;" +
-        "try{d=fr[f].contentDocument;}catch(e){d=null;}" +
-        "if(d)docs.push(d);}}catch(e){}" +
-        "for(var j=0;j<docs.length;j++){try{" +
-        "var l=docs[j].querySelectorAll('video');" +
-        "for(var i=0;i<l.length;i++){var v=l[i];" +
-        "if(v.paused||v.ended||v.currentTime<=0.2)continue;" +
-        // 목록·배너에 깔린 작은 미리보기 영상으로 바가 뜨지 않게, 눈에 보이는 크기만 봅니다.
-        "if((v.clientWidth||0)<160||(v.clientHeight||0)<90)continue;" +
-        "return 'P';}}catch(e){}}" +
-        "return '';}catch(e){return '';}})();"
 
     /** 동영상이 화면을 꽉 채우도록 스스로 크기를 줄였는지 되돌릴 때 쓰는 호출. */
     val RESET_VIDEO_STYLE = "(function(){try{var l=document.querySelectorAll('video');" +
@@ -1696,6 +1672,31 @@ window.__csTtsExtract = function(){
         "if(p&&p.classList&&(p.classList.contains('ad-showing')||p.classList.contains('ad-interrupting')))return true;" +
         "if(document.querySelector('.ad-showing,.ad-interrupting'))return true;" +
         "}catch(e){}return false;}"
+
+    /**
+     * v2.3.4 (사용자 지시): 세로 모드 영상 플로팅 바 — 지금 페이지에서 영상이 **실제로 재생 중**인지.
+     *
+     * 재생 중이면 'P', 유튜브 광고가 재생 중이면 'A', 아니면 빈 문자열입니다.
+     * 2초마다 부르므로 **가볍게** 작성합니다: 문서와 같은 출처 iframe 안의 `<video>` 만 곧바로 봅니다
+     * (shadowRoot 를 전부 훑는 [CS_VIDEOS_JS] 는 무거워서 쓰지 않습니다). cross-origin iframe
+     * (tvmon 같은 사이트의 재생기)은 읽을 수 없어 빈 문자열이 되고, 그런 페이지는 앱이
+     * StreamProbe·영상 감지로 잡아 둔 스트림(VideoRegistry)으로 대신 판단합니다.
+     */
+    val PORTRAIT_VIDEO_PLAYING = "(function(){try{" + CS_AD_JS +
+        "if(csAdShowing())return 'A';" +
+        "var docs=[document];" +
+        "try{var fr=document.querySelectorAll('iframe,frame');" +
+        "for(var f=0;f<fr.length&&f<20;f++){var d=null;" +
+        "try{d=fr[f].contentDocument;}catch(e){d=null;}" +
+        "if(d)docs.push(d);}}catch(e){}" +
+        "for(var j=0;j<docs.length;j++){try{" +
+        "var l=docs[j].querySelectorAll('video');" +
+        "for(var i=0;i<l.length;i++){var v=l[i];" +
+        "if(v.paused||v.ended||v.currentTime<=0.2)continue;" +
+        // 목록·배너에 깔린 작은 미리보기 영상으로 바가 뜨지 않게, 눈에 보이는 크기만 봅니다.
+        "if((v.clientWidth||0)<160||(v.clientHeight||0)<90)continue;" +
+        "return 'P';}}catch(e){}}" +
+        "return '';}catch(e){return '';}})();"
 
     /**
      * 시네마 모드(FULL)에서 영상 조상의 스태킹 컨텍스트·클리핑을 풀고 되돌립니다

@@ -554,7 +554,8 @@ class VideoPlayerDialog(
                 mp.setDataSource(copy.absolutePath)
             } else if (remote) {
                 // v2.3.4 (세로 영상 바의 ▶): 페이지에서 잡은 스트림 주소를 그대로 엽니다.
-                mp.setDataSource(uri.toString(), headers)
+                // 사이트가 Referer·Cookie 를 보는 경우가 많아 요청 머리글을 함께 보냅니다.
+                mp.setDataSource(activity, uri, headers)
             } else {
                 mp.setDataSource(activity, uri)
             }

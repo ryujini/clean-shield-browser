@@ -574,12 +574,14 @@ class MainActivity : Activity() {
             for (key in ArrayList(state.keySet())) {
                 if (isWebViewStateKey(key)) state.remove(key)
             }
-            val hierarchy = state.getSparseArray<Parcelable>("android:viewHierarchyState")
+            @Suppress("UNCHECKED_CAST")
+            val hierarchy = state.get("android:viewHierarchyState") as? android.util.SparseArray<Parcelable>
             if (hierarchy != null) {
                 var i = hierarchy.size() - 1
                 while (i >= 0) {
                     val value = hierarchy.valueAt(i)
-                    if (value is Bundle && value.keySet().any { isWebViewStateKey(it) }) {
+                    val saved = value as? Bundle
+                    if (saved != null && saved.keySet().any { isWebViewStateKey(it) }) {
                         hierarchy.removeAt(i)
                     }
                     i--
