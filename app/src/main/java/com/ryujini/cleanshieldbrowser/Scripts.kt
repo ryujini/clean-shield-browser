@@ -1797,11 +1797,13 @@ window.__csTtsExtract = function(){
       if(t2){ clearTimeout(t2); t2 = null; }
     }
     function anchorOf(t){
+      var from = t;
       while(t && t.tagName && t.tagName !== 'A'){ t = t.parentElement; }
       if(t && t.tagName === 'A') return t;
       // v2.3.3: 유튜브 카드처럼 제목이 링크 바깥에 있어도 카드 안의 영상 링크를 찾습니다.
+      // (올라가다 null 이 되었으므로, 처음 누른 요소를 넘깁니다.)
       try{
-        if(window.__csYtQueue && window.__csYtQueue.anchorOf) return window.__csYtQueue.anchorOf(t);
+        if(window.__csYtQueue && window.__csYtQueue.anchorOf) return window.__csYtQueue.anchorOf(from);
       }catch(e){}
       return null;
     }
