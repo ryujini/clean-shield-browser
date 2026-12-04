@@ -26,6 +26,7 @@ import android.os.Handler
 import android.os.Looper
 import android.os.Parcel
 import android.os.Parcelable
+import android.os.SystemClock
 import android.provider.MediaStore
 import android.text.TextUtils
 import android.text.InputType
@@ -327,6 +328,12 @@ class MainActivity : Activity() {
      * 끄면 [ScriptHandler.remove] 로 걷어 냅니다.
      */
     private val ytDocumentScripts = HashMap<ShieldWebView, ScriptHandler>()
+
+    /**
+     * v2.3.5 (사용자 지시 1-1): 유튜브의 `visibilityState` 방어를 **문서 시작(0ms)** 부터 걸어 둔
+     * 스크립트 핸들. PiP 나 배경 재생이 켜져 있을 때만 걸고, 스위치를 끄면 걷어 냅니다.
+     */
+    private val visibilityScripts = HashMap<ShieldWebView, ScriptHandler>()
 
     // ---------------------------------------------------------------- 세로 영상 바 (v2.3.4)
 
@@ -648,6 +655,14 @@ class MainActivity : Activity() {
                     } catch (t: Throwable) {
                     }
                 }
+                // v2.3.5 (사용자 지시 1-3): 작은 창에서는 웹뷰를 재우지 않고, 영상이 멈춰 있으면
+                // 한 번 더 재생을 밀어 줍니다(사이트가 hidden 을 보고 멈춘 경우).
+                if (pipKeepPlaying || pipFilledTab != null) {
+                    try {
+                        activeTabOrNull()?.evaluateJavascript(Scripts.PIP_RESUME, null)
+                    } catch (t: Throwable) {
+                    }
+                }
             } else {
                 startBackgroundPlayService()
             }
@@ -696,6 +711,10 @@ class MainActivity : Activity() {
         handler.removeCallbacks(portraitBarWatch)
         // v2.3.4: 탭마다 걸어 둔 유튜브 문서 시작 스크립트를 걷어 냅니다.
         for (tab in tabs) removeYouTubeDocumentScripts(tab)
+        // v2.3.5: visibility 잠금 스크립트도 함께 걷어 냅니다.
+        for (tab in tabs) removeVisibilityLock(tab)
+        // v2.3.5: 작은 창을 나가지 못한 채 앱이 꺼져도 씌웠던 CSS 는 걷어 냅니다.
+        unfillPageForPip()
         // v2.2.4: 업데이트 완료를 앱 화면으로 넘기던 통로와 영상 상태 확인을 정리합니다.
         Updater.listener = null
         // v2.3.1: VPN 서버 감시와 창 상태 알림을 정리합니다. (터널 자체는 엔진이 계속 돌립니다.)
@@ -1830,6 +1849,9 @@ class MainActivity : Activity() {
         // v2.3.4 (사용자 지시): 유튜브 스크립트가 실행되기 전(0ms)에 광고 정보를 지우는 스크립트를
         // 이 탭에 걸어 둡니다. 스위치가 꺼져 있으면 아무것도 걸지 않습니다.
         installYouTubeDocumentScripts(target)
+        // v2.3.5 (사용자 지시 1-1): PiP·배경 재생 중에 유튜브가 스스로 멈추지 않도록 문서 시작
+        // 잠금도 함께 걸어 둡니다.
+        installVisibilityLock(target)
     }
 
     /** 탭 단추에 지금 탭 개수를 보여 줍니다. */
@@ -1897,6 +1919,8 @@ class MainActivity : Activity() {
         activeIndex = index
         val target = tabs[index]
         target.visibility = View.VISIBLE
+        // v2.3.5 (사용자 제보): 새로 보이는 탭이 세로 영상 바를 덮지 않게 맨 위로 올립니다.
+        portraitBar?.bringToFront()
         refreshActiveTabUi()
         // v2.1.6: 고른 탭을 기억해 둡니다.
         saveTabSession()
@@ -1939,6 +1963,8 @@ class MainActivity : Activity() {
         previous?.visibility = View.GONE
         activeIndex = tabs.indexOf(view)
         view.visibility = View.VISIBLE
+        // v2.3.5 (사용자 제보): 새 탭이 세로 영상 바를 덮지 않게 맨 위로 올립니다.
+        portraitBar?.bringToFront()
         pageUrl = START_ORIGIN
         updateSecurityIcon(null)
         urlBar.setText("")
@@ -1965,6 +1991,8 @@ class MainActivity : Activity() {
         tabUrls.remove(closing)
         // v2.3.4: 닫은 탭에 걸어 둔 문서 시작 스크립트도 함께 걷어 냅니다.
         removeYouTubeDocumentScripts(closing)
+        // v2.3.5: visibility 잠금 스크립트도 걷어 냅니다.
+        removeVisibilityLock(closing)
         try {
             contentHolder.removeView(closing)
         } catch (t: Throwable) {
@@ -2976,8 +3004,10 @@ class MainActivity : Activity() {
                     }
                     "C" -> showCinemaChrome()
                     else -> {
-                        // 페이지에서 영상을 잡지 못했으면 화면은 그대로 둡니다.
+                        // 페이지에서 영상을 잡지 못했습니다 (v2.3.5: 화면은 그대로 두고 이유를 알려 줍니다).
                         exitCinemaMode()
+                        toast("이 페이지에서는 꽉 찬 화면으로 띄울 영상을 찾지 못했어요")
+                        restorePortraitBarAfterFailure()
                     }
                 }
             }
@@ -3658,6 +3688,18 @@ class MainActivity : Activity() {
     /** tryEnterPip 에서 페이지 영상이 실제로 재생 중임을 확인했는지. */
     private var pipPagePlaying = false
 
+    /**
+     * v2.3.5 (사용자 지시 1-2): PiP 동안 페이지에 '영상만 꽉 채우기' CSS 를 씌워 둔 탭.
+     * 작은 창에서 나오면 [Scripts.PIP_UNFILL] 로 씌웠던 클래스만 걷어 냅니다.
+     */
+    private var pipFilledTab: ShieldWebView? = null
+
+    /**
+     * v2.3.5: 플로팅 바가 읽어 둔 지금 페이지 영상의 가로:세로 비율. PiP 창 모양을 맞추는 데
+     * 씁니다(세로 영상이면 세로로 긴 작은 창). 0 이면 아직 모릅니다.
+     */
+    private var pageVideoAspect = 0f
+
     /** 시스템이 보는 작은 창 상태 (onPause 안에서도 믿을 수 있는 값). */
     private fun isInPipNow(): Boolean {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.N) return false
@@ -3682,6 +3724,9 @@ class MainActivity : Activity() {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
         if (inPip || isInPipNow()) return
         pipPagePlaying = false
+        // v2.3.5 (사용자 지시 1-3): 페이지에 재생 중인지 묻는 동안(수십 ms) onPause 가 먼저 올 수
+        // 있습니다. 그 틈에 웹뷰를 재우지 않도록 진입을 청한 시각을 미리 적어 둡니다.
+        pipRequestAt = System.currentTimeMillis()
         // 1) 웹 전체화면 영상이면 그대로 작은 창으로.
         if (customView != null || fullscreenHolder != null) {
             enterPip()
@@ -3710,22 +3755,79 @@ class MainActivity : Activity() {
     /** 영상 비율로 작은 창을 엽니다. 실패해도 앱 화면은 그대로 둡니다. */
     private fun enterPip() {
         try {
-            val ratio = if (fullscreenVideoAspect.isFinite() && fullscreenVideoAspect > 0.2f) {
-                fullscreenVideoAspect
-            } else {
-                16f / 9f
-            }
+            val ratio = PipVideo.clampRatio(
+                if (pageVideoAspect > 0.2f) pageVideoAspect else fullscreenVideoAspect
+            )
             // PiP 는 0.42 ~ 2.39 사이 비율만 받습니다.
             val height = Math.round(16f / ratio).coerceIn(7, 38)
             val params = PictureInPictureParams.Builder()
                 .setAspectRatio(Rational(16, height))
                 .build()
-            // v2.3.4 (사용자 제보): 유튜브가 작은 창에서 스스로 영상을 멈추지 않게 미리 준비합니다.
             pipKeepPlaying = armYouTubeForPip()
+            fillPageForPip()
             pipRequestAt = System.currentTimeMillis()
-            enterPictureInPictureMode(params)
+            // v2.3.5: 작은 창이 열리지 못했으면 씌운 CSS 를 곧바로 걷습니다(화면이 커진 채 남지 않게).
+            if (!enterPictureInPictureMode(params)) unfillPageForPip()
         } catch (t: Throwable) {
             // 작은 창을 지원하지 않는 기기·런처에서는 그냥 넘어갑니다.
+            unfillPageForPip()
+        }
+    }
+
+    /**
+     * v2.3.5 (사용자 지시 1-2): 작은 창에 들어가기 직전에, 페이지의 재생 중인 영상만 화면에
+     * 꽉 채우는 CSS 를 씌웁니다. 세로 모드에서 바로 홈으로 나가도 작은 창에는 유튜브 영상만
+     * 꽉 차서 나오고, 상단 바·추천 목록은 함께 줄어들지 않습니다.
+     *
+     * 페이지에서 영상을 찾지 못해도(크로스 오리진 재생기 등) PiP 진입을 막지는 않습니다.
+     */
+    private fun fillPageForPip() {
+        // 웹 전체화면(customView)에서는 그 화면 자체가 작은 창에 들어가므로 페이지는 건드리지 않습니다.
+        if (customView != null || fullscreenHolder != null) return
+        val tab = activeTabOrNull() ?: return
+        pipFilledTab = tab
+        try {
+            tab.evaluateJavascript(Scripts.PIP_FILL) { raw ->
+                // 답이 늦게 와도, 그사이 작은 창이 꺼지지 않았으면 비율만 다시 맞춥니다.
+                val size = PipVideo.parseFill(decodeJsString(raw)) ?: return@evaluateJavascript
+                pageVideoAspect = size.ratio
+                if (inPip || isInPipNow()) updatePipAspect()
+            }
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 작은 창에 이미 들어가 있을 때, 읽어 둔 영상 비율로 창 모양을 다시 맞춥니다 (v2.3.5). */
+    private fun updatePipAspect() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        try {
+            setPictureInPictureParams(
+                PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, PipVideo.rationalHeight(pageVideoAspect)))
+                    .build()
+            )
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** v2.3.5: PiP 에서 나오거나 페이지를 옮길 때 씌웠던 CSS 클래스를 걷어 원래 화면으로 돌립니다. */
+    private fun unfillPageForPip() {
+        val tab = pipFilledTab ?: return
+        pipFilledTab = null
+        try {
+            tab.evaluateJavascript(Scripts.PIP_UNFILL, null)
+        } catch (t: Throwable) {
+        }
+    }
+
+    /**
+     * v2.3.5 (사용자 지시 1-1): 유튜브가 스스로 "페이지가 숨었다"고 판단하지 않게 문서 시작
+     * 잠금을 켜고 끕니다. PiP 에 들어갈 때 켜고, 나올 때 끕니다.
+     */
+    private fun setPageVisibilityLock(on: Boolean) {
+        try {
+            activeTabOrNull()?.evaluateJavascript(Scripts.pipVisibility(on), null)
+        } catch (t: Throwable) {
         }
     }
 
@@ -3770,6 +3872,10 @@ class MainActivity : Activity() {
                 }
             }
             applyPipChrome(true)
+            // v2.3.5 (사용자 지시 1): 문서 시작 잠금을 켜고, 영상 채우기 CSS 를 한 번 더 확인합니다.
+            // (진입 직전에 보낸 스크립트가 아직 실행되지 않았을 수 있습니다.)
+            setPageVisibilityLock(true)
+            if (pipFilledTab == null) fillPageForPip()
             // v2.3.4 (사용자 제보): 유튜브에서만 작은 창이 잘 안 되던 문제.
             // 유튜브는 hidden/visibilitychange 를 보고 스스로 영상을 멈추거나 전체화면을 풉니다.
             // 배경 재생 잠금을 다시 켜고, 멈춰 있으면 한 번 더 재생을 밀어 줍니다.
@@ -3782,10 +3888,19 @@ class MainActivity : Activity() {
                     tab?.evaluateJavascript(Scripts.PIP_RESUME, null)
                 } catch (t: Throwable) {
                 }
+            } else if (pipFilledTab != null) {
+                // v2.3.5: 유튜브가 아니어도, 사이트가 스스로 멈췄으면 한 번 재생을 밀어 줍니다.
+                try {
+                    pipFilledTab?.evaluateJavascript(Scripts.PIP_RESUME, null)
+                } catch (t: Throwable) {
+                }
             }
         } else {
             applyPipChrome(false)
             if (fullscreenHolder == null && !cinemaMode) resetBars()
+            // v2.3.5: 씌웠던 '영상만 채우기' CSS 를 걷어 원래 화면(댓글·추천 목록)으로 돌립니다.
+            unfillPageForPip()
+            setPageVisibilityLock(false)
             if (pipKeepPlaying) {
                 pipKeepPlaying = false
                 // 작은 창을 나오면 유튜브 배경 재생 잠금을 사용자가 고른 값으로 되돌립니다.
@@ -4570,6 +4685,37 @@ class MainActivity : Activity() {
     private fun removeYouTubeDocumentScripts(tab: ShieldWebView) {
         try {
             ytDocumentScripts.remove(tab)?.remove()
+        } catch (t: Throwable) {
+        }
+    }
+
+    /**
+     * v2.3.5 (사용자 지시 1-1): 작은 창(PiP)이나 배경 재생을 쓰는 동안에는, 유튜브가
+     * `visibilityState` 를 보고 영상을 멈추지 않도록 **문서가 시작되는 순간(0ms)** 부터 잠금
+     * 스크립트를 걸어 둡니다.
+     *
+     * 유튜브 스크립트(`Scripts.youtube`)는 페이지 로딩이 끝난 뒤에 들어가므로, 그 전에 유튜브가
+     * 먼저 `hidden` 을 보고 영상을 멈춰 버리는 틈이 있었습니다. 이 스크립트는 그 틈을 메웁니다.
+     * 두 스위치가 모두 꺼져 있으면 걸지 않습니다(유튜브도 평소처럼 동작).
+     */
+    private fun installVisibilityLock(tab: ShieldWebView) {
+        removeVisibilityLock(tab)
+        if (!pipOn && !backgroundPlayOn) return
+        if (!ytDocumentStartSupported()) return
+        try {
+            visibilityScripts[tab] = WebViewCompat.addDocumentStartJavaScript(
+                tab,
+                Scripts.YOUTUBE_VISIBLE_LOCK,
+                setOf("*")
+            )
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 탭에 걸어 둔 visibility 잠금 스크립트를 걷어 냅니다 (v2.3.5). */
+    private fun removeVisibilityLock(tab: ShieldWebView) {
+        try {
+            visibilityScripts.remove(tab)?.remove()
         } catch (t: Throwable) {
         }
     }
@@ -5839,6 +5985,8 @@ class MainActivity : Activity() {
         addSwitch("유튜브 백그라운드 재생", backgroundPlayOn, "화면을 꺼도 소리가 이어집니다") { on ->
             backgroundPlayOn = on
             save("bgplay", on)
+            // v2.3.5: 문서 시작 visibility 잠금도 스위치에 맞춰 다시 겁니다.
+            for (tab in tabs) installVisibilityLock(tab)
             try {
                 webView.evaluateJavascript(Scripts.bgToggle(on), null)
             } catch (t: Throwable) {
@@ -5858,6 +6006,9 @@ class MainActivity : Activity() {
         ) { on ->
             pipOn = on
             save("pip", on)
+            // v2.3.5: 문서 시작 visibility 잠금을 스위치에 맞춰 다시 걸거나 걷어 냅니다.
+            for (tab in tabs) installVisibilityLock(tab)
+            if (!on) unfillPageForPip()
             toast(if (on) "홈으로 나가면 영상을 작은 창으로 계속 보여 드려요" else "작은 창을 끄면 홈으로 나갈 때 영상이 멈춥니다")
         }
         addSwitch("HTTPS 보안연결", httpsFirstOn, "http 주소를 https 로 바꿔 엽니다") { on ->
@@ -7956,7 +8107,11 @@ class MainActivity : Activity() {
                 if (isFinishing || PortraitVideoBar.key(pageUrl, primaryStream()?.url) != askedKey) {
                     return@evaluateJavascript
                 }
-                val playing = decodeJsString(raw) == "P"
+                val reply = decodeJsString(raw)
+                val playing = reply.startsWith("P")
+                // v2.3.5 (사용자 지시 1-4): 영상의 가로:세로 비율도 적어 둡니다. PiP 창 모양을
+                // 이 비율로 맞춰야 세로 영상이 가장자리 검은 띠 없이 꽉 찹니다.
+                PipVideo.parsePortrait(reply)?.let { pageVideoAspect = it.ratio }
                 if (PortraitVideoBar.shouldShow(playing, primaryStream() != null)) {
                     showPortraitVideoBar()
                 } else {
@@ -7984,13 +8139,16 @@ class MainActivity : Activity() {
         val canPlay = playableStream(item)
         val canDownload = item != null
         portraitPlayerButton?.let {
-            setBarActionEnabled(it, PortraitVideoBar.enabled(PortraitVideoBar.Action.PLAYER, canPlay, canDownload))
+            setBarActionDim(it, PortraitVideoBar.Action.PLAYER, canPlay, canDownload)
         }
         portraitDownloadButton?.let {
-            setBarActionEnabled(it, PortraitVideoBar.enabled(PortraitVideoBar.Action.DOWNLOAD, canPlay, canDownload))
+            setBarActionDim(it, PortraitVideoBar.Action.DOWNLOAD, canPlay, canDownload)
         }
         try {
             if (bar.visibility != View.VISIBLE) bar.visibility = View.VISIBLE
+            // v2.3.5 (사용자 제보): 새 탭을 열면 새 WebView 가 나중에 붙어 바를 덮었습니다.
+            // 그래서 바가 안 눌렸습니다. 보일 때마다 맨 위로 올립니다.
+            bar.bringToFront()
         } catch (t: Throwable) {
         }
     }
@@ -8014,6 +8172,11 @@ class MainActivity : Activity() {
             background = Skin.rounded(0x99101010.toInt(), 22, this@MainActivity)
             setPadding(dp(3), dp(4), dp(3), dp(4))
             elevation = dp(6).toFloat()
+            // v2.3.5 (사용자 요구사항 2): 터치가 엉뚱한 뷰(웹뷰)로 새지 않게 스스로도 누름을 받습니다.
+            isClickable = true
+            isFocusable = true
+            clipChildren = false
+            clipToPadding = false
         }
         for (action in PortraitVideoBar.ACTIONS) {
             val button = barButton(action)
@@ -8049,18 +8212,34 @@ class MainActivity : Activity() {
             setTextColor(Color.WHITE)
             gravity = Gravity.CENTER
             isClickable = true
+            isFocusable = true
+            // v2.3.5: 단추가 자기 터치를 확실히 받도록 배경을 둡니다(투명해도 탭을 받습니다).
             setPadding(dp(4), dp(6), dp(4), dp(6))
             layoutParams = LinearLayout.LayoutParams(dp(38), dp(38)).apply { topMargin = dp(1) }
             setOnClickListener { onPortraitBarTap(action) }
         }
     }
 
-    /** 못 누르는 단추(잡힌 스트림이 없는 내장 플레이어·다운로드)는 흐리게 두고 눌리지 않게 합니다. */
-    private fun setBarActionEnabled(button: TextView, enabled: Boolean) {
+    /**
+     * v2.3.5 (사용자 요구사항 2): 지금 할 일이 없는 단추는 흐리게 두되 **누를 수는 있게** 합니다.
+     *
+     * v2.3.4 까지는 흐리게만 두고 누를 수도 없었습니다(안내도 없음). 그래서 사용자는 "플로팅
+     * 바 단추가 다 안 눌립니다"라고 보았습니다. 이제는 누르면 [PortraitVideoBar.unavailableMessage]
+     * 의 이유를 토스트로 보여 줍니다.
+     */
+    private fun setBarActionDim(
+        button: TextView,
+        action: PortraitVideoBar.Action,
+        canPlay: Boolean,
+        canDownload: Boolean
+    ) {
         try {
-            button.isEnabled = enabled
-            button.isClickable = enabled
-            button.alpha = if (enabled) 1f else 0.35f
+            val available = PortraitVideoBar.enabled(action, canPlay, canDownload)
+            button.alpha = if (available) 1f else 0.35f
+            button.isEnabled = true
+            button.isClickable = true
+            button.contentDescription = if (available) action.label
+                else (PortraitVideoBar.unavailableMessage(action, canPlay, canDownload) ?: action.label)
         } catch (t: Throwable) {
         }
     }
@@ -8068,9 +8247,26 @@ class MainActivity : Activity() {
     /**
      * 바의 단추를 눌렀을 때. **어느 단추든 실행한 뒤에는 바가 바로 사라지고**, 그 영상에서는
      * 다시 뜨지 않습니다(✕ 도 같음). 새 페이지·다른 영상으로 가면 열쇠가 달라져 다시 뜨니다.
+     *
+     * v2.3.5 (사용자 요구사항 2): 지금 할 일이 없는 단추(잡힌 스트림이 없는 ▶·⬇)는 바를 닫지 않고
+     * 이유만 알려 줍니다. v2.3.4 는 아무 안내도 없이 닫아 버려 "고장 난 단추"로 보였습니다.
      */
     private fun onPortraitBarTap(action: PortraitVideoBar.Action) {
         val item = primaryStream()
+        val canPlay = playableStream(item)
+        val canDownload = item != null
+        val blocked = PortraitVideoBar.unavailableMessage(action, canPlay, canDownload)
+        if (blocked != null) {
+            toast(blocked)
+            // 영상 주소를 아직 못 잡았을 수 있으니 한 번 더 찾아보게 합니다.
+            if (item == null) {
+                try {
+                    activeTabOrNull()?.evaluateJavascript(Scripts.VIDEO, null)
+                } catch (t: Throwable) {
+                }
+            }
+            return
+        }
         portraitBarDismissedKey = PortraitVideoBar.key(pageUrl, item?.url)
         hidePortraitVideoBar()
         when (action) {
@@ -8082,18 +8278,126 @@ class MainActivity : Activity() {
         }
     }
 
-    /** 바의 ⛶ — 지금 재생 중인 영상에 페이지 전체화면을 청합니다. */
+    /**
+     * v2.3.5 (사용자 요구사항 2-⛶): 전체화면은 **진짜 손가락 터치**로 엽니다.
+     *
+     * 페이지에 `requestFullscreen()` 을 JavaScript 로 부르면 WebView 가 손짓이 없다고 거절해
+     * 아무 일도 일어나지 않았습니다(v2.3.4 가 그랬습니다). 그래서 영상의 전체화면 단추 자리를
+     * 찾아 그곳을 실제로 톡 칩니다. 단추가 숨어 있으면 영상을 한 번 톡 쳐 컨트롤을 띄운 뒤
+     * 다시 찾습니다.
+     */
     private fun requestFullscreenFromBar() {
         if (fullscreenHolder != null || customView != null || cinemaMode) return
         val tab = activeTabOrNull() ?: return
+        aimAtFullscreenButton(tab, 0)
+    }
+
+    /** 전체화면 단추 자리를 찾아 톡 칩니다. [attempt] 는 컨트롤을 띄우고 다시 시도한 횟수입니다. */
+    private fun aimAtFullscreenButton(tab: ShieldWebView, attempt: Int) {
         try {
-            tab.evaluateJavascript(Scripts.AUTO_FULLSCREEN) { raw ->
-                if (decodeJsString(raw) != "A") return@evaluateJavascript
-                // 광고 중에는 광고를 키우지 않습니다(본 영상이 시작된 뒤 다시 누르면 됩니다).
-                toast("광고가 재생 중이에요. 본 영상이 시작된 뒤 다시 눌러 주세요")
+            tab.evaluateJavascript(Scripts.FULLSCREEN_BUTTON) { raw ->
+                if (isFinishing || isDestroyed) return@evaluateJavascript
+                val aim = BarTouch.parse(decodeJsString(raw))
+                when (aim.kind) {
+                    BarTouch.Kind.BUTTON, BarTouch.Kind.CORNER -> {
+                        tapWebView(tab, aim.fx, aim.fy)
+                        // 바뀌지 않았으면 영상만 꽉 채우는 꽉 찬 화면으로 대신 보여 줍니다.
+                        handler.postDelayed({
+                            try {
+                                if (!isFinishing && !isDestroyed &&
+                                    fullscreenHolder == null && customView == null
+                                ) {
+                                    fallbackToCinemaForFullscreen()
+                                }
+                            } catch (t: Throwable) {
+                            }
+                        }, BarTouch.FULLSCREEN_WAIT_MS)
+                    }
+                    BarTouch.Kind.REVEAL -> when {
+                        attempt == 0 -> {
+                            // ① 컨트롤을 JavaScript 로 띄워 보고 다시 찾습니다(재생은 멈추지 않습니다).
+                            try {
+                                tab.evaluateJavascript(Scripts.PIP_SHOW_CONTROLS, null)
+                            } catch (t: Throwable) {
+                            }
+                            handler.postDelayed({ aimAtFullscreenButton(tab, attempt + 1) }, BarTouch.REVEAL_WAIT_MS)
+                        }
+                        attempt == 1 -> {
+                            // ② 영상 가운데를 진짜로 톡 치고, ③ 멈췄으면 재생을 되살린 뒤 다시 찾습니다.
+                            tapWebView(tab, aim.fx, aim.fy)
+                            handler.postDelayed({
+                                try {
+                                    tab.evaluateJavascript(Scripts.PIP_RESUME, null)
+                                } catch (t: Throwable) {
+                                }
+                            }, 250L)
+                            handler.postDelayed({ aimAtFullscreenButton(tab, attempt + 1) }, 560L)
+                        }
+                        else -> fallbackToCinemaForFullscreen()
+                    }
+                    BarTouch.Kind.NONE -> fallbackToCinemaForFullscreen()
+                    BarTouch.Kind.AD -> {
+                        toast("광고가 재생 중이에요. 본 영상이 시작된 뒤 다시 눌러 주세요")
+                        restorePortraitBarAfterFailure()
+                    }
+                }
             }
         } catch (t: Throwable) {
+            fallbackToCinemaForFullscreen()
         }
+    }
+
+    /** 전체화면 단추를 찾지 못했을 때, 영상만 화면에 꽉 채우는 꽉 찬 화면으로 대신합니다 (v2.3.5). */
+    private fun fallbackToCinemaForFullscreen() {
+        toast("전체 화면 단추를 찾지 못해 꽉 찬 화면으로 보여 드려요")
+        enterCinemaMode()
+        restorePortraitBarAfterFailure()
+    }
+
+    /**
+     * v2.3.5: WebView 안의 한 점(화면 비율 0~1)에 진짜 손가락 터치(DOWN→UP)를 보냅니다.
+     * 비율로 받으므로 화면 배율·확대와 상관없이 같은 자리를 칩니다.
+     */
+    private fun tapWebView(tab: WebView, fx: Float, fy: Float) {
+        try {
+            val width = tab.width
+            val height = tab.height
+            if (width <= 0 || height <= 0) return
+            val point = BarTouch.point(fx, fy, width, height)
+            dispatchTap(tab, point[0], point[1])
+        } catch (t: Throwable) {
+        }
+    }
+
+    /** 한 번 톡: 누름을 보내고 [BarTouch.TAP_HOLD_MS] 뒤에 띄웁니다. */
+    private fun dispatchTap(target: View, x: Float, y: Float) {
+        val downAt = SystemClock.uptimeMillis()
+        try {
+            val down = MotionEvent.obtain(downAt, downAt, MotionEvent.ACTION_DOWN, x, y, 0)
+            target.dispatchTouchEvent(down)
+            down.recycle()
+        } catch (t: Throwable) {
+            return
+        }
+        handler.postDelayed({
+            try {
+                val up = MotionEvent.obtain(downAt, downAt + BarTouch.TAP_HOLD_MS, MotionEvent.ACTION_UP, x, y, 0)
+                target.dispatchTouchEvent(up)
+                up.recycle()
+            } catch (t: Throwable) {
+            }
+        }, BarTouch.TAP_HOLD_MS)
+    }
+
+    /** 단추가 실패했을 때, 닫아 두었던 바를 곧 다시 보여 줍니다 (v2.3.5). */
+    private fun restorePortraitBarAfterFailure() {
+        portraitBarDismissedKey = null
+        handler.postDelayed({
+            try {
+                if (appResumed) checkPortraitVideoBar()
+            } catch (t: Throwable) {
+            }
+        }, 500L)
     }
 
     /** 바의 ▶ — 페이지에서 잡힌 스트림을 앱 안 재생 창으로 열니다(Referer·Cookie 동봉). */

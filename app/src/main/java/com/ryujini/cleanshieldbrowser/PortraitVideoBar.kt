@@ -68,6 +68,25 @@ object PortraitVideoBar {
     }
 
     /**
+     * v2.3.5 (사용자 요구사항 2): 잡힌 스트림이 없어 할 일이 없을 때 보여 줄 안내.
+     * 할 일이 있으면 null 입니다.
+     *
+     * v2.3.4 까지는 이런 단추를 흐리게만 두고 아무 말도 하지 않았습니다(그래서 "단추가 다
+     * 고장 났다"고 보였습니다). 이제는 흐리게 두되 누를 수는 있게 하고, 누르면 이 말을 띄웁니다.
+     */
+    fun unavailableMessage(action: Action, canPlay: Boolean, canDownload: Boolean): String? {
+        return when (action) {
+            Action.PLAYER -> when {
+                canPlay -> null
+                canDownload -> "이 영상은 내장 플레이어로 틀 수 없어요. ⬇ 로 저장한 뒤 재생해 주세요"
+                else -> "이 페이지에서는 내장 플레이어로 틀 영상 주소를 못 찾았어요"
+            }
+            Action.DOWNLOAD -> if (canDownload) null else "이 페이지에서는 다운로드할 영상 주소를 못 찾았어요"
+            else -> null
+        }
+    }
+
+    /**
      * 닫아 둔 영상·세션의 열쇠. 페이지 주소와 잡힌 스트림 주소로 만듭니다.
      * 둘 다 비어 있으면 빈 문자열(닫기 기록을 만들지 않음)입니다.
      */

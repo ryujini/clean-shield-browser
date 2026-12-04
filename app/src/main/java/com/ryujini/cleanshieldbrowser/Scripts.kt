@@ -691,10 +691,91 @@ object Scripts {
      */
     val PIP_RESUME = "(function(){try{" +
         "if(window.__csBg){window.__csBg.on=true;window.__csBg.since=0;}" +
-        "var v=document.querySelector('video');" +
+        // v2.3.5: 재생기가 같은 출처 iframe 안에 있는 사이트도 있고, PiP 진입 중에 <video> 가
+        // 생기는 경우도 있어 없으면 iframe 안까지 찾습니다.
+        "function pick(d){var v=null;try{v=d.querySelector('video');}catch(e){v=null;}" +
+        "if(v)return v;" +
+        "try{var fr=d.querySelectorAll('iframe,frame');" +
+        "for(var i=0;i<fr.length&&i<8;i++){var dd=null;try{dd=fr[i].contentDocument;}catch(e){dd=null;}" +
+        "if(dd){v=pick(dd);if(v)return v;}}}catch(e){}" +
+        "return null;}" +
+        "var v=pick(document);" +
         "if(!v)return '';" +
         "if(v.paused&&!v.ended){var p=v.play();if(p&&p.catch)p.catch(function(){});}" +
         "return v.paused?'p':'P';}catch(e){return '';}})();"
+
+    /**
+     * v2.3.5 (사용자 지시 1-1): **문서가 시작되는 순간**부터 유튜브의 `hidden`·`visibilityState`
+     * 방어를 걸어 둡니다.
+     *
+     * v2.3.4 까지는 [YOUTUBE] 스크립트가 페이지 로딩이 끝난 뒤에야 잠금을 걸었습니다. 그 사이
+     * (또는 유튜브가 먼저 스크립트를 돌린 순간)에 `visibilityState` 가 `hidden` 이 되면 유튜브가
+     * 스스로 영상을 멈춰, 작은 창(PiP)에 들어가자마자 화면이 멈춰 섰습니다.
+     *
+     * 이 스크립트는 **탭에 문서 시작 스크립트로 걸어 두고**, 유튜브 문서에서만 실제로 동작합니다.
+     * 잠금은 [pipVisibility] 로 켜고 끕니다(`window.__csPipLock`). 잠금이 꺼져 있으면 진짜
+     * `document.hidden` 값을 그대로 돌려주므로, 평소 유튜브 사용에는 아무 영향이 없습니다.
+     * 뒤에 들어오는 [YOUTUBE] 스크립트도 이 잠금을 함께 봅니다(속성 getter 를 다시 정의하며
+     * 앞의 것을 덮어쓰기 때문입니다).
+     */
+    val YOUTUBE_VISIBLE_LOCK: String = """
+(function(){
+  try{
+    var h = '';
+    try{ h = (location.hostname || '').toLowerCase(); }catch(e){ h = ''; }
+    if(!(/(^|\.)youtube\.com$/.test(h) || /(^|\.)youtube-nocookie\.com$/.test(h))) return;
+    if(window.__csVisLockReady) return;
+    window.__csVisLockReady = true;
+    var lock = {on: false};
+    window.__csPipLock = lock;
+    var realDesc = null;
+    try{ realDesc = Object.getOwnPropertyDescriptor(Document.prototype, 'hidden'); }catch(e){}
+    if(!realDesc){ try{ realDesc = Object.getOwnPropertyDescriptor(document, 'hidden'); }catch(e){} }
+    function hiddenNow(){
+      try{ if(realDesc && realDesc.get) return !!realDesc.get.call(document); }catch(e){}
+      return false;
+    }
+    function define(name, flag){
+      var get = function(){
+        if(lock.on) return flag ? false : 'visible';
+        var rh = hiddenNow();
+        return flag ? rh : (rh ? 'hidden' : 'visible');
+      };
+      try{ Object.defineProperty(document, name, {configurable: true, get: get}); }catch(e){}
+      try{ Object.defineProperty(Document.prototype, name, {configurable: true, get: get}); }catch(e){}
+    }
+    define('hidden', true);
+    define('visibilityState', false);
+    define('webkitHidden', true);
+    define('webkitVisibilityState', false);
+    // 작은 창(PiP)·배경 재생 동안에는 유튜브에 "아직 보이는 중"이라고만 알려 주고,
+    // 화면이 사라졌다는 사건(visibilitychange·pagehide·blur·freeze)은 전달하지 않습니다.
+    function mute(type){
+      var fn = function(e){
+        if(!lock.on) return;
+        try{ e.stopImmediatePropagation(); }catch(t){}
+      };
+      try{ document.addEventListener(type, fn, true); }catch(e){}
+      try{ window.addEventListener(type, fn, true); }catch(e){}
+    }
+    mute('visibilitychange');
+    mute('webkitvisibilitychange');
+    mute('pagehide');
+    mute('freeze');
+    mute('blur');
+  }catch(e){}
+})();
+""".trimIndent()
+
+    /**
+     * [YOUTUBE_VISIBLE_LOCK] 의 잠금을 켜고 끕니다 (v2.3.5).
+     * PiP 에 들어갈 때 켜고, 나올 때 사용자의 배경 재생 설정으로 되돌립니다.
+     */
+    fun pipVisibility(on: Boolean): String {
+        val value = if (on) "true" else "false"
+        return "try{if(!window.__csPipLock){window.__csPipLock={on:false};}" +
+            "window.__csPipLock.on=" + value + ";}catch(e){}"
+    }
 
     val YOUTUBE = """
 (function(){
@@ -804,10 +885,15 @@ object Scripts {
       return false;
     }
 
+    // v2.3.5: 작은 창(PiP) 동안에는 문서 시작 스크립트([YOUTUBE_VISIBLE_LOCK])가 건 잠금도 함께 봅니다.
+    function pipLocked(){
+      try{ return !!(window.__csPipLock && window.__csPipLock.on); }catch(e){ return false; }
+    }
+
     function lock(name){
       var get = function(){
         var isFlag = (name === 'hidden' || name === 'webkitHidden');
-        if(bg.on) return isFlag ? false : 'visible';
+        if(bg.on || pipLocked()) return isFlag ? false : 'visible';
         var real = realHidden();
         return isFlag ? real : (real ? 'hidden' : 'visible');
       };
@@ -828,7 +914,7 @@ object Scripts {
 
     function muteEvent(type){
       var handler = function(e){
-        if(!bg.on) return;
+        if(!bg.on && !pipLocked()) return;
         try{ e.stopImmediatePropagation(); }catch(t){}
       };
       try{ document.addEventListener(type, handler, true); }catch(e){}
@@ -856,7 +942,7 @@ object Scripts {
     // 화면이 꺼져 유튜브가 스스로 멈췄을 때만 조용히 다시 재생합니다.
     function keepPlaying(){
       try{
-        if(!bg.on) return;
+        if(!bg.on && !pipLocked()) return;
         if(Date.now() - bg.userPause < 8000) return;
         if(adShowing()) return;
         var v = q('video');
@@ -1692,7 +1778,7 @@ window.__csTtsExtract = function(){
     /**
      * v2.3.4 (사용자 지시): 세로 모드 영상 플로팅 바 — 지금 페이지에서 영상이 **실제로 재생 중**인지.
      *
-     * 재생 중이면 'P', 유튜브 광고가 재생 중이면 'A', 아니면 빈 문자열입니다.
+     * 재생 중이면 'P:가로:세로'(영상 크기, v2.3.5), 유튜브 광고가 재생 중이면 'A', 아니면 빈 문자열입니다.
      * 2초마다 부르므로 **가볍게** 작성합니다: 문서와 같은 출처 iframe 안의 `<video>` 만 곧바로 봅니다
      * (shadowRoot 를 전부 훑는 [CS_VIDEOS_JS] 는 무거워서 쓰지 않습니다). cross-origin iframe
      * (tvmon 같은 사이트의 재생기)은 읽을 수 없어 빈 문자열이 되고, 그런 페이지는 앱이
@@ -1711,7 +1797,8 @@ window.__csTtsExtract = function(){
         "if(v.paused||v.ended||v.currentTime<=0.2)continue;" +
         // 목록·배너에 깔린 작은 미리보기 영상으로 바가 뜨지 않게, 눈에 보이는 크기만 봅니다.
         "if((v.clientWidth||0)<160||(v.clientHeight||0)<90)continue;" +
-        "return 'P';}}catch(e){}}" +
+        // v2.3.5: 작은 창(PiP)의 비율을 맞추려고 영상 크기(videoWidth x videoHeight)도 같이 돌려줍니다.
+        "return 'P:'+(v.videoWidth||0)+':'+(v.videoHeight||0);}}catch(e){}}" +
         "return '';}catch(e){return '';}})();"
 
     /**
@@ -1829,6 +1916,248 @@ window.__csTtsExtract = function(){
         "try{v.controls=(window.__jiniCinemaControls===true);}catch(e){}" +
         "window.__jiniCinemaVideo=null;window.__jiniCinemaStyle='';" +
         "return 'R';}catch(e){return '';}})();"
+
+    // ------------------------------------------------------------------ v2.3.5 (새 PiP · 플로팅 바)
+
+    /**
+     * v2.3.5 (사용자 지시 1-2): 작은 창(PiP)에 들어가는 동안 페이지의 **재생 중인 `<video>` 만**
+     * 화면 전체로 키우는 CSS.
+     *
+     * 세로 모드에서 홈으로 나가면 브라우저 화면 전체(유튜브 상단 바·추천 목록·댓글)가 작은 창에
+     * 함께 축소되어 영상이 손톱만 해지던 것을 없앱니다. 유튜브는 컨트롤이 들어 있는
+     * `.html5-video-player` 상자를, 다른 사이트는 `<video>` 자체를 키웁니다.
+     *
+     * 클래스만 붙이고 떼므로 [PIP_UNFILL] 로 되돌릴 때 사이트의 원래 스타일을 건드리지 않습니다.
+     * 조상에 `transform`·`overflow:hidden` 이 있으면 `position:fixed` 가 그 상자에 갇히므로,
+     * 조상에도 `jini-pip-free` 를 붙여 풀어 줍니다.
+     */
+    private val PIP_FILL_CSS: String = """
+.jini-pip-fill{position:fixed !important;inset:0 !important;left:0 !important;top:0 !important;right:0 !important;bottom:0 !important;width:100vw !important;height:100vh !important;min-width:0 !important;min-height:0 !important;max-width:none !important;max-height:none !important;margin:0 !important;padding:0 !important;border:0 !important;transform:none !important;object-fit:contain !important;background:#000 !important;z-index:2147483647 !important;display:block !important;visibility:visible !important;opacity:1 !important;}
+.jini-pip-free{transform:none !important;translate:none !important;overflow:visible !important;contain:none !important;clip-path:none !important;filter:none !important;perspective:none !important;}
+html.jini-pip-root,body.jini-pip-root{overflow:hidden !important;background:#000 !important;}
+""".trimIndent()
+
+    /**
+     * v2.3.5 (사용자 지시 1-2): PiP 진입 직전·진입 중에 부릅니다.
+     * 재생 중인 영상을 찾아 `jini-pip-fill` 클래스를 붙이고, `F|가로x세로` 를 돌려줍니다.
+     * 영상을 찾지 못하면 빈 문자열(그때는 앱이 그냥 PiP 로 들어갑니다).
+     */
+    val PIP_FILL: String = ("(function(){try{" + CS_VIDEOS_JS +
+        "var CSS=__CS_PIP_CSS__;" +
+        "function styleIn(d){try{if(!d)return;" +
+        "if(d.getElementById&&d.getElementById('__cs_pip_fill'))return;" +
+        "var st=d.createElement('style');st.id='__cs_pip_fill';st.type='text/css';" +
+        "st.appendChild(d.createTextNode(CSS));" +
+        "var root=d.head||d.documentElement;if(root)root.appendChild(st);" +
+        "}catch(e){}}" +
+        "var l=csVideos();var v=null;" +
+        "for(var i=0;i<l.length;i++){try{var c=l[i];" +
+        "if(c.paused||c.ended||c.currentTime<=0.2)continue;" +
+        "if((c.clientWidth||0)<120&&(c.clientHeight||0)<70)continue;" +
+        "v=c;break;}catch(e){}}" +
+        "if(!v){for(var j=0;j<l.length;j++){try{var d0=l[j];" +
+        "if(!d0.paused&&!d0.ended&&(d0.videoWidth||0)>0){v=d0;break;}}catch(e){}}}" +
+        "if(!v)return '';" +
+        "var doc=v.ownerDocument||document;" +
+        "var els=window.__csPipFillEls;if(!els){els=window.__csPipFillEls=[];}" +
+        "var docs=window.__csPipFillDocs;if(!docs){docs=window.__csPipFillDocs=[];}" +
+        "function mark(el,cls){try{if(!el||!el.classList)return;" +
+        "el.classList.add(cls);els.push(el);}catch(e){}}" +
+        "var host='';try{host=(doc.defaultView&&doc.defaultView.location&&" +
+        "doc.defaultView.location.hostname||'').toLowerCase();}catch(e){host='';}" +
+        "var yt=/(^|\\.)youtube\\.com$/.test(host)||/(^|\\.)youtube-nocookie\\.com$/.test(host);" +
+        "var target=v;" +
+        "try{var box=yt?doc.querySelector('.html5-video-player'):null;" +
+        "if(box&&box.contains&&box.contains(v))target=box;}catch(e){}" +
+        // 같은 출처 iframe 안의 영상이면 그 iframe 들도 화면에 꽉 차게 키웁니다.
+        "var chain=[doc];var cur=doc;var g=0;" +
+        "while(g<5){g++;var fe=null;" +
+        "try{fe=cur.defaultView?cur.defaultView.frameElement:null;}catch(e){fe=null;}" +
+        "if(!fe)break;mark(fe,'jini-pip-fill');" +
+        "try{cur=fe.ownerDocument;}catch(e){break;}if(!cur)break;chain.push(cur);}" +
+        "for(var q=0;q<chain.length;q++){var d1=chain[q];styleIn(d1);docs.push(d1);" +
+        "try{if(d1.documentElement)mark(d1.documentElement,'jini-pip-root');}catch(e){}" +
+        "try{if(d1.body)mark(d1.body,'jini-pip-root');}catch(e){}}" +
+        "mark(target,'jini-pip-fill');" +
+        "var p=target.parentElement;var n=0;" +
+        "while(p&&p!==doc.body&&p!==doc.documentElement&&n<40){n++;mark(p,'jini-pip-free');p=p.parentElement;}" +
+        "return 'F|'+(v.videoWidth||0)+'x'+(v.videoHeight||0);" +
+        "}catch(e){return '';}})();").replace("__CS_PIP_CSS__", jsQuote(PIP_FILL_CSS))
+
+    /**
+     * v2.3.5: PiP 에서 나오거나 페이지를 옮길 때, 씌웠던 클래스만 걷어 원래 화면으로 돌립니다.
+     * (댓글·추천 목록이 있던 유튜브 화면이 그대로 돌아옵니다.)
+     */
+    val PIP_UNFILL: String = "(function(){try{" +
+        "var els=window.__csPipFillEls||[];" +
+        "for(var i=0;i<els.length;i++){var el=els[i];try{" +
+        "if(!el||!el.classList)continue;" +
+        "el.classList.remove('jini-pip-fill');" +
+        "el.classList.remove('jini-pip-free');" +
+        "el.classList.remove('jini-pip-root');" +
+        "}catch(e){}}" +
+        "window.__csPipFillEls=[];" +
+        "var docs=window.__csPipFillDocs||[];" +
+        "for(var d=0;d<docs.length;d++){try{var st=docs[d].getElementById('__cs_pip_fill');" +
+        "if(st&&st.parentNode)st.parentNode.removeChild(st);}catch(e){}}" +
+        "window.__csPipFillDocs=[];" +
+        "return 'R';}catch(e){return '';}})();"
+
+    /**
+     * v2.3.5 (사용자 지시 2-⛶): 유튜브는 영상을 보기만 하면 컨트롤을 감춥니다(`ytp-autohide`).
+     * 그 상태에서는 전체화면 단추가 `opacity:0` 이라 진짜 터치가 단추에 닿지 않습니다.
+     * 그래서 손가락 대신 마우스 움직임을 보내고, 감춤 클래스를 걷어 컨트롤을 띄웁니다.
+     * (재생을 멈추지 않습니다.)
+     */
+    val PIP_SHOW_CONTROLS: String = """
+(function(){
+  try{
+    var p = document.querySelector('.html5-video-player') || document.querySelector('video');
+    if(!p) return '';
+    try{ if(p.classList) p.classList.remove('ytp-autohide'); }catch(e){}
+    var r = null;
+    try{ r = p.getBoundingClientRect(); }catch(e){ r = null; }
+    var x = r ? (r.left + r.width / 2) : (window.innerWidth / 2);
+    var y = r ? (r.top + r.height / 2) : (window.innerHeight / 2);
+    var i;
+    for(i = 0; i < 4; i++){
+      try{
+        var type = i === 0 ? 'mousemove' : (i === 1 ? 'mouseover' : (i === 2 ? 'pointermove' : 'pointerover'));
+        var ev = null;
+        if(window.PointerEvent && type.indexOf('pointer') === 0){
+          ev = new PointerEvent(type, {bubbles: true, cancelable: true, clientX: x, clientY: y, pointerType: 'mouse'});
+        } else if(window.MouseEvent){
+          ev = new MouseEvent(type, {bubbles: true, cancelable: true, clientX: x, clientY: y});
+        }
+        if(ev) p.dispatchEvent(ev);
+      }catch(e){}
+    }
+    return 'S';
+  }catch(e){ return ''; }
+})();
+""".trimIndent()
+
+    /**
+     * v2.3.5 (사용자 지시 2-⛶): 플로팅 바의 `⛶` — 지금 영상의 **진짜 전체화면 단추 위치**를
+     * 화면 비율(0~1)로 돌려줍니다.
+     *
+     * JS 로 `requestFullscreen()` 을 부르면 안드로이드 WebView 가 "손가락으로 누른 것"이 아니라
+     * 거절합니다. 그래서 앱이 그 자리에 진짜 `MotionEvent` 를 보내야 합니다. 이 스크립트는
+     *  - `B|fx|fy` : 전체화면 단추를 찾았고 보입니다 → 여기를 톡 치면 됩니다.
+     *  - `H|fx|fy` : 단추는 있는데 컨트롤이 숨었습니다 → 영상 가운데를 한 번 톡 쳐 띄운 뒤 다시 묻습니다.
+     *  - `V|fx|fy` : 단추는 없고 일반 `<video controls>` 입니다 → 오른쪽 아래(전체화면 자리)를 칩니다.
+     *  - 빈 문자열 : 칠 곳을 찾지 못했습니다.
+     */
+    val FULLSCREEN_BUTTON: String = """
+(function(){
+  try{
+    function vp(){
+      var w = 0, h = 0;
+      try{ w = window.innerWidth || 0; h = window.innerHeight || 0; }catch(e){}
+      var ox = 0, oy = 0, vw = w, vh = h;
+      try{
+        var vv = window.visualViewport;
+        if(vv && vv.width > 0 && vv.height > 0){
+          vw = vv.width; vh = vv.height; ox = vv.offsetLeft || 0; oy = vv.offsetTop || 0;
+        }
+      }catch(e){}
+      if(!vw || !vh) return null;
+      return {ox: ox, oy: oy, w: vw, h: vh};
+    }
+    function frac(el, V){
+      try{
+        var r = el.getBoundingClientRect();
+        if(!r || r.width < 8 || r.height < 8) return null;
+        var fx = ((r.left + r.width / 2) - V.ox) / V.w;
+        var fy = ((r.top + r.height / 2) - V.oy) / V.h;
+        if(fx < 0.02 || fx > 0.98 || fy < 0.02 || fy > 0.98) return null;
+        return [fx, fy];
+      }catch(e){ return null; }
+    }
+    function hiddenBy(el){
+      try{
+        var node = el;
+        for(var i = 0; i < 6 && node; i++){
+          var cs = null;
+          try{ cs = window.getComputedStyle(node); }catch(e){ cs = null; }
+          if(cs){
+            if(cs.display === 'none' || cs.visibility === 'hidden') return true;
+            if(parseFloat(cs.opacity || '1') < 0.05) return true;
+          }
+          node = node.parentElement;
+        }
+        var r = el.getBoundingClientRect();
+        return !(r && r.width >= 10 && r.height >= 10);
+      }catch(e){ return true; }
+    }
+    function playingVideo(){
+      var l = [];
+      try{ l = document.querySelectorAll('video'); }catch(e){ l = []; }
+      var best = null;
+      for(var i = 0; i < l.length; i++){
+        var v = l[i];
+        if(v.paused || v.ended) continue;
+        if((v.clientWidth || 0) < 160 || (v.clientHeight || 0) < 90) continue;
+        best = v; break;
+      }
+      if(!best){
+        for(var j = 0; j < l.length; j++){
+          if((l[j].videoWidth || 0) > 0){ best = l[j]; break; }
+        }
+      }
+      return best;
+    }
+    var V = vp();
+    if(!V) return '';
+    // 유튜브 광고가 재생 중이면 광고를 전체화면으로 키우지 않습니다(앱이 안내합니다).
+    var ad = false;
+    try{
+      var pl = document.querySelector('.html5-video-player');
+      if(pl && pl.classList && (pl.classList.contains('ad-showing') || pl.classList.contains('ad-interrupting'))) ad = true;
+      if(!ad && document.querySelector('.ad-showing,.ad-interrupting')) ad = true;
+    }catch(e){ ad = false; }
+    if(ad) return 'A';
+    var v = playingVideo();
+    var sels = ['button.ytp-fullscreen-button','.ytp-fullscreen-button',
+      'button[aria-label*="전체 화면"]','button[aria-label*="전체화면"]',
+      'button[aria-label*="Full screen" i]','button[aria-label*="Fullscreen" i]',
+      '[role="button"][aria-label*="전체"]','.vjs-fullscreen-control',
+      'button[title*="전체 화면"]','button[title*="Fullscreen" i]'];
+    var btn = null;
+    for(var s = 0; s < sels.length; s++){
+      try{ var el = document.querySelector(sels[s]); if(el){ btn = el; break; } }catch(e){}
+    }
+    if(btn && !hiddenBy(btn)){
+      var f = frac(btn, V);
+      if(f) return 'B|' + f[0] + '|' + f[1];
+    }
+    // 컨트롤이 숨었을 때(유튜브 ytp-autohide 등)는 영상 가운데를 한 번 톡 쳐 띄웁니다.
+    var autoHide = false;
+    try{
+      var p = document.querySelector('.html5-video-player');
+      if(p && p.classList){
+        autoHide = p.classList.contains('ytp-autohide') || p.classList.contains('ytp-hide-controls');
+      }
+    }catch(e){ autoHide = false; }
+    if(btn || autoHide){
+      if(v){ var c = frac(v, V); if(c) return 'H|' + c[0] + '|' + c[1]; }
+      return 'H|0.5|0.5';
+    }
+    // 일반 <video controls>: 컨트롤 막대 오른쪽 아래의 전체화면 단추 자리를 칩니다.
+    if(v){
+      try{
+        if(v.controls){
+          var r = v.getBoundingClientRect();
+          var fx = ((r.right - 26) - V.ox) / V.w;
+          var fy = ((r.bottom - 26) - V.oy) / V.h;
+          if(fx > 0.02 && fx < 0.98 && fy > 0.02 && fy < 0.98) return 'V|' + fx + '|' + fy;
+        }
+      }catch(e){}
+    }
+    return '';
+  }catch(e){ return ''; }
+})();
+""".trimIndent()
 
     // ------------------------------------------------------------------ v2.0.0
 
